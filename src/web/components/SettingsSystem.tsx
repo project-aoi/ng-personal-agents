@@ -694,6 +694,14 @@ export function SettingsSystem({
                   {status.transcriptsDir}
                 </span>
               </div>
+              {status.agentsMdPath && (
+                <div className="row-between">
+                  <span className="subtle">全局规则 (AGENTS.md)</span>
+                  <span className="mono truncate" style={{ maxWidth: 460 }} title={status.agentsMdPath}>
+                    {status.agentsMdPath}
+                  </span>
+                </div>
+              )}
               <div className="row-between">
                 <span className="subtle">访问认证</span>
                 <span>{status.authRequired ? '已启用 Token 保护' : '仅本机回环免登录'}</span>

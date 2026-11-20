@@ -11,7 +11,9 @@ import {
   type ReactNode,
 } from 'react';
 import type {
+  AgentsMdDto,
   BackendVariant,
+  MessageDto,
   RunnerId,
   SessionDto,
   SystemPreferencesDto,
@@ -61,8 +63,11 @@ export interface StoreActions {
     id: string,
     body: { content: string; attachmentIds?: string[]; mode?: 'auto' | 'steer' | 'queue' },
   ) => Promise<SendMessageResponse>;
+  cancelQueuedMessage: (sessionId: string, messageId: string) => Promise<MessageDto>;
   clearCommandOutput: (sessionId: string) => void;
-  interruptSession: (id: string) => Promise<boolean>;
+  interruptSession: (id: string, opts?: { cancelQueued?: boolean }) => Promise<boolean>;
+  loadAgentsMd: () => Promise<AgentsMdDto>;
+  saveAgentsMd: (content: string) => Promise<AgentsMdDto>;
   refreshRunner: (id: RunnerId) => Promise<void>;
   loadRunners: () => Promise<void>;
   loadChannels: () => Promise<void>;
@@ -158,10 +163,11 @@ export function StoreProvider({
   }, []);
 
   const loadBootstrap = useCallback(async () => {
-    const [sessionsRes, statusRes, pairingRes] = await Promise.all([
+    const [sessionsRes, statusRes, pairingRes, agentsMdRes] = await Promise.all([
       api.listSessions({ archived: false }),
       api.getSystemStatus(),
       api.getImPairing().catch(() => null),
+      api.getAgentsMd().catch(() => null),
     ]);
     dispatch({ type: 'SESSIONS_LOADED', sessions: sessionsRes.sessions, archived: false });
     dispatch({ type: 'RUNNERS_SET', runners: statusRes.runners });
@@ -178,6 +184,9 @@ export function StoreProvider({
         pending: pairingRes.pending,
         allowlist: pairingRes.allowlist,
       });
+    }
+    if (agentsMdRes) {
+      dispatch({ type: 'AGENTS_MD_SET', agentsMd: agentsMdRes.agentsMd });
     }
   }, []);
 
@@ -339,9 +348,49 @@ export function StoreProvider({
     [hydrateSession, pushToast],
   );
 
-  const interruptSession = useCallback(async (id: string) => {
-    const res = await api.interruptSession(id);
-    return res.interrupted;
+  const cancelQueuedMessage = useCallback(async (sessionId: string, messageId: string) => {
+    const res = await api.cancelQueuedMessage(sessionId, messageId);
+    dispatch({ type: 'MESSAGE_UPSERT', sessionId, message: res.message });
+    return res.message;
+  }, []);
+
+  const interruptSession = useCallback(
+    async (id: string, opts?: { cancelQueued?: boolean }) => {
+      dispatch({ type: 'INTERRUPT_REQUESTED', sessionId: id });
+      try {
+        const res = await api.interruptSession(id, opts);
+        if (res.session) {
+          dispatch({ type: 'SESSION_UPSERT', session: res.session });
+        }
+        const shouldClearAndHeal =
+          res.activeTurn === null ||
+          res.interrupted === false ||
+          res.session?.isRunning === false;
+        if (shouldClearAndHeal) {
+          dispatch({ type: 'ACTIVE_TURN_CLEARED', sessionId: id });
+          void hydrateSession(id).catch(() => undefined);
+        } else if (res.cancelledQueuedCount && res.cancelledQueuedCount > 0) {
+          void hydrateSession(id).catch(() => undefined);
+        }
+        return res.interrupted;
+      } catch (err) {
+        void hydrateSession(id).catch(() => undefined);
+        throw err;
+      }
+    },
+    [hydrateSession],
+  );
+
+  const loadAgentsMd = useCallback(async () => {
+    const res = await api.getAgentsMd();
+    dispatch({ type: 'AGENTS_MD_SET', agentsMd: res.agentsMd });
+    return res.agentsMd;
+  }, []);
+
+  const saveAgentsMd = useCallback(async (content: string) => {
+    const res = await api.updateAgentsMd(content);
+    dispatch({ type: 'AGENTS_MD_SET', agentsMd: res.agentsMd });
+    return res.agentsMd;
   }, []);
 
   const refreshRunner = useCallback(async (id: RunnerId) => {
@@ -379,8 +428,11 @@ export function StoreProvider({
       hydrateSession,
       loadEarlierMessages,
       sendMessage,
+      cancelQueuedMessage,
       clearCommandOutput,
       interruptSession,
+      loadAgentsMd,
+      saveAgentsMd,
       refreshRunner,
       loadRunners,
       loadChannels,
@@ -404,8 +456,11 @@ export function StoreProvider({
       hydrateSession,
       loadEarlierMessages,
       sendMessage,
+      cancelQueuedMessage,
       clearCommandOutput,
       interruptSession,
+      loadAgentsMd,
+      saveAgentsMd,
       refreshRunner,
       loadRunners,
       loadChannels,

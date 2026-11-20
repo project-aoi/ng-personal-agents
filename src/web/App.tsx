@@ -1,10 +1,11 @@
 // Top-level Warm Editorial Paper & Ink WebUI Application.
-// Clean History API routing across 3 surfaces (Chat / Transcripts / Settings),
+// Clean History API routing across 4 surfaces (Chat / Transcripts / Agents Rules / Settings),
 // AuthGate, Cmd/Ctrl+K quick switcher, responsive desktop + mobile layout, and ToastHost.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Loader2, MessageSquare, Search, Settings, X } from 'lucide-react';
+import { BookOpen, Loader2, MessageSquare, ScrollText, Search, Settings, X } from 'lucide-react';
 import type { SessionDto } from '../shared/protocol';
+import { AgentsMdView } from './components/AgentsMdView';
 import { AuthGate } from './components/AuthGate';
 import { ChatStage } from './components/ChatStage';
 import { NewSessionModal } from './components/NewSessionModal';
@@ -33,6 +34,14 @@ function parseLocation(pathname: string): RouteState {
       surface: 'transcripts',
       sessionId: null,
       transcriptSessionId: rest ? decodeURIComponent(rest) : null,
+      settingsTab: 'runners',
+    };
+  }
+  if (pathname === '/agents' || pathname.startsWith('/agents/')) {
+    return {
+      surface: 'agents',
+      sessionId: null,
+      transcriptSessionId: null,
       settingsTab: 'runners',
     };
   }
@@ -69,6 +78,9 @@ function routeToPath(r: RouteState): string {
     return r.transcriptSessionId
       ? `/transcripts/${encodeURIComponent(r.transcriptSessionId)}`
       : '/transcripts';
+  }
+  if (r.surface === 'agents') {
+    return '/agents';
   }
   if (r.surface === 'settings') {
     return r.settingsTab === 'runners' ? '/settings' : `/settings/${r.settingsTab}`;
@@ -402,6 +414,14 @@ function AppShell({
               setQuickOpen(false);
               setNewModalOpen(true);
             }}
+            onOpenAgentsMd={() =>
+              navigate({
+                surface: 'agents',
+                sessionId: null,
+                transcriptSessionId: null,
+                settingsTab: route.settingsTab,
+              })
+            }
             onOpenSettings={() =>
               navigate({
                 surface: 'settings',
@@ -437,6 +457,9 @@ function AppShell({
             onSendMessage={async (id, body) => {
               await actions.sendMessage(id, body);
             }}
+            onCancelQueuedMessage={async (sid, msgId) => {
+              await actions.cancelQueuedMessage(sid, msgId);
+            }}
             onClearCommandOutput={actions.clearCommandOutput}
             onInterrupt={actions.interruptSession}
             onToast={actions.pushToast}
@@ -464,6 +487,17 @@ function AppShell({
           />
         )}
 
+        {route.surface === 'agents' && (
+          <AgentsMdView
+            agentsMd={state.agentsMd}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={() => setSidebarCollapsed(false)}
+            onLoad={actions.loadAgentsMd}
+            onSave={actions.saveAgentsMd}
+            onToast={actions.pushToast}
+          />
+        )}
+
         {route.surface === 'settings' && (
           <SettingsView
             tab={route.settingsTab}
@@ -487,13 +521,21 @@ function AppShell({
             onRefreshPairing={actions.loadPairing}
             onSetWechatQr={actions.setWechatQr}
             onSavePreferences={actions.updatePreferences}
+            onOpenAgentsMd={() =>
+              navigate({
+                surface: 'agents',
+                sessionId: null,
+                transcriptSessionId: null,
+                settingsTab: route.settingsTab,
+              })
+            }
             onLogout={actions.logout}
             onToast={actions.pushToast}
           />
         )}
       </main>
 
-      {/* Mobile Bottom Navigation (3 clean surfaces; auto-hidden inside active mobile chat) */}
+      {/* Mobile Bottom Navigation (4 compact surfaces; auto-hidden inside active mobile chat) */}
       <nav className="mobile-nav" aria-label="底部导航">
         <button
           type="button"
@@ -523,7 +565,22 @@ function AppShell({
           }
         >
           <BookOpen size={18} />
-          <span>归档检索</span>
+          <span>归档</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-nav-btn${route.surface === 'agents' ? ' active' : ''}`}
+          onClick={() =>
+            navigate({
+              surface: 'agents',
+              sessionId: null,
+              transcriptSessionId: null,
+              settingsTab: route.settingsTab,
+            })
+          }
+        >
+          <ScrollText size={18} />
+          <span>规则</span>
         </button>
         <button
           type="button"

@@ -72,3 +72,26 @@ export function resolveComposerKeyAction(
   }
   return 'submit';
 }
+
+/**
+ * Determine whether pressing Escape inside a focused chat composer should immediately
+ * interrupt the active turn (only when running, composer is empty, no slash popover is open,
+ * no modifiers are held, and CJK IME is not composing).
+ */
+export function shouldEscapeInterruptComposer(
+  event: KeyEventLike,
+  tracker: ImeTracker,
+  opts: {
+    isRunning: boolean;
+    hasDraft: boolean;
+    hasAttachments: boolean;
+    slashMenuOpen: boolean;
+  },
+  nowMs = Date.now(),
+): boolean {
+  if (event.key !== 'Escape') return false;
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+  if (!opts.isRunning || opts.hasDraft || opts.hasAttachments || opts.slashMenuOpen) return false;
+  if (isImeComposingKey(event, tracker, nowMs)) return false;
+  return true;
+}

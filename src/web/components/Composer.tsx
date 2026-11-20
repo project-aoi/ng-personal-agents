@@ -30,6 +30,7 @@ import {
   markCompositionEnd,
   markCompositionStart,
   resolveComposerKeyAction,
+  shouldEscapeInterruptComposer,
 } from '../utils/ime';
 import {
   isExactSlashCommandInput,
@@ -44,6 +45,7 @@ export interface ComposerProps {
   draft: string;
   onDraftChange: (sessionId: string, text: string) => void;
   isRunning: boolean;
+  isInterrupting?: boolean;
   canSteer: boolean;
   onSend: (opts: {
     content: string;
@@ -59,6 +61,7 @@ export function Composer({
   draft,
   onDraftChange,
   isRunning,
+  isInterrupting = false,
   canSteer,
   onSend,
   onInterrupt,
@@ -220,6 +223,19 @@ export function Composer({
       }
     }
 
+    if (
+      shouldEscapeInterruptComposer(keyLike, imeRef.current, {
+        isRunning,
+        hasDraft: draft.trim().length > 0,
+        hasAttachments: attachments.length > 0,
+        slashMenuOpen: slashHints.length > 0,
+      })
+    ) {
+      e.preventDefault();
+      void handleInterrupt();
+      return;
+    }
+
     const action = resolveComposerKeyAction(keyLike, imeRef.current, { isRunning, canSteer });
 
     if (action === 'steer') {
@@ -269,7 +285,9 @@ export function Composer({
     }
   };
 
-  const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending && !uploading;
+  const hasPayload = draft.trim().length > 0 || attachments.length > 0;
+  const canSend = hasPayload && !sending && !uploading;
+  const stopping = interrupting || isInterrupting;
 
   return (
     <div className="composer-zone">
@@ -312,11 +330,13 @@ export function Composer({
           {isRunning && (
             <div className="composer-status-strip">
               <span className="row-gap" style={{ gap: 7 }}>
-                <span className="dot live" />
+                <span className={`dot ${stopping ? 'warn' : 'live'}`} />
                 <span>
-                  {canSteer
-                    ? '运行中 · Enter 排队发送，⌘/Ctrl+Enter 立即插话引导'
-                    : '运行中 · 发送的新消息将自动排队接力'}
+                  {stopping
+                    ? '正在中断当前执行…'
+                    : canSteer
+                      ? '运行中 · Enter 排队，⌘/Ctrl+Enter 插话引导，空框 Esc 停止'
+                      : '运行中 · 发送的新消息将自动排队接力，空框 Esc 停止'}
                 </span>
               </span>
               <button
@@ -325,8 +345,12 @@ export function Composer({
                 onClick={() => void handleInterrupt()}
                 disabled={interrupting}
               >
-                {interrupting ? <Loader2 size={11} className="spin" /> : <Square size={10} />}
-                <span>停止</span>
+                {interrupting ? (
+                  <Loader2 size={11} className="spin" />
+                ) : (
+                  <Square size={9} fill="currentColor" />
+                )}
+                <span>{stopping ? '中断中' : '停止'}</span>
               </button>
             </div>
           )}
@@ -371,8 +395,8 @@ export function Composer({
             placeholder={
               isRunning
                 ? canSteer
-                  ? '输入补充指令（插话或排队）…'
-                  : '输入下一条消息（将在本轮结束后自动执行）…'
+                  ? '输入补充指令（插话或排队），空框按 Esc 立即停止…'
+                  : '输入下一条消息（将在本轮结束后自动执行），空框按 Esc 停止…'
                 : '输入消息，拖拽或粘贴图片/文件，输入 / 查看快捷命令…'
             }
             aria-label="消息输入框"
@@ -391,37 +415,87 @@ export function Composer({
                 {uploading ? <Loader2 size={15} className="spin" /> : <Paperclip size={15} />}
               </button>
               <span className="composer-kbd">
-                {uploading ? '上传中…' : 'Enter 发送 · Shift+Enter 换行'}
+                {uploading
+                  ? '上传中…'
+                  : isRunning
+                    ? '空框 Esc 停止 · Enter 排队 · Shift+Enter 换行'
+                    : 'Enter 发送 · Shift+Enter 换行'}
               </span>
             </div>
 
             <div className="composer-bar-right">
-              {isRunning && canSteer && (
+              {isRunning ? (
+                hasPayload ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      disabled={interrupting}
+                      onClick={() => void handleInterrupt()}
+                      title="立即停止当前轮次"
+                    >
+                      {interrupting ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <Square size={10} fill="currentColor" />
+                      )}
+                      <span>{stopping ? '中断中' : '停止'}</span>
+                    </button>
+
+                    {canSteer && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={!canSend}
+                        onClick={() => void handleSubmit('steer')}
+                        title="向正在执行的 Agent 立即插话引导"
+                      >
+                        <CornerDownRight size={13} />
+                        <span>插话引导</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      disabled={!canSend}
+                      onClick={() => void handleSubmit('queue')}
+                    >
+                      {sending ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <ArrowUp size={14} />
+                      )}
+                      <span>排队发送</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm stop-primary"
+                    disabled={interrupting}
+                    onClick={() => void handleInterrupt()}
+                    title="立即停止当前轮次 (Esc)"
+                  >
+                    {interrupting ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Square size={11} fill="currentColor" />
+                    )}
+                    <span>{stopping ? '正在中断…' : '停止'}</span>
+                  </button>
+                )
+              ) : (
                 <button
                   type="button"
-                  className="btn sm"
+                  className="btn sm primary"
                   disabled={!canSend}
-                  onClick={() => void handleSubmit('steer')}
-                  title="向正在执行的 Agent 立即插话引导"
+                  onClick={() => void handleSubmit('auto')}
                 >
-                  <CornerDownRight size={13} />
-                  <span>插话引导</span>
+                  {sending ? <Loader2 size={13} className="spin" /> : <ArrowUp size={14} />}
+                  <span>发送</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                className="btn sm primary"
-                disabled={!canSend}
-                onClick={() => void handleSubmit(isRunning ? 'queue' : 'auto')}
-              >
-                {sending ? (
-                  <Loader2 size={13} className="spin" />
-                ) : (
-                  <ArrowUp size={14} />
-                )}
-                <span>{isRunning ? '排队发送' : '发送'}</span>
-              </button>
             </div>
           </div>
         </div>

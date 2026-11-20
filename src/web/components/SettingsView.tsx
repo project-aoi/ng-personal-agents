@@ -39,6 +39,7 @@ export interface SettingsViewProps {
   onRefreshPairing: () => Promise<void>;
   onSetWechatQr: (qr: WechatQrState) => void;
   onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
+  onOpenAgentsMd: () => void;
   onLogout: () => Promise<void>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
@@ -117,6 +118,7 @@ export function SettingsView(props: SettingsViewProps) {
               preferences={props.preferences}
               onRefreshRunner={props.onRefreshRunner}
               onSavePreferences={props.onSavePreferences}
+              onOpenAgentsMd={props.onOpenAgentsMd}
               onToast={props.onToast}
             />
           )}

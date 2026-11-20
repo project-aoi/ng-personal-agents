@@ -16,6 +16,7 @@ import {
   Loader2,
   PanelLeftOpen,
   Plus,
+  ScrollText,
   Settings,
   Terminal,
   X,
@@ -105,6 +106,7 @@ export interface ChatStageProps {
   onExpandSidebar: () => void;
   onMobileBack: () => void;
   onNewSession: () => void;
+  onOpenAgentsMd: () => void;
   onOpenSettings: () => void;
   onCreateQuickSession: (input: {
     title?: string;
@@ -138,6 +140,7 @@ export interface ChatStageProps {
     id: string,
     body: { content: string; attachmentIds?: string[]; mode?: 'auto' | 'steer' | 'queue' },
   ) => Promise<void>;
+  onCancelQueuedMessage: (sessionId: string, messageId: string) => Promise<void>;
   onClearCommandOutput: (sessionId: string) => void;
   onInterrupt: (id: string) => Promise<boolean>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
@@ -152,6 +155,7 @@ export function ChatStage({
   onExpandSidebar,
   onMobileBack,
   onNewSession,
+  onOpenAgentsMd,
   onOpenSettings,
   onCreateQuickSession,
   onOpenTranscript,
@@ -162,6 +166,7 @@ export function ChatStage({
   onRefreshRunner,
   onDraftChange,
   onSendMessage,
+  onCancelQueuedMessage,
   onClearCommandOutput,
   onInterrupt,
   onToast,
@@ -175,6 +180,8 @@ export function ChatStage({
   const [cwdDraft, setCwdDraft] = useState('');
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [interrupting, setInterrupting] = useState(false);
+  const [cancellingMsgIds, setCancellingMsgIds] = useState<Record<string, boolean>>({});
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
   const [showScrollPill, setShowScrollPill] = useState(false);
 
@@ -197,6 +204,8 @@ export function ChatStage({
     setCwdPopoverOpen(false);
     setClearConfirmOpen(false);
     setSendingStarter(false);
+    setInterrupting(false);
+    setCancellingMsgIds({});
     atBottomRef.current = true;
     setShowScrollPill(false);
 
@@ -359,6 +368,10 @@ export function ChatStage({
                 <Plus size={15} />
                 <span>新建一个会话</span>
               </button>
+              <button type="button" className="btn" onClick={onOpenAgentsMd}>
+                <ScrollText size={14} />
+                <span>全局规则 (AGENTS.md)</span>
+              </button>
               <button type="button" className="btn" onClick={onOpenSettings}>
                 <Settings size={14} />
                 <span>配置引擎与 IM</span>
@@ -384,6 +397,40 @@ export function ChatStage({
   const currentRunnerInfo = runners.find((r) => r.id === session.runner);
   const canSteer = currentRunnerInfo?.capabilities.midTurnSteer ?? false;
   const isRunning = session.isRunning || activeTurn !== null;
+  const isInterrupting = interrupting || /^interrupting/i.test(activeTurn?.status ?? '');
+
+  const handleInterrupt = async () => {
+    if (interrupting) return;
+    setInterrupting(true);
+    try {
+      const interrupted = await onInterrupt(session.id);
+      onToast(
+        interrupted ? '已发送中断信号' : '已校准会话状态（当前无运行中轮次）',
+        'info',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '中断失败', 'err');
+    } finally {
+      setInterrupting(false);
+    }
+  };
+
+  const handleCancelQueued = async (messageId: string) => {
+    if (cancellingMsgIds[messageId]) return;
+    setCancellingMsgIds((prev) => ({ ...prev, [messageId]: true }));
+    try {
+      await onCancelQueuedMessage(session.id, messageId);
+      onToast('已取消排队消息', 'info');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '取消排队消息失败', 'err');
+    } finally {
+      setCancellingMsgIds((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+    }
+  };
 
   const commitTitle = async () => {
     if (titleDoneRef.current) return;
@@ -615,6 +662,16 @@ export function ChatStage({
           <button
             type="button"
             className="icon-btn sm"
+            onClick={onOpenAgentsMd}
+            title="全局跨 Agent 规则 (AGENTS.md)"
+            aria-label="打开全局跨 Agent 规则"
+          >
+            <ScrollText size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn sm"
             onClick={() => onOpenTranscript(session.id)}
             title="查看原始 Transcript 归档"
             aria-label="查看原始 Transcript 归档"
@@ -759,6 +816,8 @@ export function ChatStage({
                   key={activeTurn.turnId}
                   turn={activeTurn}
                   onImageClick={handleImageClick}
+                  onInterrupt={() => void handleInterrupt()}
+                  interrupting={interrupting}
                 />
               )}
 
@@ -777,7 +836,13 @@ export function ChatStage({
                     <span>排队等待执行（{queuedMessages.length} 条）</span>
                   </div>
                   {queuedMessages.map((qm) => (
-                    <MessageTurn key={qm.id} message={qm} onImageClick={handleImageClick} />
+                    <MessageTurn
+                      key={qm.id}
+                      message={qm}
+                      onImageClick={handleImageClick}
+                      onCancelQueued={() => void handleCancelQueued(qm.id)}
+                      cancelling={Boolean(cancellingMsgIds[qm.id])}
+                    />
                   ))}
                 </div>
               )}
@@ -799,12 +864,10 @@ export function ChatStage({
         draft={draft}
         onDraftChange={onDraftChange}
         isRunning={isRunning}
+        isInterrupting={isInterrupting}
         canSteer={canSteer}
         onSend={handleSendFromComposer}
-        onInterrupt={async () => {
-          const interrupted = await onInterrupt(session.id);
-          onToast(interrupted ? '已发送中断信号' : '当前没有正在运行的轮次', 'info');
-        }}
+        onInterrupt={handleInterrupt}
         onError={(msg) => onToast(msg, 'err')}
       />
 

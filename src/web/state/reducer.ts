@@ -8,6 +8,7 @@
 
 import type {
   ActiveTurnSnapshot,
+  AgentsMdDto,
   AllowlistEntryDto,
   ChannelStatusDto,
   LiveEvent,
@@ -38,6 +39,8 @@ export interface SessionHistoryState {
   queuedMessages: MessageDto[];
   /** Watermark EventBus seq from REST hydration; SSE streaming events <= this seq are skipped. */
   hydratedEventSeq: number;
+  /** Most recently completed/cleared turnId so stale SESSIONS_LOADED cannot resurrect it. */
+  lastCompletedTurnId?: string;
   /** Ephemeral inline reply from Web slash commands like `/help` or `/status`. */
   commandOutput?: CommandOutputState | null;
 }
@@ -78,6 +81,7 @@ export interface AppState {
   outboxCounts: { pending: number; failed: number };
   wechatQr: WechatQrState;
   preferences: SystemPreferencesDto | null;
+  agentsMd: AgentsMdDto | null;
   drafts: Record<string, string>;
   toasts: ToastItem[];
 }
@@ -102,6 +106,7 @@ export function createInitialState(): AppState {
     outboxCounts: { pending: 0, failed: 0 },
     wechatQr: { state: 'idle' },
     preferences: null,
+    agentsMd: null,
     drafts: {},
     toasts: [],
   };
@@ -219,6 +224,23 @@ function resetHistoriesForEpoch(
   return next;
 }
 
+function isStaleRunningSessionSnapshot(
+  incoming: SessionDto,
+  existing: SessionDto | undefined,
+  history: SessionHistoryState | undefined,
+): boolean {
+  if (!incoming.isRunning) return false;
+  if (!existing || existing.isRunning !== false) return false;
+  if (!history?.loaded || history.activeTurn !== null) return false;
+
+  const turnId = incoming.activeTurnId?.trim();
+  if (!turnId) return true;
+  if (history.lastCompletedTurnId === turnId) return true;
+  if (history.messages.some((m) => m.turnId === turnId)) return true;
+  if (incoming.updatedAt <= existing.updatedAt) return true;
+  return false;
+}
+
 export type AppAction =
   | { type: 'AUTH_SET'; authRequired: boolean; authenticated: boolean }
   | { type: 'CONNECTION_SET'; state: AppState['connectionState'] }
@@ -229,6 +251,8 @@ export type AppAction =
   | { type: 'HISTORY_HYDRATED'; sessionId: string; data: SessionHistoryResponse }
   | { type: 'HISTORY_PREPENDED'; sessionId: string; messages: MessageDto[]; hasMore: boolean }
   | { type: 'MESSAGE_UPSERT'; sessionId: string; message: MessageDto }
+  | { type: 'INTERRUPT_REQUESTED'; sessionId: string }
+  | { type: 'ACTIVE_TURN_CLEARED'; sessionId: string }
   | { type: 'COMMAND_OUTPUT_SET'; sessionId: string; output: CommandOutputState | null }
   | { type: 'RUNNERS_SET'; runners: RunnerInfoDto[] }
   | { type: 'RUNNER_UPDATED'; runner: RunnerInfoDto }
@@ -238,6 +262,7 @@ export type AppAction =
   | { type: 'OUTBOX_COUNTS_SET'; pending: number; failed: number }
   | { type: 'WECHAT_QR_SET'; qr: WechatQrState }
   | { type: 'PREFERENCES_SET'; preferences: SystemPreferencesDto }
+  | { type: 'AGENTS_MD_SET'; agentsMd: AgentsMdDto }
   | { type: 'DRAFT_SET'; sessionId: string; text: string }
   | { type: 'TOAST_PUSH'; toast: ToastItem }
   | { type: 'TOAST_DISMISS'; id: string }
@@ -562,6 +587,7 @@ export function applyLiveEvent(
       let nextHistory: SessionHistoryState = {
         ...history,
         activeTurn: shouldClearActive ? null : history.activeTurn,
+        lastCompletedTurnId: event.turnId,
       };
       if (event.message) {
         nextHistory = applyMessageToHistory(nextHistory, event.message);
@@ -648,6 +674,7 @@ export function applyLiveEvent(
         ...state,
         lastEventSeq: nextSeq,
         recentLiveEvents,
+        agentsMd: event.agentsMd,
       };
     }
   }
@@ -679,7 +706,22 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         }
       }
       for (const s of action.sessions) {
-        sessions[s.id] = s;
+        const existing = state.sessions[s.id];
+        const history = state.histories[s.id];
+        if (isStaleRunningSessionSnapshot(s, existing, history) && existing) {
+          sessions[s.id] = {
+            ...s,
+            isRunning: false,
+            activeTurnId: undefined,
+            updatedAt: Math.max(s.updatedAt, existing.updatedAt),
+            lastMessagePreview:
+              existing.updatedAt >= s.updatedAt
+                ? (existing.lastMessagePreview ?? s.lastMessagePreview)
+                : (s.lastMessagePreview ?? existing.lastMessagePreview),
+          };
+        } else {
+          sessions[s.id] = s;
+        }
       }
       return {
         ...state,
@@ -722,6 +764,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       const sessions = { ...state.sessions, [sessionId]: data.session };
       const watermark = Math.max(data.eventSeq, data.activeTurn?.eventSeq ?? 0);
       const prevCommandOutput = state.histories[sessionId]?.commandOutput ?? null;
+      const prevLastCompletedTurnId = state.histories[sessionId]?.lastCompletedTurnId;
 
       let nextState: AppState = {
         ...state,
@@ -737,6 +780,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
             activeTurn: data.activeTurn,
             queuedMessages: data.queuedMessages,
             hydratedEventSeq: watermark,
+            lastCompletedTurnId: prevLastCompletedTurnId,
             commandOutput: prevCommandOutput,
           },
         },
@@ -775,6 +819,62 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           ...state.histories,
           [action.sessionId]: applyMessageToHistory(current, action.message),
         },
+      };
+    }
+
+    case 'INTERRUPT_REQUESTED': {
+      const current = state.histories[action.sessionId];
+      if (!current?.activeTurn) return state;
+      return {
+        ...state,
+        histories: {
+          ...state.histories,
+          [action.sessionId]: {
+            ...current,
+            activeTurn: {
+              ...current.activeTurn,
+              status: 'Interrupting…',
+            },
+          },
+        },
+      };
+    }
+
+    case 'ACTIVE_TURN_CLEARED': {
+      const current = state.histories[action.sessionId];
+      const existingSession = state.sessions[action.sessionId];
+      const clearedTurnId =
+        current?.activeTurn?.turnId ??
+        existingSession?.activeTurnId ??
+        current?.lastCompletedTurnId;
+
+      const nextSessions =
+        existingSession && (existingSession.isRunning || existingSession.activeTurnId)
+          ? {
+              ...state.sessions,
+              [action.sessionId]: {
+                ...existingSession,
+                isRunning: false,
+                activeTurnId: undefined,
+              },
+            }
+          : state.sessions;
+
+      const nextHistories = current
+        ? {
+            ...state.histories,
+            [action.sessionId]: {
+              ...current,
+              activeTurn: null,
+              lastCompletedTurnId: clearedTurnId,
+            },
+          }
+        : state.histories;
+
+      return {
+        ...state,
+        sessions: nextSessions,
+        histories: nextHistories,
       };
     }
 
@@ -833,6 +933,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 
     case 'PREFERENCES_SET':
       return { ...state, preferences: action.preferences };
+
+    case 'AGENTS_MD_SET':
+      return { ...state, agentsMd: action.agentsMd };
 
     case 'DRAFT_SET': {
       const drafts = { ...state.drafts };

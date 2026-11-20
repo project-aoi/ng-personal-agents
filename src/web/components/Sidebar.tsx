@@ -1,4 +1,4 @@
-// Collapsible Left Session Rail + Top Surface Switcher (对话 / 归档检索 / 设置).
+// Collapsible Left Session Rail + Top Surface Switcher (对话 / 归档 / 规则 / 设置).
 // Displays channel badges, runner pill, live running dot, search, channel filters,
 // and clean popover actions (pin, rename, archive, delete — zero window.alert/prompt/confirm).
 
@@ -15,6 +15,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  ScrollText,
   Search,
   Settings,
   Sun,
@@ -27,7 +28,7 @@ import { formatRelativeTime } from '../utils/format';
 import type { ThemePreference } from '../utils/theme';
 import { BrandMark, ChannelBadge, ConnectionDot, RunnerBadge } from './Icons';
 
-export type SurfaceKey = 'chat' | 'transcripts' | 'settings';
+export type SurfaceKey = 'chat' | 'transcripts' | 'agents' | 'settings';
 export type ChannelFilter = 'all' | 'web' | ChannelId;
 
 const CHANNEL_FILTERS: Array<{ key: ChannelFilter; label: string }> = [
@@ -368,14 +369,14 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Desktop 3-Surface Switcher */}
+      {/* Desktop 4-Surface Switcher */}
       <nav className="sb-nav" aria-label="视图切换">
         <button
           type="button"
           className={`sb-nav-btn${surface === 'chat' ? ' active' : ''}`}
           onClick={() => onSurfaceChange('chat')}
         >
-          <MessageSquare size={13} />
+          <MessageSquare size={12} />
           <span>对话</span>
         </button>
         <button
@@ -383,15 +384,23 @@ export function Sidebar({
           className={`sb-nav-btn${surface === 'transcripts' ? ' active' : ''}`}
           onClick={() => onSurfaceChange('transcripts')}
         >
-          <BookOpen size={13} />
-          <span>归档检索</span>
+          <BookOpen size={12} />
+          <span>归档</span>
+        </button>
+        <button
+          type="button"
+          className={`sb-nav-btn${surface === 'agents' ? ' active' : ''}`}
+          onClick={() => onSurfaceChange('agents')}
+        >
+          <ScrollText size={12} />
+          <span>规则</span>
         </button>
         <button
           type="button"
           className={`sb-nav-btn${surface === 'settings' ? ' active' : ''}`}
           onClick={() => onSurfaceChange('settings')}
         >
-          <Settings size={13} />
+          <Settings size={12} />
           <span>设置</span>
         </button>
       </nav>

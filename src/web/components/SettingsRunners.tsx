@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from 'react';
 import {
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
   Loader2,
   RefreshCw,
+  ScrollText,
   XCircle,
 } from 'lucide-react';
 import {
@@ -24,6 +26,7 @@ export interface SettingsRunnersProps {
   preferences: SystemPreferencesDto | null;
   onRefreshRunner: (id: RunnerId) => Promise<void>;
   onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
+  onOpenAgentsMd?: () => void;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
@@ -32,6 +35,7 @@ export function SettingsRunners({
   preferences,
   onRefreshRunner,
   onSavePreferences,
+  onOpenAgentsMd,
   onToast,
 }: SettingsRunnersProps) {
   const [refreshingId, setRefreshingId] = useState<RunnerId | null>(null);
@@ -176,6 +180,26 @@ export function SettingsRunners({
           </div>
         </div>
       </section>
+
+      {onOpenAgentsMd && (
+        <section className="card" style={{ padding: '14px 18px' }}>
+          <div className="row-between">
+            <div className="row-gap" style={{ gap: 10 }}>
+              <ScrollText size={17} className="subtle" />
+              <div>
+                <h2 className="card-title">全局跨 Agent 规则 (AGENTS.md)</h2>
+                <p className="card-sub">
+                  统一管理 Claude、Codex、AGY、TraeX 共用的系统指令与个人偏好，所有会话持久生效。
+                </p>
+              </div>
+            </div>
+            <button type="button" className="btn sm" onClick={onOpenAgentsMd}>
+              <span>编辑 AGENTS.md</span>
+              <ArrowRight size={13} />
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Live Health Cards for All 4 Runners */}
       <div className="grid-2">

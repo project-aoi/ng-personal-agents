@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type {
   ActiveTurnSnapshot,
+  AgentsMdDto,
   MessageDto,
   SequencedLiveEvent,
   SessionDto,
@@ -657,5 +658,241 @@ describe('WebUI pure state reducer & SSE overlap-dedup', () => {
       },
     });
     expect(state.histories['s_active']?.commandOutput).toBeNull();
+  });
+
+  it('applies optimistic INTERRUPT_REQUESTED and heals stale isRunning on ACTIVE_TURN_CLEARED', () => {
+    let state = createInitialState();
+    const runningSession = makeSession({
+      id: 'sess_int',
+      isRunning: true,
+      activeTurnId: 'turn_int',
+    });
+
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 'sess_int',
+      data: {
+        session: runningSession,
+        messages: [makeMessage({ id: 'u1', sessionId: 'sess_int', seq: 1 })],
+        hasMore: false,
+        activeTurn: makeTurn({
+          sessionId: 'sess_int',
+          turnId: 'turn_int',
+          status: 'Writing…',
+          eventSeq: 10,
+        }),
+        queuedMessages: [],
+        eventSeq: 10,
+      },
+    });
+
+    // 0ms optimistic feedback when user clicks Stop
+    state = appReducer(state, { type: 'INTERRUPT_REQUESTED', sessionId: 'sess_int' });
+    expect(state.histories['sess_int']?.activeTurn?.status).toBe('Interrupting…');
+
+    // In-flight text delta arriving right after Stop must NOT overwrite Interrupting… alert status
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 11,
+        timestamp: 2500,
+        event: {
+          type: 'turn_delta',
+          sessionId: 'sess_int',
+          turnId: 'turn_int',
+          textDelta: 'trailing chunk',
+        },
+      },
+    });
+    expect(state.histories['sess_int']?.activeTurn?.status).toBe('Interrupting…');
+
+    // Server returns interrupted: false or activeTurn: null -> ACTIVE_TURN_CLEARED heals stuck running state
+    state = appReducer(state, { type: 'ACTIVE_TURN_CLEARED', sessionId: 'sess_int' });
+    expect(state.histories['sess_int']?.activeTurn).toBeNull();
+    expect(state.sessions['sess_int']?.isRunning).toBe(false);
+    expect(state.sessions['sess_int']?.activeTurnId).toBeUndefined();
+    expect(state.histories['sess_int']?.lastCompletedTurnId).toBe('turn_int');
+
+    // Also heals stale session.isRunning === true even when activeTurn was already null
+    state = appReducer(state, {
+      type: 'SESSION_UPSERT',
+      session: makeSession({ id: 'sess_stale', isRunning: true, activeTurnId: 'turn_ghost' }),
+    });
+    state = appReducer(state, { type: 'INTERRUPT_REQUESTED', sessionId: 'sess_stale' });
+    state = appReducer(state, { type: 'ACTIVE_TURN_CLEARED', sessionId: 'sess_stale' });
+    expect(state.sessions['sess_stale']?.isRunning).toBe(false);
+    expect(state.sessions['sess_stale']?.activeTurnId).toBeUndefined();
+  });
+
+  it('guards SESSIONS_LOADED against resurrecting stale isRunning: true after a turn finishes', () => {
+    let state = createInitialState();
+    const runningSnap = makeSession({
+      id: 'sess_guard',
+      isRunning: true,
+      activeTurnId: 'turn_old',
+      updatedAt: 3000,
+      lastMessagePreview: 'Working…',
+    });
+
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 'sess_guard',
+      data: {
+        session: runningSnap,
+        messages: [makeMessage({ id: 'u1', sessionId: 'sess_guard', seq: 1 })],
+        hasMore: false,
+        activeTurn: makeTurn({
+          sessionId: 'sess_guard',
+          turnId: 'turn_old',
+          eventSeq: 30,
+        }),
+        queuedMessages: [],
+        eventSeq: 30,
+      },
+    });
+
+    // Turn completes via SSE -> session is now idle (isRunning: false, activeTurn: null)
+    const doneMsg = makeMessage({
+      id: 'a1',
+      sessionId: 'sess_guard',
+      turnId: 'turn_old',
+      seq: 2,
+      role: 'assistant',
+      status: 'done',
+      content: 'Finished answer',
+      createdAt: 4000,
+    });
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 31,
+        timestamp: 4000,
+        event: {
+          type: 'turn_completed',
+          sessionId: 'sess_guard',
+          turnId: 'turn_old',
+          status: 'done',
+          message: doneMsg,
+        },
+      },
+    });
+    expect(state.sessions['sess_guard']?.isRunning).toBe(false);
+    expect(state.histories['sess_guard']?.activeTurn).toBeNull();
+
+    // Case 1: Out-of-order SESSIONS_LOADED with empty activeTurnId must NOT flip isRunning back to true
+    state = appReducer(state, {
+      type: 'SESSIONS_LOADED',
+      sessions: [
+        makeSession({
+          id: 'sess_guard',
+          isRunning: true,
+          activeTurnId: undefined,
+          updatedAt: 5000,
+        }),
+      ],
+      archived: false,
+    });
+    expect(state.sessions['sess_guard']?.isRunning).toBe(false);
+
+    // Case 2: Out-of-order SESSIONS_LOADED carrying already-completed turn_old must NOT resurrect running
+    state = appReducer(state, {
+      type: 'SESSIONS_LOADED',
+      sessions: [
+        makeSession({
+          id: 'sess_guard',
+          isRunning: true,
+          activeTurnId: 'turn_old',
+          updatedAt: 5500,
+        }),
+      ],
+      archived: false,
+    });
+    expect(state.sessions['sess_guard']?.isRunning).toBe(false);
+
+    // Case 3: Out-of-order SESSIONS_LOADED with older/equal updatedAt must NOT resurrect running
+    state = appReducer(state, {
+      type: 'SESSIONS_LOADED',
+      sessions: [
+        makeSession({
+          id: 'sess_guard',
+          isRunning: true,
+          activeTurnId: 'turn_mystery',
+          updatedAt: 4000,
+        }),
+      ],
+      archived: false,
+    });
+    expect(state.sessions['sess_guard']?.isRunning).toBe(false);
+
+    // Case 4: Genuinely newer non-empty activeTurnId with strictly newer updatedAt IS accepted
+    state = appReducer(state, {
+      type: 'SESSIONS_LOADED',
+      sessions: [
+        makeSession({
+          id: 'sess_guard',
+          isRunning: true,
+          activeTurnId: 'turn_brand_new',
+          updatedAt: 6000,
+        }),
+      ],
+      archived: false,
+    });
+    expect(state.sessions['sess_guard']?.isRunning).toBe(true);
+    expect(state.sessions['sess_guard']?.activeTurnId).toBe('turn_brand_new');
+  });
+
+  it('removes a cancelled queued message from queuedMessages immediately on MESSAGE_UPSERT', () => {
+    let state = createInitialState();
+    const qm = makeMessage({
+      id: 'q_cancel_1',
+      sessionId: 'sess_1',
+      seq: 12,
+      status: 'queued',
+      content: 'please wait',
+    });
+
+    state = appReducer(state, { type: 'MESSAGE_UPSERT', sessionId: 'sess_1', message: qm });
+    expect(state.histories['sess_1']?.queuedMessages.map((m) => m.id)).toEqual(['q_cancel_1']);
+
+    state = appReducer(state, {
+      type: 'MESSAGE_UPSERT',
+      sessionId: 'sess_1',
+      message: { ...qm, status: 'interrupted' },
+    });
+    expect(state.histories['sess_1']?.queuedMessages).toHaveLength(0);
+    expect(state.histories['sess_1']?.messages[0]?.status).toBe('interrupted');
+  });
+
+  it('stores AGENTS.md via AGENTS_MD_SET and updates live on agents_md_updated SSE event', () => {
+    let state = createInitialState();
+    expect(state.agentsMd).toBeNull();
+
+    const initialDoc: AgentsMdDto = {
+      path: '/home/desktop/.ng-personal-agents/AGENTS.md',
+      content: '# Rules\n\n- Use Chinese',
+      hash: 'sha256_aaa',
+      sizeBytes: 23,
+      updatedAt: 1000,
+    };
+    state = appReducer(state, { type: 'AGENTS_MD_SET', agentsMd: initialDoc });
+    expect(state.agentsMd).toEqual(initialDoc);
+
+    const updatedDoc: AgentsMdDto = {
+      path: '/home/desktop/.ng-personal-agents/AGENTS.md',
+      content: '# Rules\n\n- Use Chinese\n- Run tests before commit',
+      hash: 'sha256_bbb',
+      sizeBytes: 49,
+      updatedAt: 2500,
+    };
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 42,
+        timestamp: 2500,
+        event: { type: 'agents_md_updated', agentsMd: updatedDoc },
+      },
+    });
+    expect(state.agentsMd).toEqual(updatedDoc);
+    expect(state.lastEventSeq).toBe(42);
   });
 });

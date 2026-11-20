@@ -1,6 +1,8 @@
 // Complete typed HTTP REST client matching docs/api-contract.md.
 
 import type {
+  ActiveTurnSnapshot,
+  AgentsMdDto,
   AllowlistEntryDto,
   AttachmentMeta,
   BackendVariant,
@@ -41,6 +43,14 @@ export interface SendMessageResponse {
   action: 'started' | 'steered' | 'queued' | 'command';
   message?: MessageDto;
   commandReply?: string;
+}
+
+export interface InterruptSessionResponse {
+  ok: true;
+  interrupted: boolean;
+  cancelledQueuedCount?: number;
+  session?: SessionDto;
+  activeTurn?: ActiveTurnSnapshot | null;
 }
 
 export interface DirListingResponse {
@@ -240,10 +250,19 @@ export const api = {
       timeoutMs: 30_000,
     }),
 
-  interruptSession: (id: string) =>
-    request<{ ok: true; interrupted: boolean }>(
+  interruptSession: (id: string, opts?: { cancelQueued?: boolean }) =>
+    request<InterruptSessionResponse>(
       `/api/sessions/${encodeURIComponent(id)}/interrupt`,
-      { method: 'POST' },
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {}),
+      },
+    ),
+
+  cancelQueuedMessage: (id: string, messageId: string) =>
+    request<{ ok: true; message: MessageDto }>(
+      `/api/sessions/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}`,
+      { method: 'DELETE' },
     ),
 
   uploadAttachments: (id: string, files: File[]) => {
@@ -429,5 +448,14 @@ export const api = {
     request<{ preferences: SystemPreferencesDto }>('/api/system/preferences', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+
+  // 8. Global Cross-Agent Rules (AGENTS.md)
+  getAgentsMd: () => request<{ agentsMd: AgentsMdDto }>('/api/agents-md'),
+
+  updateAgentsMd: (content: string) =>
+    request<{ agentsMd: AgentsMdDto }>('/api/agents-md', {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
     }),
 };

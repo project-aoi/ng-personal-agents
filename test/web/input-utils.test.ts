@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENTS_MD_SNIPPETS,
+  appendAgentsMdSnippet,
+  reconcileAgentsMdUpdate,
+  type AgentsMdEditorSyncState,
+} from '../../src/web/utils/agents-md';
+import {
   formatBytes,
   formatDurationMs,
   formatRelativeTime,
@@ -14,6 +20,7 @@ import {
   markCompositionEnd,
   markCompositionStart,
   resolveComposerKeyAction,
+  shouldEscapeInterruptComposer,
 } from '../../src/web/utils/ime';
 import { isExactSlashCommandInput, matchSlashHints } from '../../src/web/utils/slash-hints';
 
@@ -81,13 +88,68 @@ describe('CJK IME composition guard', () => {
       ),
     ).toBe('submit');
   });
+
+  it('allows Escape to interrupt only inside an empty running composer with no slash menu or IME', () => {
+    const tracker = createImeTracker();
+    expect(
+      shouldEscapeInterruptComposer(
+        { key: 'Escape' },
+        tracker,
+        { isRunning: true, hasDraft: false, hasAttachments: false, slashMenuOpen: false },
+        5000,
+      ),
+    ).toBe(true);
+
+    // Must NOT interrupt when draft has text, slash menu is open, attachments exist, or not running
+    expect(
+      shouldEscapeInterruptComposer(
+        { key: 'Escape' },
+        tracker,
+        { isRunning: true, hasDraft: true, hasAttachments: false, slashMenuOpen: false },
+        5000,
+      ),
+    ).toBe(false);
+    expect(
+      shouldEscapeInterruptComposer(
+        { key: 'Escape' },
+        tracker,
+        { isRunning: true, hasDraft: false, hasAttachments: false, slashMenuOpen: true },
+        5000,
+      ),
+    ).toBe(false);
+    expect(
+      shouldEscapeInterruptComposer(
+        { key: 'Escape' },
+        tracker,
+        { isRunning: false, hasDraft: false, hasAttachments: false, slashMenuOpen: false },
+        5000,
+      ),
+    ).toBe(false);
+
+    markCompositionStart(tracker);
+    expect(
+      shouldEscapeInterruptComposer(
+        { key: 'Escape' },
+        tracker,
+        { isRunning: true, hasDraft: false, hasAttachments: false, slashMenuOpen: false },
+        5000,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe('slash-command autocomplete hints & path collision guard', () => {
-  it('returns primary commands on bare `/` and filters by prefix', () => {
+  it('returns primary commands on bare `/` and filters by prefix including /agents', () => {
     const bare = matchSlashHints('/');
-    expect(bare.length).toBeGreaterThanOrEqual(5);
+    expect(bare.length).toBeGreaterThanOrEqual(6);
     expect(bare.some((h) => h.name === 'clear')).toBe(true);
+    expect(bare.some((h) => h.name === 'agents')).toBe(true);
+
+    const agentsMatch = matchSlashHints('/a');
+    expect(agentsMatch.map((h) => h.name)).toEqual(['agents']);
+    expect(agentsMatch[0]?.usage).toBe('/agents [show|add <规则>|clear]');
+    expect(isExactSlashCommandInput('/a', agentsMatch)).toBe(false);
+    expect(isExactSlashCommandInput('/agents', agentsMatch)).toBe(true);
 
     const filtered = matchSlashHints('/mo');
     expect(filtered.map((h) => h.name)).toEqual(['model']);
@@ -106,7 +168,66 @@ describe('slash-command autocomplete hints & path collision guard', () => {
     expect(matchSlashHints('/tmp/app.log')).toEqual([]);
     expect(matchSlashHints('/home/desktop/dev')).toEqual([]);
     expect(matchSlashHints('/model sonnet')).toEqual([]);
+    expect(matchSlashHints('/agents add rule')).toEqual([]);
     expect(matchSlashHints('check /tmp/log')).toEqual([]);
+  });
+});
+
+describe('AGENTS.md editor snippet insertion & non-destructive live sync', () => {
+  it('appends starter snippets cleanly without clobbering existing rules', () => {
+    const first = appendAgentsMdSnippet('', AGENTS_MD_SNIPPETS[0]!.markdown);
+    expect(first).toContain('## 回复语言与风格');
+    expect(first.endsWith('\n')).toBe(true);
+
+    const combined = appendAgentsMdSnippet('# Personal Rules\n- Keep diffs small', AGENTS_MD_SNIPPETS[3]!.markdown);
+    expect(combined).toContain('# Personal Rules\n- Keep diffs small');
+    expect(combined).toContain('\n\n## Git 提交约定');
+  });
+
+  it('auto-syncs when clean, preserves user draft on conflict when dirty, and dedups own save echo', () => {
+    let sync: AgentsMdEditorSyncState = {
+      initialized: false,
+      draft: '',
+      baseContent: '',
+      baseHash: '',
+      externalUpdate: null,
+    };
+
+    const docV1 = {
+      path: '/home/desktop/.ng-personal-agents/AGENTS.md',
+      content: '# v1',
+      hash: 'h1',
+      sizeBytes: 4,
+      updatedAt: 1000,
+    };
+    const r1 = reconcileAgentsMdUpdate(sync, docV1);
+    expect(r1.kind).toBe('initialized');
+    sync = r1.state;
+
+    // Clean editor -> SSE external update auto-syncs immediately
+    const docV2 = { ...docV1, content: '# v2 from agent', hash: 'h2', sizeBytes: 15, updatedAt: 2000 };
+    const r2 = reconcileAgentsMdUpdate(sync, docV2);
+    expect(r2.kind).toBe('auto_synced');
+    expect(r2.state.draft).toBe('# v2 from agent');
+    sync = r2.state;
+
+    // User types local unsaved changes -> dirty editor
+    sync = { ...sync, draft: '# v2 + my local typing' };
+
+    // SSE echo matching user's exact draft (e.g. own save arriving via SSE before PUT resolves) -> noop, no conflict
+    const docEcho = { ...docV1, content: '# v2 + my local typing', hash: 'h3_self', updatedAt: 2500 };
+    const rSelf = reconcileAgentsMdUpdate(sync, docEcho);
+    expect(rSelf.kind).toBe('noop');
+    expect(rSelf.state.externalUpdate).toBeNull();
+    expect(rSelf.state.baseHash).toBe('h3_self');
+
+    // Now user edits again and an Agent updates disk concurrently -> conflict banner without wiping draft!
+    sync = { ...rSelf.state, draft: '# unsaved local edit' };
+    const docAgent = { ...docV1, content: '# updated by Feishu agent', hash: 'h4_agent', updatedAt: 3000 };
+    const rConflict = reconcileAgentsMdUpdate(sync, docAgent);
+    expect(rConflict.kind).toBe('conflict');
+    expect(rConflict.state.draft).toBe('# unsaved local edit');
+    expect(rConflict.state.externalUpdate).toEqual(docAgent);
   });
 });
 

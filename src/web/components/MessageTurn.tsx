@@ -2,7 +2,7 @@
 // AI responses flow directly as warm editorial prose (NO boxed card!).
 
 import { memo, useState } from 'react';
-import { AlertTriangle, Check, Copy, FileText } from 'lucide-react';
+import { AlertTriangle, Check, Copy, FileText, Loader2, Square, X } from 'lucide-react';
 import type { ActiveTurnSnapshot, AttachmentMeta, MessageDto } from '../../shared/protocol';
 import { copyTextToClipboard } from '../utils/clipboard';
 import {
@@ -63,9 +63,13 @@ function AttachmentsList({
 export const MessageTurn = memo(function MessageTurn({
   message,
   onImageClick,
+  onCancelQueued,
+  cancelling = false,
 }: {
   message: MessageDto;
   onImageClick: (src: string, alt?: string) => void;
+  onCancelQueued?: () => void;
+  cancelling?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -101,6 +105,19 @@ export const MessageTurn = memo(function MessageTurn({
           {message.status === 'queued' && <span className="badge warn">排队等待</span>}
           {message.status === 'interrupted' && <span className="badge neutral">已中断</span>}
           <span className="tabular">{formatClock(message.createdAt)}</span>
+          {message.status === 'queued' && onCancelQueued && (
+            <button
+              type="button"
+              className="btn xs ghost queued-cancel-btn"
+              disabled={cancelling}
+              onClick={onCancelQueued}
+              title="取消这条排队消息"
+              aria-label="取消排队消息"
+            >
+              {cancelling ? <Loader2 size={11} className="spin" /> : <X size={11} />}
+              <span>取消</span>
+            </button>
+          )}
         </div>
         {message.content.trim().length > 0 && (
           <div className="turn-user-bubble">{message.content}</div>
@@ -208,19 +225,24 @@ export const MessageTurn = memo(function MessageTurn({
 export function LiveTurnView({
   turn,
   onImageClick,
+  onInterrupt,
+  interrupting = false,
 }: {
   turn: ActiveTurnSnapshot;
   onImageClick: (src: string, alt?: string) => void;
+  onInterrupt?: () => void;
+  interrupting?: boolean;
 }) {
   const hasProse = turn.partialText.trim().length > 0;
   const hasTrace = turn.thinkingText.trim().length > 0 || turn.tools.length > 0;
   const formattedStatus = formatTurnStatus(turn.status);
+  const isInterrupting = interrupting || /^interrupting/i.test(turn.status.trim());
 
   return (
     <article className="turn-ai" aria-live="polite">
       <div className="turn-ai-head">
         <div className="turn-ai-who">
-          <span className="dot live" />
+          <span className={`dot ${isInterrupting ? 'warn' : 'live'}`} />
           <span className="turn-ai-label">{runnerLabel(turn.runner)}</span>
           {turn.model && <span className="mono subtle">{turn.model}</span>}
           {turn.effort && <span className="badge neutral mono">{turn.effort}</span>}
@@ -233,6 +255,23 @@ export function LiveTurnView({
             <span className="subtle">{formattedStatus.text}</span>
           )}
         </div>
+        {onInterrupt && (
+          <button
+            type="button"
+            className="btn xs danger live-stop-pill"
+            disabled={interrupting}
+            onClick={onInterrupt}
+            title="立即停止当前输出"
+            aria-label="停止当前输出"
+          >
+            {interrupting ? (
+              <Loader2 size={10} className="spin" />
+            ) : (
+              <Square size={9} fill="currentColor" />
+            )}
+            <span>{isInterrupting ? '中断中' : '停止'}</span>
+          </button>
+        )}
       </div>
 
       <TurnTrace

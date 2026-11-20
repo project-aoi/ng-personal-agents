@@ -15,6 +15,12 @@ const SLASH_HINTS: readonly SlashCommandHint[] = [
   { name: 'stop', usage: '/stop', description: '立即中断正在执行的轮次', webPrimary: true },
   { name: 'model', usage: '/model [runner] <模型名>', description: '查看或切换当前引擎/模型', webPrimary: true },
   { name: 'effort', usage: '/effort <low|medium|high|xhigh|default>', description: '调整推理强度', webPrimary: true },
+  {
+    name: 'agents',
+    usage: '/agents [show|add <规则>|clear]',
+    description: '查看或更新全局跨 Agent 规则 (AGENTS.md)',
+    webPrimary: true,
+  },
   { name: 'new', usage: '/new [标题]', description: '新建并切换到一个独立会话', webPrimary: true },
   { name: 'status', usage: '/status', description: '查看当前会话与 Runner 状态', webPrimary: true },
   { name: 'help', usage: '/help', description: '查看所有可用命令', webPrimary: true },

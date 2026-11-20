@@ -180,6 +180,54 @@ describe('SSE live stream URL & HTTP REST client contract alignment', () => {
     expect(cmdRes.action).toBe('command');
     expect(cmdRes.commandReply).toBe('Status OK');
   });
+
+  it('aligns AGENTS.md, interruptSession, and cancelQueuedMessage REST contracts', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, init });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            interrupted: false,
+            activeTurn: null,
+            message: { id: 'msg_q1', status: 'interrupted' },
+            agentsMd: {
+              path: '/home/desktop/.ng-personal-agents/AGENTS.md',
+              content: '# Rules',
+              hash: 'abc123',
+              sizeBytes: 7,
+              updatedAt: 1000,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    const getRes = await api.getAgentsMd();
+    expect(calls[0]?.url).toBe('/api/agents-md');
+    expect(getRes.agentsMd.hash).toBe('abc123');
+
+    await api.updateAgentsMd('# Updated Rules');
+    expect(calls[1]?.url).toBe('/api/agents-md');
+    expect(calls[1]?.init?.method).toBe('PUT');
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ content: '# Updated Rules' });
+
+    const intRes = await api.interruptSession('sess_42', { cancelQueued: true });
+    expect(calls[2]?.url).toBe('/api/sessions/sess_42/interrupt');
+    expect(calls[2]?.init?.method).toBe('POST');
+    expect(JSON.parse(String(calls[2]?.init?.body))).toEqual({ cancelQueued: true });
+    expect(intRes.interrupted).toBe(false);
+    expect(intRes.activeTurn).toBeNull();
+
+    const cancelRes = await api.cancelQueuedMessage('sess_42', 'msg_q1');
+    expect(calls[3]?.url).toBe('/api/sessions/sess_42/messages/msg_q1');
+    expect(calls[3]?.init?.method).toBe('DELETE');
+    expect(cancelRes.message.status).toBe('interrupted');
+  });
 });
 
 describe('Turn status localization & transcript YAML frontmatter parser', () => {
