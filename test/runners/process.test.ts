@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AsyncQueue,
+  createCachedCatalog,
+  createNdjsonSplitter,
+  formatAttachmentsForPrompt,
+  spawnDetached,
+  terminateProcessTree,
+} from '../../src/server/runners/process.js';
+
+describe('runners/process helpers', () => {
+  it('splits NDJSON across arbitrary byte boundaries including multi-byte CJK', () => {
+    const lines: string[] = [];
+    const splitter = createNdjsonSplitter((line) => lines.push(line));
+
+    const payload = Buffer.from('{"text":"你好世界"}\r\n{"text":"第二行"}\n{"tail":true}', 'utf8');
+    // Split directly in the middle of a 3-byte UTF-8 CJK character!
+    splitter.push(payload.subarray(0, 11));
+    splitter.push(payload.subarray(11, 25));
+    splitter.push(payload.subarray(25));
+    splitter.flush();
+
+    expect(lines).toEqual([
+      '{"text":"你好世界"}',
+      '{"text":"第二行"}',
+      '{"tail":true}',
+    ]);
+  });
+
+  it('AsyncQueue delivers items FIFO, supports close and fail', async () => {
+    const q = new AsyncQueue<number>();
+    const pending = q.next();
+    q.push(1);
+    q.push(2);
+    q.close();
+
+    expect(await pending).toEqual({ done: false, value: 1 });
+    expect(await q.next()).toEqual({ done: false, value: 2 });
+    expect(await q.next()).toEqual({ done: true, value: undefined });
+
+    const q2 = new AsyncQueue<string>();
+    const pendingErr = q2.next();
+    q2.fail(new Error('boom'));
+    await expect(pendingErr).rejects.toThrow('boom');
+  });
+
+  it('createCachedCatalog deduplicates concurrent fetches, enforces TTL, first-call budget, and force', async () => {
+    let calls = 0;
+    const catalog = createCachedCatalog<string>({
+      refreshIntervalMs: 60_000,
+      firstCallBudgetMs: 60,
+      fallback: () => ['fallback-model'],
+      fetch: async () => {
+        calls += 1;
+        await new Promise((r) => setTimeout(r, 140));
+        return [`live-model-${calls}`];
+      },
+    });
+
+    // First call exceeds budget -> returns fallback fast while refresh continues in background
+    const started = Date.now();
+    const first = await catalog.get();
+    expect(first).toEqual(['fallback-model']);
+    expect(Date.now() - started).toBeLessThan(120);
+
+    // Wait for background refresh to land
+    await new Promise((r) => setTimeout(r, 150));
+    const second = await catalog.get();
+    expect(second).toEqual(['live-model-1']);
+    expect(calls).toBe(1);
+
+    // Force refresh waits for live fetch
+    const forced = await catalog.get({ force: true });
+    expect(forced).toEqual(['live-model-2']);
+    expect(calls).toBe(2);
+  });
+
+  it('terminateProcessTree cleanly reaps detached child and grandchild processes', async () => {
+    const child = spawnDetached(process.execPath, [
+      '-e',
+      `
+      const { spawn } = require('node:child_process');
+      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { stdio: 'ignore' });
+      process.stdout.write(String(grand.pid) + '\\n');
+      process.on('SIGINT', () => {}); // Ignore SIGINT to force escalation
+      setInterval(() => {}, 10000);
+      `,
+    ]);
+
+    const grandPid = await new Promise<number>((resolve, reject) => {
+      let buf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('\n')) {
+          resolve(Number(buf.trim()));
+        }
+      });
+      child.once('error', reject);
+    });
+
+    expect(grandPid).toBeGreaterThan(0);
+
+    await terminateProcessTree(child, {
+      firstSignal: 'SIGINT',
+      sigtermAfterMs: 50,
+      sigkillAfterMs: 100,
+    });
+
+    // Wait a moment for OS to reap process group
+    await new Promise((r) => setTimeout(r, 100));
+    let grandAlive = true;
+    try {
+      process.kill(grandPid, 0);
+    } catch {
+      grandAlive = false;
+    }
+    expect(grandAlive).toBe(false);
+  });
+
+  it('formatAttachmentsForPrompt appends local paths cleanly', () => {
+    const out = formatAttachmentsForPrompt('Check this screenshot', [
+      {
+        id: 'a1',
+        name: 'shot.png',
+        path: '/tmp/shot.png',
+        url: '/api/attachments/shot.png',
+        mimeType: 'image/png',
+        sizeBytes: 1234,
+        isImage: true,
+      },
+    ]);
+    expect(out).toContain('Check this screenshot');
+    expect(out).toContain('- [image] shot.png: /tmp/shot.png');
+  });
+});

@@ -1,0 +1,236 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const args = process.argv.slice(2);
+
+if (args.includes('--version')) {
+  process.stdout.write('1.5.13\n');
+  process.exit(0);
+}
+
+if (args.includes('models')) {
+  process.stderr.write('\r⠋ Fetching available models...\r⠙ Fetching available models...\n');
+  if (args.includes('--output-format') && args.includes('json')) {
+    process.stdout.write(
+      JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        response: 'gemini-4-neon-high\tGemini 4 Neon (High)\n',
+        command: {
+          name: 'models',
+          data: {
+            models: [
+              { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+              { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+              { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+            ],
+          },
+        },
+      }) + '\n',
+    );
+  } else {
+    process.stdout.write('gemini-4-neon-high\tGemini 4 Neon (High)\n');
+  }
+  process.exit(0);
+}
+
+const recordFile = process.env.MOCK_AGY_RECORD_FILE;
+const record = (entry) => {
+  if (!recordFile) return;
+  fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
+};
+
+const emit = (obj) => {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+};
+
+const printArg = args.find((a) => a.startsWith('--print='));
+const convIdx = args.indexOf('--conversation');
+const requestedConv = convIdx >= 0 ? args[convIdx + 1] : undefined;
+const useStdin = args.includes('--input-format') && args.includes('stream-json');
+
+async function readPrompt() {
+  if (printArg !== undefined) {
+    return printArg.slice('--print='.length);
+  }
+  if (useStdin) {
+    return new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.once('line', (line) => {
+        rl.close();
+        try {
+          const parsed = JSON.parse(line);
+          resolve(String(parsed?.message?.content ?? ''));
+        } catch {
+          resolve(line);
+        }
+      });
+    });
+  }
+  return '';
+}
+
+const prompt = await readPrompt();
+record({ kind: 'run', args, promptLength: prompt.length, promptPreview: prompt.slice(0, 200), useStdin });
+
+if (prompt.includes('[STALL_ONCE]')) {
+  const counterFile = process.env.MOCK_AGY_STALL_COUNTER;
+  const count = counterFile && fs.existsSync(counterFile)
+    ? Number(fs.readFileSync(counterFile, 'utf8'))
+    : 0;
+  if (counterFile) fs.writeFileSync(counterFile, String(count + 1));
+  if (count === 0) {
+    // Stall silently with zero output until killed by watchdog!
+    setInterval(() => {}, 10_000);
+    await new Promise(() => {});
+  }
+}
+
+if (prompt.includes('[HANG]')) {
+  emit({ event: 'init', init: { conversation_id: 'agy-conv-hang', model: 'gemini-4-neon-high' } });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+if (prompt.includes('[EXIT3_TIMEOUT]')) {
+  const convId = requestedConv || 'agy-conv-timeout';
+  emit({ event: 'init', init: { conversation_id: convId } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'agent_response',
+      text_delta: 'Partial output before timeout',
+    },
+  });
+  emit({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'ERROR',
+      response: 'Partial output before timeout',
+      finished_reason: 'print_timeout',
+      duration_seconds: 1800,
+      num_turns: 1,
+    },
+  });
+  process.stderr.write('[agy] print timeout after 30m\n');
+  process.exit(3);
+}
+
+const convId = prompt.includes('[SILENT_RESET]')
+  ? 'agy-conv-brand-new-uuid'
+  : requestedConv || 'agy-conv-001';
+
+emit({
+  event: 'init',
+  init: {
+    conversation_id: convId,
+    model: 'gemini-4-neon-high',
+  },
+});
+
+if (prompt.includes('[RESULT_ONLY]')) {
+  emit({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: 'Only in result.response',
+      duration_seconds: 0.8,
+      num_turns: 1,
+      usage: {
+        input_tokens: 50,
+        output_tokens: 12,
+        thinking_tokens: 0,
+        cache_read_tokens: 10,
+        total_tokens: 62,
+      },
+    },
+  });
+  process.exit(0);
+}
+
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: convId,
+    step_index: 1,
+    state: 'ACTIVE',
+    step_type: 'thinking',
+    thinking_delta: 'Inspecting project...',
+  },
+});
+
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: convId,
+    step_index: 2,
+    state: 'ACTIVE',
+    step_type: 'tool',
+    tool_info: {
+      name: 'run_command',
+      parameters: { CommandLine: 'ls -la' },
+    },
+  },
+});
+
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: convId,
+    step_index: 2,
+    state: 'DONE',
+    step_type: 'tool',
+    tool_info: {
+      name: 'run_command',
+      parameters: { CommandLine: 'ls -la' },
+      output: 'package.json\nsrc\n',
+    },
+  },
+});
+
+const replyText = `AGY reply (len=${prompt.length})`;
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: convId,
+    step_index: 3,
+    state: 'ACTIVE',
+    step_type: 'agent_response',
+    text_delta: replyText.slice(0, 10),
+  },
+});
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: convId,
+    step_index: 3,
+    state: 'DONE',
+    step_type: 'agent_response',
+    text_delta: replyText.slice(10),
+  },
+});
+
+emit({
+  event: 'result',
+  result: {
+    conversation_id: convId,
+    status: 'SUCCESS',
+    response: replyText,
+    duration_seconds: 1.5,
+    num_turns: 1,
+    usage: {
+      input_tokens: 180,
+      output_tokens: 24,
+      thinking_tokens: 15,
+      cache_read_tokens: 40,
+      total_tokens: 219,
+    },
+  },
+});
+process.exit(0);

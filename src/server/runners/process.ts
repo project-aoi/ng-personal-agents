@@ -1,0 +1,526 @@
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { promisify } from 'node:util';
+
+import type { AttachmentMeta } from '../../shared/protocol.js';
+
+const execFileAsync = promisify(execFile);
+
+export class AsyncQueue<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<{
+    resolve: (value: IteratorResult<T>) => void;
+    reject: (reason?: unknown) => void;
+  }> = [];
+  private closed = false;
+  private failure: unknown = null;
+
+  push(item: T): void {
+    if (this.closed || this.failure !== null) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter.resolve({ done: false, value: item });
+      return;
+    }
+    this.items.push(item);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.resolve({ done: true, value: undefined });
+    }
+  }
+
+  fail(err: unknown): void {
+    if (this.failure !== null || this.closed) return;
+    this.failure = err;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.reject(err);
+    }
+  }
+
+  next(): Promise<IteratorResult<T>> {
+    if (this.items.length > 0) {
+      return Promise.resolve({ done: false, value: this.items.shift()! });
+    }
+    if (this.failure !== null) {
+      return Promise.reject(this.failure);
+    }
+    if (this.closed) {
+      return Promise.resolve({ done: true, value: undefined });
+    }
+    return new Promise<IteratorResult<T>>((resolve, reject) => {
+      this.waiters.push({ resolve, reject });
+    });
+  }
+}
+
+export interface NdjsonSplitter {
+  push(chunk: Buffer | string): void;
+  flush(): void;
+}
+
+/**
+ * Splits arbitrary UTF-8 byte/string chunks into newline-delimited lines.
+ * Uses StringDecoder so multi-byte characters (e.g. CJK) split across chunk
+ * boundaries never corrupt.
+ */
+export function createNdjsonSplitter(onLine: (line: string) => void): NdjsonSplitter {
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+
+  const drainLines = (): void => {
+    let newlineIndex = buffer.indexOf('\n');
+    while (newlineIndex !== -1) {
+      let line = buffer.slice(0, newlineIndex);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      buffer = buffer.slice(newlineIndex + 1);
+      onLine(line);
+      newlineIndex = buffer.indexOf('\n');
+    }
+  };
+
+  return {
+    push(chunk: Buffer | string): void {
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+      drainLines();
+    },
+    flush(): void {
+      buffer += decoder.end();
+      drainLines();
+      if (buffer.length > 0) {
+        const trailing = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+        buffer = '';
+        onLine(trailing);
+      }
+    },
+  };
+}
+
+export function buildChildEnv(
+  overrides?: Record<string, string | undefined>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value === 'string') env[key] = value;
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) {
+        delete env[key];
+      } else {
+        env[key] = value;
+      }
+    }
+  }
+  return env;
+}
+
+export interface SpawnDetachedOptions {
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Spawns a CLI subprocess in its own POSIX process group (`detached: true`)
+ * so SIGINT/SIGTERM/SIGKILL can cleanly reap the entire process tree.
+ * Always inherits the owner's real `$HOME` and environment.
+ */
+export function spawnDetached(
+  command: string,
+  args: string[],
+  options: SpawnDetachedOptions = {},
+): ChildProcessWithoutNullStreams {
+  return spawn(command, args, {
+    cwd: options.cwd,
+    env: buildChildEnv(options.env),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  });
+}
+
+export function isProcessExited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+export function killProcessGroup(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): boolean {
+  if (isProcessExited(child)) return false;
+  if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch {
+      // Fall through to direct child kill (e.g., ESRCH or non-group-leader).
+    }
+  }
+  try {
+    return child.kill(signal);
+  } catch {
+    return false;
+  }
+}
+
+export interface TerminateOptions {
+  firstSignal?: 'SIGINT' | 'SIGTERM';
+  sigtermAfterMs?: number;
+  sigkillAfterMs?: number;
+}
+
+/**
+ * Gracefully terminates a detached child process tree using signal escalation:
+ * `firstSignal` (default SIGINT) -> optional SIGTERM -> SIGKILL.
+ * Resolves as soon as the process exits or after final escalation.
+ */
+export function terminateProcessTree(
+  child: ChildProcessWithoutNullStreams,
+  options: TerminateOptions = {},
+): Promise<void> {
+  if (isProcessExited(child)) return Promise.resolve();
+
+  const firstSignal = options.firstSignal ?? 'SIGINT';
+  const sigtermAfterMs = options.sigtermAfterMs;
+  const sigkillAfterMs = options.sigkillAfterMs ?? 1_500;
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      for (const timer of timers) clearTimeout(timer);
+      resolve();
+    };
+
+    child.once('close', done);
+    child.once('exit', done);
+
+    killProcessGroup(child, firstSignal);
+
+    if (firstSignal === 'SIGINT' && typeof sigtermAfterMs === 'number' && sigtermAfterMs > 0) {
+      const termTimer = setTimeout(() => {
+        if (!settled && !isProcessExited(child)) {
+          killProcessGroup(child, 'SIGTERM');
+        }
+      }, sigtermAfterMs);
+      termTimer.unref();
+      timers.push(termTimer);
+    }
+
+    const totalKillDelay =
+      firstSignal === 'SIGINT' && typeof sigtermAfterMs === 'number' && sigtermAfterMs > 0
+        ? sigtermAfterMs + sigkillAfterMs
+        : sigkillAfterMs;
+
+    const killTimer = setTimeout(() => {
+      if (!settled && !isProcessExited(child)) {
+        killProcessGroup(child, 'SIGKILL');
+      }
+      // Give kernel a brief moment to emit close/exit, then release caller regardless.
+      const finishTimer = setTimeout(done, 250);
+      finishTimer.unref();
+      timers.push(finishTimer);
+    }, totalKillDelay);
+    killTimer.unref();
+    timers.push(killTimer);
+  });
+}
+
+export interface ExecCommandResult {
+  ok: boolean;
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+}
+
+export async function execCommand(
+  command: string,
+  args: string[],
+  options: {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    timeoutMs?: number;
+    maxBuffer?: number;
+  } = {},
+): Promise<ExecCommandResult> {
+  try {
+    const result = await execFileAsync(command, args, {
+      cwd: options.cwd,
+      env: buildChildEnv(options.env),
+      timeout: options.timeoutMs ?? 5_000,
+      maxBuffer: options.maxBuffer ?? 5 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return {
+      ok: true,
+      code: 0,
+      stdout: String(result.stdout ?? ''),
+      stderr: String(result.stderr ?? ''),
+    };
+  } catch (err) {
+    const failure = err as NodeJS.ErrnoException & {
+      code?: string | number;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+    };
+    return {
+      ok: false,
+      code: typeof failure.code === 'number' ? failure.code : null,
+      stdout: String(failure.stdout ?? ''),
+      stderr: String(failure.stderr ?? ''),
+      error: err instanceof Error ? err : new Error(String(err)),
+    };
+  }
+}
+
+export function expandHomePath(value: string, homeDir: string = os.homedir()): string {
+  if (value === '~') return homeDir;
+  if (value.startsWith('~/')) return path.join(homeDir, value.slice(2));
+  return value;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure-Node PATH lookup (avoids spawning `which` on every health check).
+ */
+export function resolveBinaryPath(
+  command: string,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    const expanded = expandHomePath(trimmed, env.HOME || os.homedir());
+    return isExecutableFile(expanded) ? path.resolve(expanded) : undefined;
+  }
+
+  const pathEnv = env.PATH || '';
+  const exts =
+    process.platform === 'win32'
+      ? (env.PATHEXT || '.EXE;.CMD;.BAT').split(';').filter(Boolean)
+      : [''];
+
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${trimmed}${ext}`);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+export async function detectCliVersion(
+  command: string,
+  versionArgs: string[] = ['--version'],
+  env?: Record<string, string | undefined>,
+): Promise<{ binaryPath?: string; version?: string; error?: string }> {
+  const binaryPath = resolveBinaryPath(command, env ? buildChildEnv(env) : process.env);
+  const res = await execCommand(command, versionArgs, { timeoutMs: 4_000, env });
+  const raw = `${res.stdout}\n${res.stderr}`.trim();
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (res.ok && firstLine) {
+    return { binaryPath: binaryPath ?? command, version: firstLine };
+  }
+  if (binaryPath && firstLine) {
+    return { binaryPath, version: firstLine };
+  }
+  const errno = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  if (errno === 'ENOENT') {
+    return { error: `Command not found: ${command}` };
+  }
+  return {
+    binaryPath,
+    error: res.error?.message || firstLine || `Failed to run ${command} ${versionArgs.join(' ')}`,
+  };
+}
+
+const keychainCache = new Map<string, { at: number; found: boolean }>();
+const KEYCHAIN_CACHE_TTL_MS = 60_000;
+
+/**
+ * macOS login-keychain metadata probe (no `-w`, never triggers unlock prompt).
+ */
+export function probeKeychainEntry(service: string, account?: string): boolean {
+  if (process.platform !== 'darwin') return false;
+  const key = `${service}\u0000${account ?? ''}`;
+  const now = Date.now();
+  const cached = keychainCache.get(key);
+  if (cached && now - cached.at < KEYCHAIN_CACHE_TTL_MS) {
+    return cached.found;
+  }
+
+  const args = ['find-generic-password', '-s', service];
+  if (account) args.push('-a', account);
+
+  let found = false;
+  try {
+    execFileSync('security', args, { timeout: 3_000, stdio: 'ignore' });
+    found = true;
+  } catch {
+    found = false;
+  }
+  keychainCache.set(key, { at: now, found });
+  return found;
+}
+
+export function isRootUser(): boolean {
+  return typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
+export function dedupeDirectories(dirs: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const dir of dirs) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const normalized = path.resolve(trimmed);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+export function truncateText(text: string, maxLen = 500): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+export function summarizeToolInput(input: unknown, maxLen = 500): string | undefined {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    return trimmed ? truncateText(trimmed, maxLen) : undefined;
+  }
+  if (typeof input === 'object' && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'prompt']) {
+      const candidate = record[key];
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return truncateText(candidate.trim(), maxLen);
+      }
+    }
+  }
+  try {
+    const json = JSON.stringify(input);
+    return json && json !== '{}' ? truncateText(json, maxLen) : undefined;
+  } catch {
+    return truncateText(String(input), maxLen);
+  }
+}
+
+export function formatAttachmentsForPrompt(
+  prompt: string,
+  attachments?: AttachmentMeta[],
+): string {
+  if (!attachments || attachments.length === 0) return prompt;
+  const lines = attachments.map((att) => {
+    const kind = att.isImage ? 'image' : 'file';
+    return `- [${kind}] ${att.name}: ${att.path}`;
+  });
+  return `${prompt}\n\nAttached files (local paths on disk; inspect with your file-reading tool if relevant):\n${lines.join('\n')}`;
+}
+
+export interface CachedCatalogOptions<T> {
+  refreshIntervalMs?: number;
+  firstCallBudgetMs?: number;
+  fetch: () => Promise<T[]>;
+  fallback: () => T[];
+}
+
+export interface CachedCatalog<T> {
+  get(opts?: { force?: boolean }): Promise<T[]>;
+  clear(): void;
+}
+
+/**
+ * TTL-cached, singleflight model catalog with a non-blocking first-call budget
+ * so slow CLI model queries (e.g. `agy models`) never stall interactive APIs.
+ */
+export function createCachedCatalog<T>(options: CachedCatalogOptions<T>): CachedCatalog<T> {
+  const refreshIntervalMs = options.refreshIntervalMs ?? 5 * 60 * 1000;
+  const firstCallBudgetMs = options.firstCallBudgetMs ?? 2_500;
+
+  let cachedItems: T[] | undefined;
+  let lastAttemptAt = 0;
+  let inFlight: Promise<T[]> | undefined;
+
+  return {
+    async get(opts = {}): Promise<T[]> {
+      const now = Date.now();
+      if (!opts.force && cachedItems && now - lastAttemptAt < refreshIntervalMs) {
+        return cachedItems;
+      }
+
+      if (!inFlight) {
+        lastAttemptAt = now;
+        inFlight = (async () => {
+          try {
+            const fetched = await options.fetch();
+            if (fetched.length > 0) {
+              cachedItems = fetched;
+              return fetched;
+            }
+          } catch {
+            // Fall through to cached or fallback list.
+          }
+          const fallback = cachedItems ?? options.fallback();
+          cachedItems = fallback;
+          return fallback;
+        })().finally(() => {
+          inFlight = undefined;
+        });
+      }
+
+      if (opts.force) return inFlight;
+      if (cachedItems) return cachedItems;
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const budget = new Promise<T[]>((resolve) => {
+        timer = setTimeout(() => resolve(options.fallback()), firstCallBudgetMs);
+        timer.unref();
+      });
+
+      try {
+        return await Promise.race([inFlight, budget]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+    clear(): void {
+      cachedItems = undefined;
+      lastAttemptAt = 0;
+    },
+  };
+}

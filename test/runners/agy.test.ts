@@ -1,0 +1,297 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { StreamEvent } from '../../src/shared/protocol.js';
+import type { TurnResult } from '../../src/server/runners/types.js';
+import {
+  AgyCliRunner,
+  modelHasEffortSuffix,
+  parseAgyModelsOutput,
+} from '../../src/server/runners/agy.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MOCK_AGY = path.join(__dirname, 'fixtures', 'mock-agy.mjs');
+
+async function collectTurn(
+  gen: AsyncGenerator<StreamEvent, TurnResult, void>,
+  onEvent?: (event: StreamEvent) => Promise<void> | void,
+): Promise<{ events: StreamEvent[]; result: TurnResult }> {
+  const events: StreamEvent[] = [];
+  while (true) {
+    const next = await gen.next();
+    if (next.done) return { events, result: next.value };
+    events.push(next.value);
+    if (onEvent) await onEvent(next.value);
+  }
+}
+
+function readRecords(file: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+describe('AgyCliRunner (mock CLI)', () => {
+  let tmpDir: string;
+  let recordFile: string;
+  let stallCounterFile: string;
+  let prevEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ngpa-agy-test-'));
+    recordFile = path.join(tmpDir, 'agy-records.jsonl');
+    stallCounterFile = path.join(tmpDir, 'stall-count.txt');
+    prevEnv = {
+      MOCK_AGY_RECORD_FILE: process.env.MOCK_AGY_RECORD_FILE,
+      MOCK_AGY_STALL_COUNTER: process.env.MOCK_AGY_STALL_COUNTER,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    };
+    process.env.MOCK_AGY_RECORD_FILE = recordFile;
+    process.env.MOCK_AGY_STALL_COUNTER = stallCounterFile;
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+  });
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('detects model effort suffixes accurately', () => {
+    expect(modelHasEffortSuffix('gemini-4-neon-high')).toBe(true);
+    expect(modelHasEffortSuffix('gemini-4-neon-xhigh')).toBe(true);
+    expect(modelHasEffortSuffix('Gemini 4 Neon (High)')).toBe(true);
+    expect(modelHasEffortSuffix('Claude Opus 5.5 (Low)')).toBe(true);
+    expect(modelHasEffortSuffix('gemini-4-neon')).toBe(false);
+    expect(modelHasEffortSuffix(undefined)).toBe(false);
+  });
+
+  it('handles leading-dash prompts safely, injects Turn-1 system hint, omits conflicting --effort, and parses stream-json without duplicating result.response', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+    const handle = runner.createHandle('agy-sess-1');
+    const transcriptsDir = path.join(tmpDir, 'transcripts');
+    fs.mkdirSync(transcriptsDir, { recursive: true });
+
+    // Turn 1: prompt starts with `-` AND model already includes `-high`
+    const t1 = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: '- list files starting with dash',
+          systemPrompt: 'Static transcript search hint',
+          cwd: tmpDir,
+          addDirs: [transcriptsDir],
+          model: 'gemini-4-neon-high',
+          effort: 'medium', // MUST be omitted because model has `-high`!
+        },
+        new AbortController().signal,
+      ),
+    );
+
+    expect(t1.result.error).toBeUndefined();
+    expect(t1.result.providerSessionId).toBe('agy-conv-001');
+    expect(t1.result.sessionReset).toBeUndefined();
+    // Streamed deltas must NOT be duplicated by result.response
+    const deltaText = t1.events
+      .filter((e): e is Extract<StreamEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    expect(deltaText).toBe(t1.result.finalText);
+    expect(t1.events.some((e) => e.type === 'thinking_delta' && e.text.includes('Inspecting'))).toBe(true);
+    expect(t1.events.some((e) => e.type === 'tool_start' && e.toolName === 'run_command')).toBe(true);
+    expect(
+      t1.events.some((e) => e.type === 'tool_end' && e.outputSummary?.includes('package.json')),
+    ).toBe(true);
+    expect(t1.result.usage).toEqual({
+      inputTokens: 180,
+      outputTokens: 24,
+      cacheReadTokens: 40,
+      cacheCreationTokens: 0,
+      thinkingTokens: 15,
+      durationMs: 1500,
+    });
+
+    // Turn 2: resumed with base model `gemini-4-neon` (no effort suffix) -> MUST pass `--effort` AND omit Turn-1 `<system-context>`
+    const t2 = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: 'Follow-up turn',
+          systemPrompt: 'Static transcript search hint',
+          providerSessionId: 'agy-conv-001',
+          cwd: tmpDir,
+          addDirs: [transcriptsDir],
+          model: 'gemini-4-neon',
+          effort: 'xhigh',
+        },
+        new AbortController().signal,
+      ),
+    );
+    expect(t2.result.error).toBeUndefined();
+
+    const recs = readRecords(recordFile) as Array<{ args: string[]; promptPreview: string }>;
+    expect(recs).toHaveLength(2);
+    // Turn 1 assertions
+    expect(recs[0]!.args.some((a) => a.startsWith('--print=<system-context>'))).toBe(true);
+    expect(recs[0]!.args).not.toContain('--effort');
+    expect(recs[0]!.args).toEqual(
+      expect.arrayContaining([
+        '--output-format',
+        'stream-json',
+        '--dangerously-skip-permissions',
+        '--disable-slash-commands',
+        '--add-dir',
+        transcriptsDir,
+      ]),
+    );
+    // Turn 2 assertions
+    expect(recs[1]!.promptPreview).not.toContain('<system-context>');
+    expect(recs[1]!.args).toEqual(
+      expect.arrayContaining(['--conversation', 'agy-conv-001', '--effort', 'xhigh']),
+    );
+  });
+
+  it('switches to `--input-format stream-json` stdin for prompts > 64KB to avoid ARG_MAX', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+    const handle = runner.createHandle('agy-huge');
+    const hugePrompt = 'x'.repeat(70 * 1024);
+
+    const { result } = await collectTurn(
+      handle.runTurn({ prompt: hugePrompt, cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.finalText).toBe(`AGY reply (len=${hugePrompt.length})`);
+
+    const recs = readRecords(recordFile) as Array<{ args: string[]; useStdin: boolean }>;
+    expect(recs[0]!.useStdin).toBe(true);
+    expect(recs[0]!.args).toEqual(
+      expect.arrayContaining(['--input-format', 'stream-json', '--output-format', 'stream-json']),
+    );
+  });
+
+  it('detects silent --conversation reset, sets sessionReset: true, and re-injects system hint on next turn', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+    const handle = runner.createHandle('agy-reset');
+
+    const t1 = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: '[SILENT_RESET] please continue',
+          systemPrompt: 'Static hint',
+          providerSessionId: 'agy-conv-missing',
+          cwd: tmpDir,
+          addDirs: [],
+        },
+        new AbortController().signal,
+      ),
+    );
+    expect(t1.result.sessionReset).toBe(true);
+    expect(t1.result.providerSessionId).toBe('agy-conv-brand-new-uuid');
+    expect(t1.events.some((e) => e.type === 'status' && e.phase === 'session_reset')).toBe(true);
+
+    // Next turn re-injects <system-context> even though providerSessionId is provided
+    await collectTurn(
+      handle.runTurn(
+        {
+          prompt: 'next message after reset',
+          systemPrompt: 'Static hint',
+          providerSessionId: 'agy-conv-brand-new-uuid',
+          cwd: tmpDir,
+          addDirs: [],
+        },
+        new AbortController().signal,
+      ),
+    );
+    const recs = readRecords(recordFile) as Array<{ promptPreview: string }>;
+    expect(recs[1]!.promptPreview).toContain('<system-context>');
+  });
+
+  it('handles exit code 3 + finished_reason=print_timeout, result-only responses, startup-stall auto-retry, and AbortSignal', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+      stallTimeoutMs: 180,
+    });
+
+    // 1. Exit code 3 + print_timeout
+    const h1 = runner.createHandle('agy-timeout');
+    const r1 = await collectTurn(
+      h1.runTurn({ prompt: '[EXIT3_TIMEOUT]', cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    expect(r1.result.error).toMatchObject({ code: 'timeout', recoverable: false });
+    expect(r1.result.finalText).toBe('Partial output before timeout');
+
+    // 2. Result-only response (no step_update deltas)
+    const h2 = runner.createHandle('agy-res-only');
+    const r2 = await collectTurn(
+      h2.runTurn({ prompt: '[RESULT_ONLY]', cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    expect(r2.result.finalText).toBe('Only in result.response');
+    expect(r2.events.some((e) => e.type === 'text_delta' && e.text === 'Only in result.response')).toBe(true);
+
+    // 3. Startup-stall watchdog retries once and succeeds
+    const h3 = runner.createHandle('agy-stall');
+    const r3 = await collectTurn(
+      h3.runTurn({ prompt: '[STALL_ONCE]', cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    expect(r3.result.aborted).toBe(false);
+    expect(r3.result.error).toBeUndefined();
+    expect(r3.events.some((e) => e.type === 'status' && e.phase === 'retrying')).toBe(true);
+    expect(r3.result.finalText).toContain('AGY reply');
+
+    // 4. AbortSignal kills hung agy process cleanly
+    const h4 = runner.createHandle('agy-abort');
+    const ac = new AbortController();
+    const r4 = await collectTurn(
+      h4.runTurn({ prompt: '[HANG]', cwd: tmpDir, addDirs: [] }, ac.signal),
+      (event) => {
+        if (event.type === 'init') ac.abort();
+      },
+    );
+    expect(r4.result.aborted).toBe(true);
+    expect(h4.isAlive?.()).toBe(false);
+  });
+
+  it('parses `agy --output-format json models` and legacy tab/text formats cleanly', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+
+    const models = await runner.listModels({ force: true });
+    expect(models).toEqual([
+      { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+      { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+      { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    ]);
+
+    const legacy = parseAgyModelsOutput(
+      [
+        'Fetching available models...',
+        'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
+        'GPT-OSS 120B (Medium)',
+        'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
+      ].join('\n'),
+    );
+    expect(legacy).toEqual([
+      { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
+      { id: 'GPT-OSS 120B (Medium)', label: 'GPT-OSS 120B (Medium)' },
+    ]);
+  });
+});

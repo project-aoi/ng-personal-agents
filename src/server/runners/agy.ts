@@ -1,0 +1,896 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+
+import type {
+  RunnerCapabilities,
+  RunnerHealthDto,
+  RunnerModelDto,
+  StreamEvent,
+  TurnUsage,
+} from '../../shared/protocol.js';
+import type {
+  AgentRunner,
+  RunnerHandle,
+  RunnerHandleFingerprint,
+  RunnerRuntimeOptions,
+  TurnInput,
+  TurnResult,
+} from './types.js';
+import {
+  AsyncQueue,
+  createCachedCatalog,
+  createNdjsonSplitter,
+  dedupeDirectories,
+  detectCliVersion,
+  execCommand,
+  formatAttachmentsForPrompt,
+  probeKeychainEntry,
+  spawnDetached,
+  summarizeToolInput,
+  terminateProcessTree,
+  truncateText,
+  type CachedCatalog,
+} from './process.js';
+
+const AGY_CAPABILITIES: RunnerCapabilities = {
+  midTurnSteer: false,
+  toolStreaming: 'fine',
+  thinkingStreaming: true,
+  usage: 'exact',
+  supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+  supportsBackendVariant: false,
+};
+
+const AGY_FALLBACK_MODELS: RunnerModelDto[] = [
+  { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+  { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+  { id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)' },
+  { id: 'gemini-3.8-flash-high', label: 'Gemini 3.8 Flash (High)' },
+  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+  { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)' },
+  { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B (Medium)' },
+];
+
+const DEFAULT_PRINT_TIMEOUT = '30m';
+const DEFAULT_STALL_TIMEOUT_MS = 180_000;
+/** Above this byte threshold, pass prompt via `--input-format stream-json` stdin to avoid ARG_MAX. */
+const ARGV_PROMPT_MAX_BYTES = 64 * 1024;
+
+type ErrorCode = NonNullable<TurnResult['error']>['code'];
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function asNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * `agy` models frequently bake reasoning effort into the model ID/label
+ * (e.g. `gemini-4-neon-high`, `Gemini 4 Neon (High)`). Omit `--effort`
+ * whenever the selected model already carries an explicit effort suffix so
+ * a stale session effort never silently rewrites the chosen model variant.
+ */
+export function modelHasEffortSuffix(model: string | undefined): boolean {
+  if (!model) return false;
+  const trimmed = model.trim();
+  return (
+    /-(?:low|medium|high|xhigh|max)$/i.test(trimmed) ||
+    /\((?:Low|Medium|High|XHigh|Max)\)\s*$/i.test(trimmed)
+  );
+}
+
+function classifyAgyError(
+  message: string,
+  finishedReason?: string,
+): { code: ErrorCode; recoverable: boolean } {
+  if (finishedReason === 'print_timeout' || /print timeout/i.test(message)) {
+    return { code: 'timeout', recoverable: false };
+  }
+  if (
+    /conversation\s+\S+\s+not found|failed to (?:get|load|resume) conversation|unknown (?:base )?trajectory/i.test(
+      message,
+    )
+  ) {
+    return { code: 'session_resume_failed', recoverable: true };
+  }
+  if (
+    /prompt is too long|maximum context length|context.*too large|exceeds.*token limit|context window.*exceeded/i.test(
+      message,
+    )
+  ) {
+    return { code: 'context_overflow', recoverable: true };
+  }
+  if (
+    /authentication failed|not logged in(?:to)? antigravity|authentication required|invalid api key/i.test(
+      message,
+    )
+  ) {
+    return { code: 'auth_failed', recoverable: false };
+  }
+  return { code: 'process_error', recoverable: false };
+}
+
+/**
+ * Parses `agy --output-format json models` stdout (preferred structured JSON),
+ * falling back to tab/line text parsing for older `agy models` output.
+ */
+export function parseAgyModelsOutput(output: string): RunnerModelDto[] {
+  const trimmed = output.trim();
+  if (!trimmed) return [];
+
+  // 1. Try JSON object (strip any leading spinner/CR prefix before `{`).
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as unknown;
+      if (isObject(parsed)) {
+        const command = isObject(parsed.command) ? parsed.command : undefined;
+        const data = isObject(command?.data) ? command.data : undefined;
+        const rawModels = Array.isArray(data?.models)
+          ? data.models
+          : Array.isArray(parsed.models)
+            ? parsed.models
+            : null;
+        if (rawModels) {
+          const models: RunnerModelDto[] = [];
+          const seen = new Set<string>();
+          for (const item of rawModels) {
+            if (!isObject(item)) continue;
+            const id = asString(item.id)?.trim();
+            const label = asString(item.label)?.trim() || id;
+            if (!id || !label || seen.has(id)) continue;
+            seen.add(id);
+            models.push({ id, label });
+          }
+          if (models.length > 0) return models;
+        }
+      }
+    } catch {
+      // Fall back to line-based parser.
+    }
+  }
+
+  // 2. Fallback: `slug\tDisplay Name` or plain `Display Name` lines.
+  const models: RunnerModelDto[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/^.*\r/, '').trim();
+    if (!cleaned || /fetching available models/i.test(cleaned)) continue;
+    const cols = cleaned.split('\t').map((c) => c.trim()).filter(Boolean);
+    if (cols.length >= 2) {
+      const id = cols[0]!;
+      const label = cols[cols.length - 1]!;
+      if (!seen.has(id)) {
+        seen.add(id);
+        models.push({ id, label });
+      }
+    } else if (/^(?:Gemini|Claude|GPT-OSS|Orchestrator)\s.+\(.+\)$/.test(cleaned)) {
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        models.push({ id: cleaned, label: cleaned });
+      }
+    }
+  }
+  return models;
+}
+
+function parseAgyUsage(resultObj: Record<string, unknown>): TurnUsage | undefined {
+  const usage = isObject(resultObj.usage) ? resultObj.usage : undefined;
+  if (!usage) return undefined;
+  const inputTokens = asNumber(usage.input_tokens);
+  const outputTokens = asNumber(usage.output_tokens);
+  const cacheReadTokens = asNumber(usage.cache_read_tokens);
+  const thinkingTokens = asNumber(usage.thinking_tokens);
+  const durationSec =
+    typeof resultObj.duration_seconds === 'number' && Number.isFinite(resultObj.duration_seconds)
+      ? resultObj.duration_seconds
+      : undefined;
+  if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && thinkingTokens === 0) {
+    return undefined;
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens: 0,
+    ...(thinkingTokens > 0 ? { thinkingTokens } : {}),
+    ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}),
+  };
+}
+
+interface SingleAttemptOutcome {
+  finalText: string;
+  conversationId?: string;
+  usage?: TurnUsage;
+  gotActivity: boolean;
+  stalled: boolean;
+  aborted: boolean;
+  exitCode: number | null;
+  resultStatus?: string;
+  finishedReason?: string;
+  errorText?: string;
+}
+
+class AgySessionHandle implements RunnerHandle {
+  private _fingerprint: RunnerHandleFingerprint;
+  private readonly command: string;
+  private readonly printTimeout: string;
+  private readonly stallTimeoutMs: number;
+  private readonly onDispose: (handle: RunnerHandle) => void;
+
+  private activeProcess: ChildProcessWithoutNullStreams | null = null;
+  private aborted = false;
+  /** Re-inject static Turn-1 hint if a previous turn experienced a silent conversation reset. */
+  private needsHintOnNextTurn = false;
+
+  constructor(
+    opts: {
+      command: string;
+      printTimeout: string;
+      stallTimeoutMs: number;
+    },
+    onDispose: (handle: RunnerHandle) => void,
+  ) {
+    this.command = opts.command;
+    this.printTimeout = opts.printTimeout;
+    this.stallTimeoutMs = opts.stallTimeoutMs;
+    this.onDispose = onDispose;
+    this._fingerprint = { runner: 'agy', cwd: '' };
+  }
+
+  get fingerprint(): RunnerHandleFingerprint {
+    return { ...this._fingerprint };
+  }
+
+  isAlive(): boolean {
+    return (
+      this.activeProcess !== null &&
+      this.activeProcess.exitCode === null &&
+      !this.activeProcess.killed
+    );
+  }
+
+  async abort(): Promise<void> {
+    this.aborted = true;
+    const proc = this.activeProcess;
+    if (!proc) return;
+    await terminateProcessTree(proc, {
+      firstSignal: 'SIGINT',
+      sigkillAfterMs: 3_000,
+    });
+  }
+
+  async dispose(): Promise<void> {
+    try {
+      await this.abort();
+    } finally {
+      this.onDispose(this);
+    }
+  }
+
+  private async *runSingleAttempt(
+    effectivePrompt: string,
+    input: TurnInput,
+    signal: AbortSignal,
+  ): AsyncGenerator<StreamEvent, SingleAttemptOutcome, void> {
+    const useStdinStreamJson =
+      Buffer.byteLength(effectivePrompt, 'utf8') > ARGV_PROMPT_MAX_BYTES;
+
+    const args: string[] = [];
+    if (useStdinStreamJson) {
+      args.push('--input-format', 'stream-json', '--output-format', 'stream-json');
+    } else {
+      // `--print=<prompt>` safely handles prompts starting with `-` (e.g. `- list items`).
+      args.push(`--print=${effectivePrompt}`, '--output-format', 'stream-json');
+    }
+
+    args.push(
+      '--dangerously-skip-permissions',
+      '--disable-slash-commands',
+      '--print-timeout',
+      this.printTimeout,
+    );
+
+    if (input.model) {
+      args.push('--model', input.model);
+    }
+    if (input.effort && !modelHasEffortSuffix(input.model)) {
+      args.push('--effort', input.effort);
+    }
+    if (input.providerSessionId) {
+      args.push('--conversation', input.providerSessionId);
+    }
+    for (const dir of dedupeDirectories(input.addDirs)) {
+      args.push('--add-dir', dir);
+    }
+
+    const proc = spawnDetached(this.command, args, { cwd: input.cwd });
+    this.activeProcess = proc;
+
+    const queue = new AsyncQueue<StreamEvent>();
+    let conversationId: string | undefined;
+    let emittedInit = false;
+    let accumulatedText = '';
+    let resultResponseText = '';
+    let turnUsage: TurnUsage | undefined;
+    let resultStatus: string | undefined;
+    let finishedReason: string | undefined;
+    let explicitErrorText: string | undefined;
+    let stderrTail = '';
+    let spawnErrorMessage: string | undefined;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let gotActivity = false;
+    let stalled = false;
+    let lastActivityAt = Date.now();
+    let sawToolAfterText = false;
+
+    const startedTools = new Set<string>();
+    const endedTools = new Set<string>();
+
+    const recordConversationId = (cid: string | undefined, model?: string): void => {
+      if (!cid) return;
+      if (!emittedInit || cid !== conversationId) {
+        conversationId = cid;
+        emittedInit = true;
+        queue.push({
+          type: 'init',
+          providerSessionId: cid,
+          ...(model ? { model } : {}),
+        });
+      }
+    };
+
+    const handleLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+
+      let raw: Record<string, unknown> | null = null;
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (isObject(parsed)) raw = parsed;
+        } catch {
+          raw = null;
+        }
+      }
+
+      if (!raw) {
+        // Handle plain-text fallback or `AGY_ERROR:` lines emitted on timeout/crash.
+        if (trimmed.startsWith('AGY_ERROR')) {
+          explicitErrorText = trimmed;
+          return;
+        }
+        const prefix = accumulatedText ? '\n' : '';
+        accumulatedText += `${prefix}${line}`;
+        queue.push({ type: 'text_delta', text: `${prefix}${line}` });
+        return;
+      }
+
+      const eventName = asString(raw.event);
+
+      if (eventName === 'init') {
+        const initObj = isObject(raw.init) ? raw.init : raw;
+        recordConversationId(
+          asString(initObj.conversation_id) ?? asString(raw.conversation_id),
+          asString(initObj.model) ?? asString(raw.model),
+        );
+        return;
+      }
+
+      if (eventName === 'step_update') {
+        const update = isObject(raw.step_update) ? raw.step_update : raw;
+        recordConversationId(asString(update.conversation_id));
+
+        const stepType = asString(update.step_type);
+        const state = asString(update.state);
+        const stepIndex =
+          typeof update.step_index === 'number' ? update.step_index : undefined;
+
+        const textDelta =
+          typeof update.text_delta === 'string'
+            ? update.text_delta
+            : isObject(update.delta) && typeof update.delta.text === 'string'
+              ? update.delta.text
+              : undefined;
+        const thinkingDelta =
+          typeof update.thinking_delta === 'string'
+            ? update.thinking_delta
+            : isObject(update.delta) && typeof update.delta.thinking === 'string'
+              ? update.delta.thinking
+              : undefined;
+
+        if (thinkingDelta) {
+          queue.push({ type: 'thinking_delta', text: thinkingDelta });
+        }
+
+        if (textDelta) {
+          const prefix =
+            sawToolAfterText &&
+            accumulatedText.length > 0 &&
+            !accumulatedText.endsWith('\n\n') &&
+            !textDelta.startsWith('\n')
+              ? '\n\n'
+              : '';
+          sawToolAfterText = false;
+          const chunk = `${prefix}${textDelta}`;
+          accumulatedText += chunk;
+          queue.push({ type: 'text_delta', text: chunk });
+        }
+
+        if (stepType === 'tool' || isObject(update.tool_info)) {
+          const toolInfo = isObject(update.tool_info) ? update.tool_info : {};
+          const toolUseId =
+            asString(toolInfo.id) ??
+            asString(update.tool_use_id) ??
+            `agy-step-${stepIndex ?? startedTools.size}`;
+          const toolName =
+            asString(toolInfo.name) ?? asString(update.tool_name) ?? 'Tool';
+
+          if (!startedTools.has(toolUseId)) {
+            startedTools.add(toolUseId);
+            if (accumulatedText.length > 0) sawToolAfterText = true;
+            const params = isObject(toolInfo.parameters) ? toolInfo.parameters : undefined;
+            queue.push({
+              type: 'tool_start',
+              toolUseId,
+              toolName,
+              ...(params ? { input: params } : {}),
+              ...(summarizeToolInput(params ?? toolInfo.parameters)
+                ? { inputSummary: summarizeToolInput(params ?? toolInfo.parameters) }
+                : {}),
+            });
+          }
+
+          const hasOutput = toolInfo.output !== undefined && toolInfo.output !== null;
+          const hasError = toolInfo.error !== undefined && toolInfo.error !== null;
+          if (state === 'DONE' || state === 'ERROR' || hasOutput || hasError) {
+            if (!endedTools.has(toolUseId)) {
+              endedTools.add(toolUseId);
+              const isError = state === 'ERROR' || hasError;
+              const rawOut = hasError
+                ? isObject(toolInfo.error)
+                  ? asString(toolInfo.error.message) ?? JSON.stringify(toolInfo.error)
+                  : String(toolInfo.error)
+                : hasOutput
+                  ? typeof toolInfo.output === 'string'
+                    ? toolInfo.output
+                    : JSON.stringify(toolInfo.output)
+                  : undefined;
+              queue.push({
+                type: 'tool_end',
+                toolUseId,
+                ...(rawOut?.trim() ? { outputSummary: truncateText(rawOut.trim(), 300) } : {}),
+                ...(isError ? { isError: true } : {}),
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (eventName === 'error') {
+        const errObj = isObject(raw.error) ? raw.error : raw;
+        const msg = asString(errObj.message) ?? asString(raw.message);
+        if (msg) explicitErrorText = msg;
+        return;
+      }
+
+      if (eventName === 'result') {
+        const res = isObject(raw.result) ? raw.result : raw;
+        recordConversationId(asString(res.conversation_id));
+        resultStatus = asString(res.status);
+        finishedReason = asString(res.finished_reason);
+
+        const usage = parseAgyUsage(res);
+        if (usage) {
+          turnUsage = usage;
+          queue.push({ type: 'usage', ...usage });
+        }
+
+        if (typeof res.response === 'string') {
+          resultResponseText = res.response;
+        }
+        const resErr = asString(res.error);
+        if (resErr) {
+          explicitErrorText = resErr;
+        }
+
+        // Only emit `result.response` when no `step_update` deltas streamed text
+        // (avoids 2x duplication while still supporting non-delta responses).
+        if (!accumulatedText.trim() && resultResponseText.trim() && resultStatus !== 'ERROR') {
+          accumulatedText = resultResponseText;
+          queue.push({ type: 'text_delta', text: resultResponseText });
+        }
+      }
+    };
+
+    const splitter = createNdjsonSplitter(handleLine);
+    proc.stdout.on('data', (chunk: Buffer) => {
+      gotActivity = true;
+      lastActivityAt = Date.now();
+      splitter.push(chunk);
+    });
+    proc.stderr.on('data', (chunk: Buffer) => {
+      lastActivityAt = Date.now();
+      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-16 * 1024);
+    });
+
+    proc.once('error', (err) => {
+      spawnErrorMessage = err.message;
+      queue.close();
+    });
+    proc.once('close', (code, sig) => {
+      splitter.flush();
+      exitCode = code;
+      exitSignal = sig;
+      queue.close();
+    });
+
+    if (useStdinStreamJson) {
+      const payload = `${JSON.stringify({
+        event: 'user',
+        message: { content: effectivePrompt },
+      })}\n`;
+      proc.stdin.write(payload);
+      proc.stdin.end();
+    } else {
+      proc.stdin.end();
+    }
+
+    const onSignalAbort = (): void => {
+      void this.abort();
+    };
+    signal.addEventListener('abort', onSignalAbort, { once: true });
+
+    const checkIntervalMs = Math.min(5_000, Math.max(25, Math.floor(this.stallTimeoutMs / 4)));
+    let stallWatchdog: ReturnType<typeof setInterval> | null = null;
+    if (this.stallTimeoutMs > 0) {
+      stallWatchdog = setInterval(() => {
+        if (Date.now() - lastActivityAt >= this.stallTimeoutMs) {
+          stalled = true;
+          if (stallWatchdog) {
+            clearInterval(stallWatchdog);
+            stallWatchdog = null;
+          }
+          void terminateProcessTree(proc, {
+            firstSignal: 'SIGINT',
+            sigkillAfterMs: 1_000,
+          });
+        }
+      }, checkIntervalMs);
+      stallWatchdog.unref();
+    }
+
+    try {
+      while (true) {
+        const next = await queue.next();
+        if (next.done) break;
+        yield next.value;
+      }
+    } finally {
+      if (stallWatchdog) clearInterval(stallWatchdog);
+      signal.removeEventListener('abort', onSignalAbort);
+      if (this.activeProcess === proc) {
+        if (proc.exitCode === null && !proc.killed) {
+          await terminateProcessTree(proc, {
+            firstSignal: 'SIGINT',
+            sigkillAfterMs: 2_000,
+          });
+        }
+        this.activeProcess = null;
+      }
+    }
+
+    const wasAborted =
+      this.aborted ||
+      signal.aborted ||
+      finishedReason === 'interrupted' ||
+      (!stalled && (exitSignal === 'SIGINT' || exitSignal === 'SIGTERM'));
+
+    const finalText = (accumulatedText || resultResponseText).trim();
+    const errorParts = [spawnErrorMessage, explicitErrorText, stderrTail.trim()].filter(
+      (part): part is string => !!part && part.length > 0,
+    );
+
+    return {
+      finalText,
+      conversationId,
+      usage: turnUsage,
+      gotActivity,
+      stalled,
+      aborted: wasAborted,
+      exitCode: spawnErrorMessage ? (exitCode ?? 1) : exitCode,
+      resultStatus,
+      finishedReason,
+      errorText: errorParts.join('\n') || undefined,
+    };
+  }
+
+  async *runTurn(
+    input: TurnInput,
+    signal: AbortSignal,
+  ): AsyncGenerator<StreamEvent, TurnResult, void> {
+    this._fingerprint = { runner: 'agy', cwd: input.cwd };
+    this.aborted = signal.aborted;
+
+    if (signal.aborted) {
+      return {
+        finalText: '',
+        providerSessionId: input.providerSessionId,
+        aborted: true,
+      };
+    }
+
+    const promptWithAttachments = formatAttachmentsForPrompt(
+      input.prompt,
+      input.attachments,
+    );
+
+    const shouldInjectHint =
+      Boolean(input.systemPrompt?.trim()) &&
+      (!input.providerSessionId || this.needsHintOnNextTurn);
+
+    const effectivePrompt = shouldInjectHint
+      ? `<system-context>\n${input.systemPrompt!.trim()}\n</system-context>\n\n${promptWithAttachments}`
+      : promptWithAttachments;
+
+    let outcome: SingleAttemptOutcome | undefined;
+    const maxAttempts = 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      outcome = yield* this.runSingleAttempt(effectivePrompt, input, signal);
+      const canRetryStartupStall =
+        outcome.stalled &&
+        !outcome.gotActivity &&
+        !outcome.conversationId &&
+        !outcome.aborted &&
+        attempt < maxAttempts;
+
+      if (canRetryStartupStall) {
+        yield {
+          type: 'status',
+          phase: 'retrying',
+          message: 'Antigravity CLI stalled during startup, retrying...',
+          willRetry: true,
+        };
+        continue;
+      }
+      break;
+    }
+
+    const finalOutcome = outcome!;
+    const resolvedSessionId = finalOutcome.conversationId ?? input.providerSessionId;
+    const sessionReset = Boolean(
+      input.providerSessionId &&
+        finalOutcome.conversationId &&
+        finalOutcome.conversationId !== input.providerSessionId,
+    );
+
+    if (sessionReset) {
+      this.needsHintOnNextTurn = true;
+      yield {
+        type: 'status',
+        phase: 'session_reset',
+        message: `Antigravity conversation ${input.providerSessionId} was not found; started new conversation ${finalOutcome.conversationId}`,
+      };
+    }
+
+    if (finalOutcome.aborted) {
+      return {
+        finalText: finalOutcome.finalText,
+        providerSessionId: resolvedSessionId,
+        ...(sessionReset ? { sessionReset: true } : {}),
+        usage: finalOutcome.usage,
+        aborted: true,
+      };
+    }
+
+    const hasResultError =
+      finalOutcome.resultStatus === 'ERROR' ||
+      (finalOutcome.finishedReason !== undefined &&
+        finalOutcome.finishedReason !== 'interrupted');
+    const hasNonZeroExit = finalOutcome.exitCode !== null && finalOutcome.exitCode !== 0;
+
+    if (finalOutcome.stalled) {
+      const error: NonNullable<TurnResult['error']> = {
+        message: `Antigravity CLI stalled for ${Math.round(this.stallTimeoutMs / 1000)}s with no activity`,
+        code: 'timeout',
+        recoverable: false,
+      };
+      yield { type: 'error', ...error };
+      return {
+        finalText: finalOutcome.finalText,
+        providerSessionId: resolvedSessionId,
+        ...(sessionReset ? { sessionReset: true } : {}),
+        usage: finalOutcome.usage,
+        aborted: false,
+        error,
+      };
+    }
+
+    if (hasResultError || hasNonZeroExit) {
+      const detail =
+        finalOutcome.errorText ||
+        (finalOutcome.finishedReason === 'print_timeout'
+          ? `Antigravity CLI reached print timeout (${this.printTimeout})`
+          : `Antigravity CLI exited with code ${finalOutcome.exitCode ?? 'unknown'}`);
+      const classified = classifyAgyError(detail, finalOutcome.finishedReason);
+      const error: NonNullable<TurnResult['error']> = {
+        message: detail,
+        code: classified.code,
+        recoverable: classified.recoverable,
+      };
+      yield { type: 'error', ...error };
+      return {
+        finalText: finalOutcome.finalText,
+        providerSessionId: resolvedSessionId,
+        ...(sessionReset ? { sessionReset: true } : {}),
+        usage: finalOutcome.usage,
+        aborted: false,
+        error,
+      };
+    }
+
+    if (shouldInjectHint && !sessionReset) {
+      this.needsHintOnNextTurn = false;
+    }
+
+    return {
+      finalText: finalOutcome.finalText,
+      providerSessionId: resolvedSessionId,
+      ...(sessionReset ? { sessionReset: true } : {}),
+      usage: finalOutcome.usage,
+      aborted: false,
+    };
+  }
+}
+
+export class AgyCliRunner implements AgentRunner {
+  readonly id = 'agy' as const;
+  readonly label = 'Antigravity';
+  readonly capabilities: RunnerCapabilities = AGY_CAPABILITIES;
+
+  private readonly command: string;
+  private readonly printTimeout: string;
+  private readonly stallTimeoutMs: number;
+  private readonly activeHandles = new Set<RunnerHandle>();
+  private readonly modelCatalog: CachedCatalog<RunnerModelDto>;
+  private cachedHealth: RunnerHealthDto | null = null;
+  private cachedVersion: { binaryPath?: string; version?: string; error?: string } | null = null;
+
+  constructor(
+    options: RunnerRuntimeOptions & {
+      printTimeout?: string;
+      stallTimeoutMs?: number;
+    },
+  ) {
+    this.command =
+      options.commandOverrides?.agy?.trim() ||
+      process.env.AGY_COMMAND?.trim() ||
+      'agy';
+    this.printTimeout = options.printTimeout ?? DEFAULT_PRINT_TIMEOUT;
+    const envStall = Number(process.env.AGY_STALL_TIMEOUT_MS);
+    this.stallTimeoutMs =
+      options.stallTimeoutMs ??
+      (Number.isFinite(envStall) && envStall > 0 ? envStall : DEFAULT_STALL_TIMEOUT_MS);
+
+    this.modelCatalog = createCachedCatalog<RunnerModelDto>({
+      refreshIntervalMs: 5 * 60 * 1000,
+      firstCallBudgetMs: 2_500,
+      fallback: () => AGY_FALLBACK_MODELS.map((m) => ({ ...m })),
+      fetch: async () => {
+        // Global `--output-format json` MUST precede `models` subcommand (agy 1.1.12+).
+        const res = await execCommand(this.command, ['--output-format', 'json', 'models'], {
+          timeoutMs: 30_000,
+        });
+        const fromJson = parseAgyModelsOutput(res.stdout);
+        if (fromJson.length > 0) return fromJson;
+
+        const fromBoth = parseAgyModelsOutput(`${res.stdout}\n${res.stderr}`);
+        if (fromBoth.length > 0) return fromBoth;
+
+        // Legacy fallback when `--output-format json` isn't recognized by an older binary.
+        const legacy = await execCommand(this.command, ['models'], { timeoutMs: 30_000 });
+        return parseAgyModelsOutput(`${legacy.stdout}\n${legacy.stderr}`);
+      },
+    });
+  }
+
+  async checkHealth(opts?: { force?: boolean }): Promise<RunnerHealthDto> {
+    if (!opts?.force && this.cachedHealth) {
+      return this.cachedHealth;
+    }
+
+    const versionInfo =
+      !opts?.force && this.cachedVersion
+        ? this.cachedVersion
+        : await detectCliVersion(this.command, ['--version']);
+    if (versionInfo.version) {
+      this.cachedVersion = versionInfo;
+    }
+
+    if (!versionInfo.version) {
+      const health: RunnerHealthDto = {
+        available: false,
+        binaryPath: versionInfo.binaryPath,
+        authenticated: false,
+        error: versionInfo.error ?? `Command not found: ${this.command}`,
+        checkedAt: Date.now(),
+      };
+      this.cachedHealth = health;
+      return health;
+    }
+
+    let authenticated = false;
+    let authSummary: string | undefined;
+
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      authenticated = true;
+      authSummary = 'env:GEMINI_API_KEY';
+    } else if (process.env.AGY_ADC_AUTH?.trim()) {
+      authenticated = true;
+      authSummary = 'env:AGY_ADC_AUTH';
+    } else {
+      const tokenPath = path.join(
+        process.env.HOME || os.homedir(),
+        '.gemini',
+        'antigravity-cli',
+        'antigravity-oauth-token',
+      );
+      if (fs.existsSync(tokenPath)) {
+        authenticated = true;
+        authSummary = 'OAuth token file';
+      } else if (probeKeychainEntry('gemini', 'antigravity')) {
+        authenticated = true;
+        authSummary = 'macOS Keychain';
+      }
+    }
+
+    const health: RunnerHealthDto = {
+      available: authenticated,
+      binaryPath: versionInfo.binaryPath,
+      version: versionInfo.version,
+      authenticated,
+      ...(authSummary ? { authSummary } : {}),
+      ...(!authenticated
+        ? { error: 'Antigravity CLI is not logged in (run `agy` to sign in or set GEMINI_API_KEY)' }
+        : {}),
+      checkedAt: Date.now(),
+    };
+    this.cachedHealth = health;
+    return health;
+  }
+
+  async listModels(opts?: { force?: boolean }): Promise<RunnerModelDto[]> {
+    return this.modelCatalog.get(opts);
+  }
+
+  createHandle(_sessionId: string): RunnerHandle {
+    const handle = new AgySessionHandle(
+      {
+        command: this.command,
+        printTimeout: this.printTimeout,
+        stallTimeoutMs: this.stallTimeoutMs,
+      },
+      (h) => {
+        this.activeHandles.delete(h);
+      },
+    );
+    this.activeHandles.add(handle);
+    return handle;
+  }
+
+  async disposeAll(): Promise<void> {
+    await Promise.allSettled([...this.activeHandles].map((h) => h.dispose()));
+    this.activeHandles.clear();
+  }
+}
