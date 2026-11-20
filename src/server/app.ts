@@ -695,10 +695,19 @@ export function createHttpApp(deps: AppDeps): Hono {
     const id = c.req.param('id');
     const updated = await deps.coordinator.clearSessionContext(id);
     if (!updated) return c.json({ error: 'Session not found' }, 404);
+    const sysRow = deps.store.insertMessage({
+      sessionId: id,
+      role: 'system',
+      status: 'done',
+      sourceChannel: 'web',
+      content: 'Context reset. Previous turns remain searchable in transcripts.',
+    });
+    const sysDto = mapMessageRow(sysRow);
+    deps.bus.publish({ type: 'message_created', sessionId: id, message: sysDto });
     const dto = deps.store.toSessionDto(updated, {
       activeTurnId: deps.coordinator.getActiveTurnId(id),
     });
-    return c.json({ ok: true, session: dto });
+    return c.json({ ok: true, session: dto, message: sysDto });
   });
 
   app.get('/api/sessions/:id/messages', (c) => {

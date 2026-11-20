@@ -973,9 +973,16 @@ export class TurnCoordinator {
         for (const u of active.userMessages) {
           const current = this.deps.store.getMessageById(u.id);
           if (current && current.status === 'running') {
-            this.deps.store.updateMessage(u.id, {
+            const upd = this.deps.store.updateMessage(u.id, {
               status: isAbort ? 'interrupted' : 'error',
             });
+            if (upd) {
+              this.deps.bus.publish({
+                type: 'message_updated',
+                sessionId: active.sessionId,
+                message: mapMessageRow(upd),
+              });
+            }
           }
         }
         const assistantRow = this.deps.store.insertMessage({
