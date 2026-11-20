@@ -20,7 +20,11 @@ import {
   type SystemStatusDto,
 } from '../shared/protocol.js';
 import { parseSlashCommand } from '../shared/slash.js';
-import { AgentsMdManager } from './agents-md/manager.js';
+import {
+  AgentsMdManager,
+  appendAgentsMdRule,
+  EMPTY_AGENTS_MD_HEADER,
+} from './agents-md/manager.js';
 import type { DaemonConfig } from './config.js';
 import { AppStore, mapMessageRow } from './db/store.js';
 import type { EventBus } from './events/bus.js';
@@ -1612,7 +1616,7 @@ async function executeWebSlashCommand(
           '- `/sessions` — List recent non-archived sessions',
           '- `/model [list|reset|<runner> [model]|<model>|effort:<lvl>|variant:<standard|max>]` — Inspect or switch runner/model',
           '- `/effort <low|medium|high|xhigh|max|ultra|default>` — Switch reasoning effort level',
-          '- `/agents [show|add <rule>|clear]` — View or update persistent global AGENTS.md rules',
+          '- `/agents [show|add <rule>|clear]` — View or update cross-runner carry-on memory & global rules (AGENTS.md)',
         ].join('\n'),
       };
     }
@@ -1940,14 +1944,11 @@ async function executeWebSlashCommand(
         if (!rule) {
           return {
             action: 'command',
-            commandReply: 'Usage: /agents add <persistent rule or preference>',
+            commandReply: 'Usage: /agents add <memory note or persistent rule>',
           };
         }
         const current = agentsMd.read();
-        const bullet = rule.startsWith('- ') ? rule : `- ${rule}`;
-        const nextContent = current.content.trimEnd()
-          ? `${current.content.trimEnd()}\n${bullet}\n`
-          : `# Global Agent Rules (AGENTS.md)\n\n${bullet}\n`;
+        const nextContent = appendAgentsMdRule(current.content, rule);
         const updated = agentsMd.write(nextContent);
         deps.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
         return {
@@ -1956,7 +1957,7 @@ async function executeWebSlashCommand(
         };
       }
       if (sub === 'clear') {
-        const updated = agentsMd.write('# Global Agent Rules (AGENTS.md)\n\n');
+        const updated = agentsMd.write(EMPTY_AGENTS_MD_HEADER);
         deps.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
         return {
           action: 'command',
@@ -1967,8 +1968,8 @@ async function executeWebSlashCommand(
         action: 'command',
         commandReply: [
           'Usage:',
-          '- `/agents` — View global AGENTS.md',
-          '- `/agents add <rule>` — Append a persistent cross-runner rule',
+          '- `/agents` — View global AGENTS.md (carry-on memory & rules)',
+          '- `/agents add <rule>` — Append a dated entry (auto-prefixed with `[YYYY-MM-DD]`)',
           '- `/agents clear` — Reset global AGENTS.md',
         ].join('\n'),
       };

@@ -187,9 +187,9 @@ export function SettingsRunners({
             <div className="row-gap" style={{ gap: 10 }}>
               <ScrollText size={17} className="subtle" />
               <div>
-                <h2 className="card-title">全局跨 Agent 规则 (AGENTS.md)</h2>
+                <h2 className="card-title">随身记忆与全局规则 (AGENTS.md)</h2>
                 <p className="card-sub">
-                  统一管理 Claude、Codex、AGY、TraeX 共用的系统指令与个人偏好，所有会话持久生效。
+                  统一管理 Claude、Codex、AGY、TraeX 跨会话共享的随身记忆、长期偏好与工程规范，支持 Agent 对话中自主维护。
                 </p>
               </div>
             </div>

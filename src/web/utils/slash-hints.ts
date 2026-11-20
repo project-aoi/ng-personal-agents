@@ -18,7 +18,7 @@ const SLASH_HINTS: readonly SlashCommandHint[] = [
   {
     name: 'agents',
     usage: '/agents [show|add <规则>|clear]',
-    description: '查看或更新全局跨 Agent 规则 (AGENTS.md)',
+    description: '查看或更新跨 Agent 随身记忆与全局规则 (AGENTS.md)',
     webPrimary: true,
   },
   { name: 'new', usage: '/new [标题]', description: '新建并切换到一个独立会话', webPrimary: true },

@@ -9,7 +9,7 @@ An always-on, single-owner personal agent daemon powered by **Node.js 24+ built-
 ## 核心特性 / Highlights
 
 - **四大原生 CLI Runner 统一调度**：直接复用本机已登录的 `claude`、`codex`、`agy`（Antigravity）与 `traex`（TraeX），零二次密钥托管；支持流式文本/思考/工具追踪、真实用量统计、全引擎中途插话（Steering）、可靠中断与零孤儿进程树清理。
-- **跨 Runner / 跨会话全局 `AGENTS.md` 持久化规则机制**：单一权威规则文件 `<dataDir>/agents/AGENTS.md` + 软链安全的项目级 `<cwd>/AGENTS.md` 桥接，自动注入全部 4 个 Runner 的新旧会话；支持 WebUI 专属 `/agents` 分栏编辑与实时同步、Web/IM `/agents` 命令、以及 Agent 在对话中自我更新并经 SSE 实时广播；通过哈希增量感知实现已打开旧会话的动态热更新且保持未变更时 100% Prompt Cache 命中。
+- **跨 Runner / 跨会话 `AGENTS.md` 随身记忆与全局规则**：单一权威文件 `<dataDir>/agents/AGENTS.md` 统一承接「随身记忆 + 全局规则」（~200 条分区结构 + `[YYYY-MM-DD|∞/⚑]` 标记），搭配软链安全的项目级 `<cwd>/AGENTS.md` 桥接，自动注入全部 4 个 Runner 的新旧会话；每次会话开始向 Agent 注入完整的自主维护纪律（触发时机、时间绝对化、限定词保真、原地去重、回忆自愈与容量 Compact），无需额外记忆 daemon；支持 WebUI 专属 `/agents` 分栏编辑、Web/IM `/agents` 命令与 Agent 自编辑后经 SSE 实时同步，且未变更时保持 100% Prompt Cache 命中。
 - **多端 IM 实时双向网关**：内置 **飞书 / Lark**（长连接 WebSocket + CardKit 2.0 流式卡片 + 进度卡停止按钮 + 交互式 `/model` 卡片 + 话题自动拆会话）、**Telegram**（长轮询 + 代理 + 流式编辑 + HTML 渲染）、**QQ 机器人**（官方 WebSocket 网关 + 5 分钟被动回复窗口）与 **微信 iLink**（WebUI 扫码登录 + AES-128-ECB 媒体解密 + 过期检测）。
 - **Paper & Ink 极简四界面 WebUI**：提供 **对话 Chat / 归档 Transcripts / 规则 AGENTS.md / 设置 Settings** 四个核心视图；SSE 实时推送（50ms Delta 合并 + 断线重放 + Epoch 校准，零轮询）、块级记忆化流式 Markdown、对话内一键切换 Runner/Model/Effort、空框 `Esc` 一键中断与单条排队消息取消、中文 IME 友好输入框、附件拖拽/粘贴上传、亮/暗/跟随系统主题。
 - **零破坏 Prompt Cache 的 Transcript 长期记忆**：所有 Web 与 IM 对话按单调序号持久化为纯文本 Markdown（`<dataDir>/transcripts/sessions/YYYY-MM/<date>_<sessionId>.md`）并原子维护 `INDEX.md`。通过静态系统提示 + `--add-dir` 授权，让 Agent 按需用原生 `rg`/文件工具跨会话检索记忆，同时支持 **跨 Runner 无缝切换上下文桥接**。
@@ -193,20 +193,26 @@ ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 
 ---
 
-## 跨 Runner / 跨会话全局规则机制 (`AGENTS.md`) / Cross-Agent Persistent Rules
+## 跨 Runner 随身记忆与全局规则 (`AGENTS.md`) / Carry-On Memory & Global Rules
 
-当你在 `claude`、`codex`、`agy`、`traex` 之间自由切换或开启全新会话时，`ngpa` 通过统一的 **`AGENTS.md` 持久化规则机制**确保个人偏好、开发规范与本机环境约定始终自动生效：
+无需部署额外的记忆守护进程、向量库或独立 `MEMORY.md` 文件——`ngpa` 直接通过统一的 **`AGENTS.md`** + 只读 **`transcripts/`** 双层分工，让 `claude`、`codex`、`agy`、`traex` 在所有会话间共享并自主维护随身记忆与长期规则：
 
-1. **单一权威文件 + 项目级安全桥接**：
-   - 全局持久化规则存放于 **`<dataDir>/agents/AGENTS.md`**（首次启动自动初始化清晰模板，原子写入，单文件写上限 256 KB，单区注入上限 32 KB）。
+1. **单一权威文件 + 分区结构 + 项目级安全桥接**：
+   - 全局持久化文件存放于 **`<dataDir>/agents/AGENTS.md`**（首次启动自动初始化 5 大推荐分区：`关于用户与长期规则 (~30)`、`活跃项目与话题 (~50)`、`重要提醒 (~20)`、`近期上下文 (~50)`、`备用 (~50)`；原子写入，写上限 256 KB，单区注入上限 32 KB）。
    - 若当前会话工作目录存在 **`<cwd>/AGENTS.md`**，守护进程在通过软链安全的 `assertPathWithin` 校验后，会自动为 `claude`、`agy`、`traex` 注入项目级规则（`codex` 原生自动读取 `<cwd>/AGENTS.md`，避免重复注入）。
-2. **四种自然编辑入口（实时双向同步）**：
-   - **WebUI「规则」视图（`/agents`）**：Paper & Ink 分栏/编辑/预览 Markdown 编辑器，内置常用规则模板一键插入、文件路径一键复制、`⌘/Ctrl+S` 保存，以及无损 SSE 冲突保护（未修改时实时热同步，有未保存草稿时弹出顶部横幅供选择合并）。
-   - **Web / IM 斜杠命令**：在任意 Web 对话或飞书 / Telegram / QQ / 微信聊天中发送 `/agents`（查看）、`/agents add <规则>`（追加）或 `/agents clear`（重置）。
-   - **对话中直接让 Agent 自我更新**：系统提示已告知全局 `AGENTS.md` 路径并通过 `--add-dir <dataDir>/agents` 授予读写目录范围；当用户说出“记住这条长期规则 / 写进 AGENTS.md”时，Agent 直接编辑该文件，轮次结束后守护进程自动检测 SHA-256 变更并推送 SSE `agents_md_updated` 刷新 WebUI。
+2. **会话启动内置 Agent 自主维护纪律（Self-Maintenance Discipline）**：
+   - 每个会话开始时注入给全部 4 个 Runner 的系统提示内置精炼的维护规则，配合 `--add-dir <dataDir>/agents` 权限让 Agent 在合适时机直接落盘更新：
+     - **触发时机**：用户要求“记住/顺便记一下/以后都…”，或透露个人技术栈/偏好/项目决策/未来日程提醒，或在查阅 `transcripts/` 后发现 `AGENTS.md` 缺失线索或存在过期/过时条目（回忆自愈）。
+     - **格式与分级**：统一采用 `- [YYYY-MM-DD]`（普通）、`- [YYYY-MM-DD|⚑]`（高重要，至少保留 30 天）、`- [YYYY-MM-DD|∞]`（永久），并将“明天/下周三/月底”等相对时间结合当日日期换算为绝对日期。
+     - **信息保真与原地更新**：严格保留不确定性（“疑似/初步计划/未最终定”）、否定语义与条件限定词；冲突时以用户最新自述为准原地替换，不留矛盾副本。
+     - **容量控制（~200 条上限）**：`<150` 仅合并重复，`150~200` 温和精简旧事件，`>200` 在保护 `[∞]`、`[⚑]`（30 天内）与未到期提醒的前提下将旧上下文降级到“备用”或移除。
+3. **四种自然编辑入口（实时双向同步）**：
+   - **WebUI「规则」视图（`/agents`）**：Paper & Ink 分栏/编辑/预览 Markdown 编辑器，内置对齐 `[YYYY-MM-DD|∞/⚑]` 规范的分区模板一键插入、文件路径一键复制、`⌘/Ctrl+S` 保存，以及无损 SSE 冲突保护（未修改时实时热同步，有未保存草稿时弹出顶部横幅供选择合并）。
+   - **Web / IM 斜杠命令**：在任意 Web 对话或飞书 / Telegram / QQ / 微信聊天中发送 `/agents`（查看）、`/agents add <条目>`（自动补齐 `[YYYY-MM-DD]` 前缀并插入规则区）或 `/agents clear`（重置）。
+   - **对话中 Agent 自主维护**：Agent 按系统提示直接编辑 `<dataDir>/agents/AGENTS.md` 后，轮次结束时守护进程自动检测 SHA-256 变更并推送 SSE `agents_md_updated` 实时刷新 WebUI。
    - **REST API**：`GET /api/agents-md` 与 `PUT /api/agents-md`（自动广播 SSE）。
-3. **热更新与 Prompt Cache 兼顾**：
-   - 每个 Runner 原生会话都会记录最近一次同步时的 `agentsMdHash`：规则未变化时**零额外注入**，100% 保护 Prompt Cache；一旦规则在会话中途通过 WebUI、`/agents` 或其他会话发生更新，已打开的旧会话（`claude --resume`、`codex`/`traex` 热进程 `thread/resume`、`agy --conversation`）会在下一轮自动获知最新规则，无需重启或 `/clear`。
+4. **热更新与 Prompt Cache 兼顾**：
+   - 每个 Runner 原生会话都会记录最近一次同步时的 `agentsMdHash`：内容未变化时**零额外注入**，100% 保护 Prompt Cache；一旦 `AGENTS.md` 在会话中途发生更新，已打开的旧会话（`claude --resume`、`codex`/`traex` 热进程 `thread/resume`、`agy --conversation`）会在下一轮自动获知最新内容，无需重启或 `/clear`。
 
 ---
 

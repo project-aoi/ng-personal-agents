@@ -16,6 +16,9 @@ import type {
 } from '../../src/shared/protocol.js';
 import {
   AgentsMdManager,
+  appendAgentsMdRule,
+  formatAgentsMdRuleEntry,
+  formatLocalDate,
   MAX_AGENTS_MD_WRITE_BYTES,
 } from '../../src/server/agents-md/manager.js';
 import type {
@@ -208,12 +211,69 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
     const initial = mgr.read();
     expect(fs.existsSync(agentsMdPath)).toBe(true);
     expect(initial.path).toBe(agentsMdPath);
-    expect(initial.content).toContain('# Global Agent Rules (AGENTS.md)');
+    expect(initial.content).toContain('# 随身记忆与全局规则 (AGENTS.md)');
+    expect(initial.content).toContain('## 关于用户与长期规则 (~30)');
+    expect(initial.content).toContain('## 活跃项目与话题 (~50)');
+    expect(initial.content).toContain('## 重要提醒 (~20)');
+    expect(initial.content).toContain('## 近期上下文 (~50)');
+    expect(initial.content).toContain('## 备用 (~50)');
+    expect(initial.content).toContain('[2026-11-20|∞]');
     expect(initial.sizeBytes).toBeGreaterThan(0);
     expect(initial.hash).toMatch(/^[0-9a-f]{64}$/);
 
+    // Prompt section embeds all 5 self-maintenance rules + deterministic local date
+    const fixedDate = new Date(2026, 10, 20, 14, 30, 0); // 2026-11-20 local
+    const nextDate = new Date(2026, 10, 21, 9, 0, 0); // 2026-11-21 local
+    const promptWithRules = mgr.buildSystemPromptSection({
+      runner: 'claude',
+      cwd: projectDir,
+      now: fixedDate,
+    });
+    expect(promptWithRules.text).toContain('随身记忆与全局规则');
+    expect(promptWithRules.text).toContain(agentsMdPath);
+    expect(promptWithRules.text).toContain('`2026-11-20`');
+    expect(promptWithRules.text).toContain('回忆自愈');
+    expect(promptWithRules.text).toContain('- [YYYY-MM-DD|⚑]');
+    expect(promptWithRules.text).toContain('- [YYYY-MM-DD|∞]');
+    expect(promptWithRules.text).toContain('时间绝对化');
+    expect(promptWithRules.text).toContain('严禁丢失限定词');
+    expect(promptWithRules.text).toContain('PostgreSQL');
+    expect(promptWithRules.text).toContain('自述优先与原地更新');
+    expect(promptWithRules.text).toContain('< 150');
+    expect(promptWithRules.text).toContain('150~200');
+    expect(promptWithRules.text).toContain('> 200');
+    // effectiveHash depends strictly on global+project file contents, not current date
+    const promptNextDay = mgr.buildSystemPromptSection({
+      runner: 'claude',
+      cwd: projectDir,
+      now: nextDate,
+    });
+    expect(promptNextDay.effectiveHash).toBe(promptWithRules.effectiveHash);
+
+    // `/agents add` formatting helper: auto-prefixes [YYYY-MM-DD] unless already dated,
+    // and inserts cleanly under `## 关于用户与长期规则` when present.
+    expect(formatAgentsMdRuleEntry('Prefer Rust & TS', fixedDate)).toBe(
+      '- [2026-11-20] Prefer Rust & TS',
+    );
+    expect(formatAgentsMdRuleEntry('- Prefer Rust & TS', fixedDate)).toBe(
+      '- [2026-11-20] Prefer Rust & TS',
+    );
+    expect(formatAgentsMdRuleEntry('[2026-11-18|∞] Always use pnpm', fixedDate)).toBe(
+      '- [2026-11-18|∞] Always use pnpm',
+    );
+    expect(formatAgentsMdRuleEntry('- [2026-11-19|⚑] Key architecture choice', fixedDate)).toBe(
+      '- [2026-11-19|⚑] Key architecture choice',
+    );
+    const insertedIntoTemplate = appendAgentsMdRule(initial.content, 'Always run pnpm test', fixedDate);
+    const rulesHeadingPos = insertedIntoTemplate.indexOf('## 关于用户与长期规则 (~30)');
+    const insertedLinePos = insertedIntoTemplate.indexOf('- [2026-11-20] Always run pnpm test');
+    const projectsHeadingPos = insertedIntoTemplate.indexOf('## 活跃项目与话题 (~50)');
+    expect(rulesHeadingPos).toBeGreaterThan(-1);
+    expect(insertedLinePos).toBeGreaterThan(rulesHeadingPos);
+    expect(insertedLinePos).toBeLessThan(projectsHeadingPos);
+
     // Atomic write updates hash & content
-    const updated = mgr.write('# Global Agent Rules (AGENTS.md)\n\n- Always use pnpm.\n');
+    const updated = mgr.write('# 随身记忆与全局规则 (AGENTS.md)\n\n- Always use pnpm.\n');
     expect(updated.hash).not.toBe(initial.hash);
     expect(updated.content).toContain('Always use pnpm.');
 
@@ -314,13 +374,14 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
         agentsMd: AgentsMdDto;
       };
       expect(getRes.agentsMd.path).toBe(daemon.config.agentsMdPath);
-      expect(getRes.agentsMd.content).toContain('# Global Agent Rules (AGENTS.md)');
+      expect(getRes.agentsMd.content).toContain('# 随身记忆与全局规则 (AGENTS.md)');
+      expect(getRes.agentsMd.content).toContain('## 关于用户与长期规则 (~30)');
 
       const putRes = await fetch(`${url}/api/agents-md`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          content: '# Global Agent Rules (AGENTS.md)\n\n- Rule Alpha: reply in Chinese.\n',
+          content: '# 随身记忆与全局规则 (AGENTS.md)\n\n- Rule Alpha: reply in Chinese.\n',
         }),
       });
       expect(putRes.status).toBe(200);
@@ -351,6 +412,7 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
 
       expect(mock.calls[0]!.input.addDirs).toContain(daemon.config.agentsDir);
       expect(mock.calls[0]!.input.systemPrompt).toContain('Rule Alpha: reply in Chinese.');
+      expect(mock.calls[0]!.input.systemPrompt).toContain('严禁丢失限定词');
       expect(mock.calls[0]!.input.systemPrompt).toContain('Use strict TS.');
       expect(mock.calls[0]!.input.prompt).toBe('turn 1'); // No mid-session notice on Turn 1!
 
@@ -364,7 +426,9 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
       expect(mock.calls[1]!.input.prompt).toBe('turn 2 unchanged');
       expect(mock.calls[1]!.input.prompt).not.toContain('Persistent AGENTS.md rules');
 
-      // 5. Web `/agents add <rule>` updates disk, broadcasts SSE, and triggers mid-session notice on Turn 3!
+      // 5. Web `/agents add <rule>` auto-prefixes [YYYY-MM-DD], preserves explicit [YYYY-MM-DD|∞],
+      //    broadcasts SSE, and triggers mid-session notice on Turn 3!
+      const todayTag = formatLocalDate();
       const webAdd = (await (
         await fetch(`${url}/api/sessions/${session.id}/messages`, {
           method: 'POST',
@@ -375,6 +439,17 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
       expect(webAdd.action).toBe('command');
       expect(webAdd.commandReply).toContain('Added rule to AGENTS.md');
 
+      const webAddDated = (await (
+        await fetch(`${url}/api/sessions/${session.id}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: '/agents add [2026-11-18|∞] Rule PreDated: keep explicit tag.',
+          }),
+        })
+      ).json()) as { action: string; commandReply: string };
+      expect(webAddDated.action).toBe('command');
+
       const webShow = (await (
         await fetch(`${url}/api/sessions/${session.id}/messages`, {
           method: 'POST',
@@ -382,7 +457,13 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
           body: JSON.stringify({ content: '/agents show' }),
         })
       ).json()) as { action: string; commandReply: string };
-      expect(webShow.commandReply).toContain('Rule Beta: prefer concise diffs.');
+      expect(webShow.commandReply).toContain(
+        `- [${todayTag}] Rule Beta: prefer concise diffs.`,
+      );
+      expect(webShow.commandReply).toContain(
+        '- [2026-11-18|∞] Rule PreDated: keep explicit tag.',
+      );
+      expect(webShow.commandReply).not.toContain(`[${todayTag}] [2026-11-18|∞]`);
 
       await fetch(`${url}/api/sessions/${session.id}/messages`, {
         method: 'POST',
@@ -437,7 +518,9 @@ describe('AgentsMdManager & Cross-Runner AGENTS.md Integration', () => {
       });
       await waitUntil(() => feishuSpy.sentTexts.length >= 1);
       expect(feishuSpy.sentTexts.at(-1)?.text).toContain('Added rule to AGENTS.md');
-      expect(daemon.agentsMd.read().content).toContain('Rule Gamma from Feishu');
+      expect(daemon.agentsMd.read().content).toContain(
+        `- [${todayTag}] Rule Gamma from Feishu`,
+      );
 
       // 9. Web `/agents clear` resets AGENTS.md cleanly
       const webClear = (await (

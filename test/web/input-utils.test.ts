@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AGENTS_MD_SNIPPETS,
   appendAgentsMdSnippet,
+  materializeAgentsMdSnippet,
   reconcileAgentsMdUpdate,
   type AgentsMdEditorSyncState,
 } from '../../src/web/utils/agents-md';
@@ -174,14 +175,31 @@ describe('slash-command autocomplete hints & path collision guard', () => {
 });
 
 describe('AGENTS.md editor snippet insertion & non-destructive live sync', () => {
-  it('appends starter snippets cleanly without clobbering existing rules', () => {
-    const first = appendAgentsMdSnippet('', AGENTS_MD_SNIPPETS[0]!.markdown);
-    expect(first).toContain('## 回复语言与风格');
+  it('offers carry-on memory snippets aligned with [YYYY-MM-DD|∞/⚑] sections and appends cleanly without clobbering existing content', () => {
+    expect(AGENTS_MD_SNIPPETS.length).toBeGreaterThanOrEqual(4);
+    expect(AGENTS_MD_SNIPPETS.some((s) => s.markdown.includes('[YYYY-MM-DD|∞]'))).toBe(true);
+    expect(AGENTS_MD_SNIPPETS.some((s) => s.markdown.includes('[YYYY-MM-DD|⚑]'))).toBe(true);
+    expect(AGENTS_MD_SNIPPETS.some((s) => s.markdown.includes('## 重要提醒 (~20)'))).toBe(true);
+
+    const fixedDate = new Date(2026, 10, 20, 12, 0, 0);
+    const materializedUserRules = materializeAgentsMdSnippet(
+      AGENTS_MD_SNIPPETS[0]!.markdown,
+      fixedDate,
+    );
+    expect(materializedUserRules).toContain('## 关于用户与长期规则 (~30)');
+    expect(materializedUserRules).toContain('- [2026-11-20|∞]');
+    expect(materializedUserRules).not.toContain('[YYYY-MM-DD');
+
+    const first = appendAgentsMdSnippet('', materializedUserRules);
+    expect(first).toContain('## 关于用户与长期规则 (~30)');
     expect(first.endsWith('\n')).toBe(true);
 
-    const combined = appendAgentsMdSnippet('# Personal Rules\n- Keep diffs small', AGENTS_MD_SNIPPETS[3]!.markdown);
+    const combined = appendAgentsMdSnippet(
+      '# Personal Rules\n- Keep diffs small',
+      AGENTS_MD_SNIPPETS[1]!.markdown,
+    );
     expect(combined).toContain('# Personal Rules\n- Keep diffs small');
-    expect(combined).toContain('\n\n## Git 提交约定');
+    expect(combined).toContain('\n\n## 活跃项目与话题 (~50)');
   });
 
   it('auto-syncs when clean, preserves user draft on conflict when dirty, and dedups own save echo', () => {

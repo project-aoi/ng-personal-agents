@@ -7,21 +7,93 @@ import { assertPathWithin } from '../security.js';
 export const MAX_AGENTS_MD_WRITE_BYTES = 256 * 1024; // 256 KB
 export const MAX_AGENTS_MD_INJECT_BYTES = 32 * 1024; // 32 KB per section
 
+export const EMPTY_AGENTS_MD_HEADER = '# 随身记忆与全局规则 (AGENTS.md)\n\n';
+
 export const DEFAULT_AGENTS_MD_TEMPLATE = [
-  '# Global Agent Rules (AGENTS.md)',
+  '# 随身记忆与全局规则 (AGENTS.md)',
   '',
-  '<!-- Persistent cross-agent, cross-session rules shared by Claude, Codex, AGY, and TraeX. -->',
+  '<!-- 跨所有会话与所有 Runner（Claude / Codex / AGY / TraeX）共享的随身记忆与全局规则；完整对话原话存于只读 transcripts/。 -->',
   '',
-  '## User Preferences / 用户偏好',
-  '- Respond clearly and concisely in the same language as the user.',
+  '## 关于用户与长期规则 (~30)',
+  '<!-- 用户身份、技术栈、沟通风格、开发规范、本机环境约定（长期稳定条目常标 [YYYY-MM-DD|∞]） -->',
+  '<!-- 示例：- [2026-11-20|∞] 默认用简短中文沟通；主力技术栈 TypeScript / Rust -->',
+  '- 默认使用与用户一致的语言清晰简短回复，修改代码前先阅读相关文件并运行测试验证。',
   '',
-  '## Engineering Conventions / 开发规范',
-  '- Inspect existing code before editing and verify changes with tests.',
+  '## 活跃项目与话题 (~50)',
+  '<!-- 正在推进的项目、关键架构/技术决策、仓库路径或 transcripts 检索线索 -->',
+  '<!-- 示例：- [2026-11-20|⚑] 项目 A：位于 ~/dev/project-a，采用单文件 AGENTS.md 承接跨会话记忆与规则 -->',
   '',
-  '## Environment Notes / 本机环境说明',
-  '- Add persistent machine paths, tool preferences, or workflow conventions here.',
+  '## 重要提醒 (~20)',
+  '<!-- 带明确绝对日期的待办/日程提醒（必须换算绝对日期，保留限定词，过期后清理） -->',
+  '',
+  '## 近期上下文 (~50)',
+  '<!-- 近期关键进展、排障结论、阶段性背景 -->',
+  '',
+  '## 备用 (~50)',
+  '<!-- 超过容量上限时压缩降级的低频条目 -->',
   '',
 ].join('\n');
+
+export function formatLocalDate(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+/**
+ * Formats a `/agents add <rule>` entry into `- [YYYY-MM-DD] <rule>`, preserving an
+ * existing `[YYYY-MM-DD` (including `[YYYY-MM-DD|⚑]` / `[YYYY-MM-DD|∞]`) prefix if supplied.
+ */
+export function formatAgentsMdRuleEntry(rawRule: string, now: Date = new Date()): string {
+  const stripped = rawRule.trim().replace(/^-\s+/, '').trim();
+  if (!stripped) return '';
+  if (/^\[\d{4}-\d{2}-\d{2}/.test(stripped)) {
+    return `- ${stripped}`;
+  }
+  return `- [${formatLocalDate(now)}] ${stripped}`;
+}
+
+/**
+ * Appends a formatted rule entry into `AGENTS.md`.
+ * When the standard `## 关于用户与长期规则` section exists, inserts cleanly at the end of
+ * that section so new rules do not fall under `## 备用`; otherwise appends to EOF.
+ */
+export function appendAgentsMdRule(
+  currentContent: string,
+  rawRule: string,
+  now: Date = new Date(),
+): string {
+  const bullet = formatAgentsMdRuleEntry(rawRule, now);
+  if (!bullet) return currentContent;
+  const trimmed = currentContent.trimEnd();
+  if (!trimmed) {
+    return `${EMPTY_AGENTS_MD_HEADER}${bullet}\n`;
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const sectionIdx = lines.findIndex((line) =>
+    /^##\s+关于用户与长期规则(?:\s|$|\()/.test(line.trim()),
+  );
+  if (sectionIdx >= 0) {
+    let nextHeadingIdx = lines.length;
+    for (let i = sectionIdx + 1; i < lines.length; i++) {
+      if (/^##\s+/.test(lines[i]!.trim())) {
+        nextHeadingIdx = i;
+        break;
+      }
+    }
+    let insertAfter = sectionIdx;
+    for (let i = nextHeadingIdx - 1; i > sectionIdx; i--) {
+      if (lines[i]!.trim() !== '') {
+        insertAfter = i;
+        break;
+      }
+    }
+    lines.splice(insertAfter + 1, 0, bullet);
+    return `${lines.join('\n')}\n`;
+  }
+
+  return `${trimmed}\n${bullet}\n`;
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf-8').digest('hex');
@@ -173,35 +245,63 @@ export class AgentsMdManager {
   }
 
   /**
-   * Builds the persistent cross-agent rules block injected into `TurnInput.systemPrompt`
-   * across all 4 runners, plus the `<cwd>/AGENTS.md` bridge for `claude`, `agy`, and `traex`
-   * (Codex natively auto-reads `<cwd>/AGENTS.md`).
+   * Builds the persistent cross-agent carry-on memory & global rules block injected into
+   * `TurnInput.systemPrompt` across all 4 runners, plus the `<cwd>/AGENTS.md` bridge for
+   * `claude`, `agy`, and `traex` (Codex natively auto-reads `<cwd>/AGENTS.md`).
    */
-  buildSystemPromptSection(opts: { runner: RunnerId; cwd: string }): AgentsMdPromptSection {
+  buildSystemPromptSection(opts: {
+    runner: RunnerId;
+    cwd: string;
+    now?: Date;
+  }): AgentsMdPromptSection {
     const globalDoc = this.read();
     const globalBounded = truncateUtf8Bytes(globalDoc.content.trim(), MAX_AGENTS_MD_INJECT_BYTES);
+    const today = formatLocalDate(opts.now);
 
     // Codex natively reads `<cwd>/AGENTS.md`; bridge project rules for claude, agy, and traex.
     const projectLocal =
       opts.runner !== 'codex' ? this.readProjectLocal(opts.cwd) : null;
 
     const lines: string[] = [
-      '## Persistent Cross-Agent Rules (AGENTS.md)',
-      `Global persistent rules file: \`${globalDoc.path}\``,
-      'This file stores the owner\'s persistent rules, preferences, engineering conventions, and environment notes shared across ALL agents (Claude, Codex, AGY, TraeX) and ALL sessions.',
-      '- Always follow the rules below in every conversation.',
-      '- Whenever the user asks you to remember a persistent rule, preference, convention, or environment note across sessions or agents (e.g. "记住这个规则", "以后都...", "写进 AGENTS.md", "remember this rule"), update `' +
-        globalDoc.path +
-        '` directly (keeping it concise, organized, and deduplicated) and briefly confirm what was saved.',
+      '## 随身记忆与全局规则 (AGENTS.md)',
+      `全局持久化文件：\`${globalDoc.path}\` ｜ 当前本地日期：\`${today}\``,
       '',
-      '### Global Rules',
+      '### 1. 定位与分工',
+      `- \`${globalDoc.path}\` 是跨所有会话、跨所有 Runner（Claude / Codex / AGY / TraeX）共享且每次会话自动加载的「随身记忆与全局规则」。`,
+      '- 始终遵循下方当前内容中的长期规则、用户偏好与背景结论。',
+      '- 此文件只存高信噪比的结论、规则与索引线索（约 200 条上限），不堆放长篇原始对话；完整历史原话保存在只读 `transcripts/` 中，需要细节时用 `rg` / `grep` 查阅 transcript。',
+      '',
+      '### 2. 何时主动维护（你已拥有该文件的直接读写权限，无需先征求确认）',
+      `- 普通闲聊或一次性琐碎问答无需修改；遇到以下信号时，必须在本轮回复前直接编辑更新 \`${globalDoc.path}\`（切勿只口头答应“记住了”而不落盘），并在回复中简短确认已更新的要点：`,
+      '  - **显式指令**：用户要求“记住 / 顺便记一下 / 别忘了 / 以后都… / 写进规则或记忆”；',
+      '  - **持久信息与结论**：用户透露或纠正了个人身份、主力技术栈、长期偏好、沟通风格、本机环境路径/工具约定、重要项目决策或关键排障结论；',
+      '  - **日程与提醒**：用户提到了未来日程、截止日期或需要留意的提醒事项；',
+      '  - **回忆自愈（检索强化）**：当你通过检索 `transcripts/` 查到了重要历史结论而 `AGENTS.md` 缺失对应线索，或发现 `AGENTS.md` 中存在已过期提醒、过时结论或误导词时，顺手微调修正 `AGENTS.md`，让后续会话直接命中。',
+      '',
+      '### 3. 条目格式与标记规范',
+      '- 每条记录以绝对日期前缀 `- [YYYY-MM-DD]` 开头，支持重要性标记：',
+      '  - `- [YYYY-MM-DD]`：普通条目（记录/发生日期）',
+      '  - `- [YYYY-MM-DD|⚑]`：高重要性（近期重点决策/关键事项，至少保留 30 天）',
+      '  - `- [YYYY-MM-DD|∞]`：永久条目（用户身份、核心偏好/技术栈、长期工程规范，除非用户明确推翻或过时否则永久保留）',
+      `- **时间绝对化**：所有相对时间（如“明天”“下周三”“月底”）写入时必须结合当前日期 \`${today}\` 换算为绝对日期（同时保留记录日期前缀与事件绝对日期）。`,
+      '',
+      '### 4. 信息保真与冲突处理',
+      `- **严禁丢失限定词**：压缩或提炼时必须保留不确定性（“疑似”“初步计划”“未最终定”）、否定语义（“不支持”“已废弃”）与条件限定（“仅限 Linux”“用户实测”）。例如：\`❌ 用户迁移到了 PostgreSQL\` → \`✅ - [${today}] 用户正评估从 MySQL 迁移到 PostgreSQL（未最终决定）\`。`,
+      '- **自述优先与原地更新**：用户最新自述/纠正优先级最高；与旧条目冲突时直接原地修改替换旧条目，不留矛盾副本；外部材料结论需注明来源。',
+      '',
+      '### 5. 容量控制与日常整理（Compact 而不盲目丢弃）',
+      '- 推荐按分区组织：`## 关于用户与长期规则 (~30)` / `## 活跃项目与话题 (~50)` / `## 重要提醒 (~20)` / `## 近期上下文 (~50)` / `## 备用 (~50)`（如用户自定义了其他章节标题，尊重并保留用户结构）。',
+      '- 编辑前先读取最新文件，同话题优先原地合并更新而非机械追加；顺手移除已过期的“重要提醒”。',
+      '- 总条目 `< 150` 时仅合并重复；`150~200` 时温和精简旧事件；`> 200` 时在严格保护 `[∞]`、`[⚑]`（30 天内）与未到期提醒的前提下，将旧的“近期上下文”精简降级到“备用”或移除（事实/规范保留久于一次性事件）。',
+      '',
+      '### 当前全局 AGENTS.md 内容',
       globalBounded.text || '(empty)',
     ];
 
     if (projectLocal && projectLocal.content.trim()) {
       lines.push(
         '',
-        `### Project-Local Rules (\`${projectLocal.path}\`)`,
+        `### 项目级规则 (Project-Local AGENTS.md: \`${projectLocal.path}\`)`,
         projectLocal.content.trim(),
       );
     }
@@ -232,7 +332,7 @@ export class AgentsMdManager {
       opts.runner !== 'codex' ? this.readProjectLocal(opts.cwd) : null;
 
     const parts: string[] = [
-      `[System notice: Persistent AGENTS.md rules (${globalDoc.path}) were updated — apply the latest rules below:`,
+      `[System notice: Persistent AGENTS.md rules & carry-on memory (${globalDoc.path}) were updated — apply the latest content below:`,
       '',
       globalBounded.text || '(empty)',
     ];

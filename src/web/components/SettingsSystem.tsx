@@ -696,7 +696,7 @@ export function SettingsSystem({
               </div>
               {status.agentsMdPath && (
                 <div className="row-between">
-                  <span className="subtle">全局规则 (AGENTS.md)</span>
+                  <span className="subtle">随身记忆与全局规则 (AGENTS.md)</span>
                   <span className="mono truncate" style={{ maxWidth: 460 }} title={status.agentsMdPath}>
                     {status.agentsMdPath}
                   </span>

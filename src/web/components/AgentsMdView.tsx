@@ -1,4 +1,4 @@
-// Surface 3 — Cross-Agent Global Rules Editor (AGENTS.md) (/agents):
+// Surface 3 — Cross-Agent Carry-On Memory & Global Rules Editor (AGENTS.md) (/agents):
 // Warm Editorial Paper & Ink live Markdown editor with split/edit/preview modes,
 // starter snippet chips, 1-click path copy, Cmd/Ctrl+S save, and non-destructive SSE live sync.
 
@@ -23,6 +23,7 @@ import type { AgentsMdDto } from '../../shared/protocol';
 import {
   AGENTS_MD_SNIPPETS,
   appendAgentsMdSnippet,
+  materializeAgentsMdSnippet,
   reconcileAgentsMdUpdate,
   utf8ByteLength,
   type AgentsMdEditorSyncState,
@@ -169,7 +170,9 @@ export function AgentsMdView({
           externalUpdate: null,
         }));
         onToast(
-          opts?.forceOverwrite ? '已使用当前编辑覆盖保存 AGENTS.md' : '已保存全局规则 (AGENTS.md)',
+          opts?.forceOverwrite
+            ? '已使用当前编辑覆盖保存 AGENTS.md'
+            : '已保存随身记忆与全局规则 (AGENTS.md)',
           'ok',
         );
       } catch (err) {
@@ -246,10 +249,11 @@ export function AgentsMdView({
   };
 
   const handleInsertSnippet = (markdown: string) => {
+    const materialized = materializeAgentsMdSnippet(markdown);
     setSyncState((prev) => ({
       ...prev,
       initialized: true,
-      draft: appendAgentsMdSnippet(prev.draft, markdown),
+      draft: appendAgentsMdSnippet(prev.draft, materialized),
     }));
     if (viewMode === 'preview') {
       setViewMode(isDesktop ? 'split' : 'edit');
@@ -304,7 +308,7 @@ export function AgentsMdView({
             <div style={{ minWidth: 0 }}>
               <div className="agents-title-row">
                 <ScrollText size={18} className="subtle" style={{ flexShrink: 0 }} />
-                <h1 className="agents-title">全局跨 Agent 规则 (AGENTS.md)</h1>
+                <h1 className="agents-title">随身记忆与全局规则 (AGENTS.md)</h1>
                 {isDirty && (
                   <span className="agents-dirty-pill" title="存在尚未保存的本地更改">
                     <span className="dot warn" />
@@ -316,7 +320,7 @@ export function AgentsMdView({
                 )}
               </div>
               <p className="agents-sub">
-                对 Claude、Codex、AGY、TraeX 所有会话持久生效；Agent 也可在对话中直接按指令更新此文件
+                跨 Claude、Codex、AGY、TraeX 所有会话自动加载的随身记忆与全局规则（~200 条）；Agent 会在对话中按 [YYYY-MM-DD|∞/⚑] 规范自主维护并实时同步
               </p>
             </div>
           </div>
@@ -447,7 +451,7 @@ export function AgentsMdView({
         </div>
 
         {/* Starter Snippet Chips */}
-        <div className="agents-snippets" role="group" aria-label="快速插入规则模板">
+        <div className="agents-snippets" role="group" aria-label="快速插入记忆与规则模板">
           <span className="agents-snippets-label">
             <Sparkles size={12} />
             <span>快速插入</span>
@@ -500,7 +504,7 @@ export function AgentsMdView({
         <div className="empty-stage">
           <div className="row-gap subtle" style={{ fontSize: 'var(--fs-sm)' }}>
             <Loader2 size={16} className="spin" />
-            <span>载入全局规则 AGENTS.md…</span>
+            <span>载入随身记忆与全局规则 AGENTS.md…</span>
           </div>
         </div>
       ) : (
@@ -520,11 +524,12 @@ export function AgentsMdView({
                   setSyncState((prev) => ({ ...prev, initialized: true, draft: next }));
                 }}
                 placeholder={[
-                  '# 全局跨 Agent 规则',
+                  '# 随身记忆与全局规则 (AGENTS.md)',
                   '',
-                  '在这里写下你希望 Claude、Codex、AGY、TraeX 在所有会话中始终遵循的个人偏好、工作流或本机约定。',
+                  '记录希望 Claude、Codex、AGY、TraeX 跨会话持续记住的个人偏好、工程规范、活跃项目线索与重要提醒。',
+                  '推荐使用 - [YYYY-MM-DD] / [YYYY-MM-DD|⚑]（高重要） / [YYYY-MM-DD|∞]（永久）格式；Agent 也会在对话中自主维护此文件。',
                   '',
-                  '你也可以点击上方「快速插入」模板，或在任意 Web / 飞书对话中直接发送 `/agents add <规则>`。',
+                  '你也可以点击上方「快速插入」模板，或在任意 Web / IM 对话中发送 `/agents add <条目>`。',
                 ].join('\n')}
                 spellCheck={false}
                 aria-label="AGENTS.md 内容编辑框"
@@ -537,7 +542,7 @@ export function AgentsMdView({
               <div className="agents-pane-bar">
                 <span>实时排版预览</span>
                 <span className="subtle">
-                  {syncState.draft.trim() ? '跨 4 个 Runner 自动注入' : '空白规则'}
+                  {syncState.draft.trim() ? '跨 4 个 Runner 自动加载与自主维护' : '空白内容'}
                 </span>
               </div>
               <div className="agents-preview-scroll">
@@ -547,10 +552,10 @@ export function AgentsMdView({
                   ) : (
                     <div className="agents-preview-empty">
                       <ScrollText size={24} className="subtle" />
-                      <div className="agents-preview-empty-title">暂无全局规则内容</div>
+                      <div className="agents-preview-empty-title">暂无随身记忆与全局规则</div>
                       <p className="agents-preview-empty-sub">
-                        写下你的回复风格、工程规范或常用命令约定后，Claude、Codex、AGY、TraeX
-                        的所有新旧会话都会自动遵循，也可随时在对话里让 Agent 自动追加规则。
+                        写下个人偏好、工程规范、活跃项目或重要提醒后，Claude、Codex、AGY、TraeX
+                        的所有新旧会话都会自动加载，并在需要时按规范自主更新此文件。
                       </p>
                       <div className="agents-preview-empty-chips">
                         {AGENTS_MD_SNIPPETS.map((snippet) => (

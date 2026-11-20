@@ -12,6 +12,10 @@ import {
   stripLeadingMentions,
   type ParsedSlashCommand,
 } from '../../shared/slash.js';
+import {
+  appendAgentsMdRule,
+  EMPTY_AGENTS_MD_HEADER,
+} from '../agents-md/manager.js';
 import type { CardActionResponse, IMHostServices } from './types.js';
 import {
   buildModelConfigCard,
@@ -105,7 +109,7 @@ export function formatHelpText(): string {
     '  /bind <id-or-title>        Bind this chat to an existing session',
     '  /unbind                    Unbind this chat from its current session',
     '  /mention [on|off]          Toggle group @mention requirement',
-    '  /agents [show|add|clear]   View or update global cross-agent AGENTS.md rules',
+    '  /agents [show|add|clear]   View or update cross-agent memory & rules (AGENTS.md)',
     '  /pair <code>               Pair an unauthorized chat using an owner code',
   ].join('\n');
 }
@@ -702,24 +706,21 @@ export async function executeImCommand(
       if (sub === 'add') {
         const rule = cmd.rawArgs.replace(/^add\s+/i, '').trim();
         if (!rule) {
-          return { text: 'Usage: /agents add <persistent rule or preference>' };
+          return { text: 'Usage: /agents add <memory note or persistent rule>' };
         }
         const current = host.getAgentsMd();
-        const bullet = rule.startsWith('- ') ? rule : `- ${rule}`;
-        const nextContent = current.content.trimEnd()
-          ? `${current.content.trimEnd()}\n${bullet}\n`
-          : `# Global Agent Rules (AGENTS.md)\n\n${bullet}\n`;
+        const nextContent = appendAgentsMdRule(current.content, rule);
         const updated = host.updateAgentsMd(nextContent);
         return {
           text: `✅ Added rule to AGENTS.md (${updated.sizeBytes} bytes). All runners and future sessions will inherit it.`,
         };
       }
       if (sub === 'clear') {
-        const updated = host.updateAgentsMd('# Global Agent Rules (AGENTS.md)\n\n');
+        const updated = host.updateAgentsMd(EMPTY_AGENTS_MD_HEADER);
         return { text: `✅ Reset AGENTS.md (${updated.path}).` };
       }
       return {
-        text: 'Usage:\n- `/agents` — View global AGENTS.md\n- `/agents add <rule>` — Append a persistent cross-runner rule\n- `/agents clear` — Reset global AGENTS.md',
+        text: 'Usage:\n- `/agents` — View global AGENTS.md (carry-on memory & rules)\n- `/agents add <rule>` — Append a dated entry (auto-prefixed with `[YYYY-MM-DD]`)\n- `/agents clear` — Reset global AGENTS.md',
       };
     }
   }

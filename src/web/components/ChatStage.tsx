@@ -372,7 +372,7 @@ export function ChatStage({
               </button>
               <button type="button" className="btn" onClick={onOpenAgentsMd}>
                 <ScrollText size={14} />
-                <span>全局规则 (AGENTS.md)</span>
+                <span>记忆与规则 (AGENTS.md)</span>
               </button>
               <button type="button" className="btn" onClick={onOpenSettings}>
                 <Settings size={14} />
@@ -671,8 +671,8 @@ export function ChatStage({
             type="button"
             className="icon-btn sm"
             onClick={onOpenAgentsMd}
-            title="全局跨 Agent 规则 (AGENTS.md)"
-            aria-label="打开全局跨 Agent 规则"
+            title="随身记忆与全局规则 (AGENTS.md)"
+            aria-label="打开随身记忆与全局规则"
           >
             <ScrollText size={15} />
           </button>

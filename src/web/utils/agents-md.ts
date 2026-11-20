@@ -1,4 +1,4 @@
-// Pure helpers & starter snippets for the cross-agent AGENTS.md editor (zero DOM imports — Node-testable).
+// Pure helpers & starter snippets for the cross-agent carry-on memory & global rules editor (zero DOM imports — Node-testable).
 
 import type { AgentsMdDto } from '../../shared/protocol';
 
@@ -10,47 +10,62 @@ export interface AgentsMdSnippet {
 
 export const AGENTS_MD_SNIPPETS: readonly AgentsMdSnippet[] = [
   {
-    id: 'style',
-    label: '+ 回复语言与风格',
+    id: 'user-rules',
+    label: '+ 关于用户与长期规则 [∞]',
     markdown: [
-      '## 回复语言与风格',
+      '## 关于用户与长期规则 (~30)',
       '',
-      '- 默认使用简体中文交流，代码标识符、命令与报错原文保留英文。',
-      '- 先给结论与可执行步骤，避免冗长寒暄；代码改动优先最小化且清晰可读。',
+      '- [YYYY-MM-DD|∞] 默认使用简体中文简短回复，代码标识符、命令与报错原文保留英文。',
+      '- [YYYY-MM-DD|∞] 修改代码前先阅读相关文件与现有测试，完成后运行类型检查与单元测试再汇报。',
     ].join('\n'),
   },
   {
-    id: 'dev',
-    label: '+ 常用开发规范',
+    id: 'active-projects',
+    label: '+ 活跃项目与话题 [⚑]',
     markdown: [
-      '## 常用开发规范',
+      '## 活跃项目与话题 (~50)',
       '',
-      '- 修改代码前先阅读相关文件与现有测试，保持既有架构风格与类型约束。',
-      '- 完成改动后主动运行类型检查与单元测试，确认通过后再汇报结果。',
-      '- 不引入不必要的外部依赖，不改动与当前任务无关的代码。',
+      '- [YYYY-MM-DD|⚑] 项目名：填写仓库路径、主力技术栈与关键架构决策线索。',
     ].join('\n'),
   },
   {
-    id: 'env',
-    label: '+ 本机环境与工具约定',
+    id: 'reminders',
+    label: '+ 重要提醒',
     markdown: [
-      '## 本机环境与工具约定',
+      '## 重要提醒 (~20)',
       '',
-      '- 优先使用项目既有的包管理器（如 `pnpm`）和本机 CLI 工具链。',
-      '- 执行删除文件、覆盖分支或修改系统配置等高风险操作前先向我确认。',
+      '- [YYYY-MM-DD] 2026-XX-XX 填写带明确绝对日期的待办或日程提醒（保留是否已最终确认等限定词）。',
     ].join('\n'),
   },
   {
-    id: 'git',
-    label: '+ Git 提交约定',
+    id: 'env-git',
+    label: '+ 本机环境与 Git 约定 [∞]',
     markdown: [
-      '## Git 提交约定',
+      '## 关于用户与长期规则 (~30)',
       '',
-      '- 提交信息遵循 Conventional Commits（如 `feat:`、`fix:`、`refactor:`、`test:`、`docs:`）。',
-      '- 仅在明确要求时执行 `git push`，提交前检查 `git diff` 避免误带密钥或临时文件。',
+      '- [YYYY-MM-DD|∞] 优先使用项目既有的包管理器（如 `pnpm`）与本机 CLI 工具链；删除文件或覆盖分支前先确认。',
+      '- [YYYY-MM-DD|∞] Git 提交遵循 Conventional Commits，仅在明确要求时执行 `git push`。',
+    ].join('\n'),
+  },
+  {
+    id: 'recent-context',
+    label: '+ 近期上下文',
+    markdown: [
+      '## 近期上下文 (~50)',
+      '',
+      '- [YYYY-MM-DD] 记录近期重要排障结论、阶段进展或 transcripts 检索线索（保留条件与不确定性限定词）。',
     ].join('\n'),
   },
 ];
+
+/**
+ * Replaces `[YYYY-MM-DD` record-date placeholders in a starter snippet with the local date (`YYYY-MM-DD`).
+ */
+export function materializeAgentsMdSnippet(markdown: string, now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return markdown.replace(/\[YYYY-MM-DD(?=\]|\|)/g, `[${today}`);
+}
 
 /**
  * Append a Markdown snippet cleanly to the end of existing AGENTS.md content without clobbering user text.
