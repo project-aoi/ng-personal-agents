@@ -65,7 +65,10 @@ export interface StoreActions {
   ) => Promise<SendMessageResponse>;
   cancelQueuedMessage: (sessionId: string, messageId: string) => Promise<MessageDto>;
   clearCommandOutput: (sessionId: string) => void;
-  interruptSession: (id: string, opts?: { cancelQueued?: boolean }) => Promise<boolean>;
+  interruptSession: (
+    id: string,
+    opts?: { cancelQueued?: boolean },
+  ) => Promise<{ interrupted: boolean; cancelledQueuedCount: number }>;
   loadAgentsMd: () => Promise<AgentsMdDto>;
   saveAgentsMd: (content: string) => Promise<AgentsMdDto>;
   refreshRunner: (id: RunnerId) => Promise<void>;
@@ -372,7 +375,10 @@ export function StoreProvider({
         } else if (res.cancelledQueuedCount && res.cancelledQueuedCount > 0) {
           void hydrateSession(id).catch(() => undefined);
         }
-        return res.interrupted;
+        return {
+          interrupted: res.interrupted,
+          cancelledQueuedCount: res.cancelledQueuedCount ?? 0,
+        };
       } catch (err) {
         void hydrateSession(id).catch(() => undefined);
         throw err;

@@ -20,6 +20,8 @@ import {
   createNdjsonSplitter,
   formatAttachmentsForPrompt,
   isProcessExited,
+  listDescendantProcesses,
+  reapAppServerToolChildren,
   spawnDetached,
   summarizeToolInput,
   terminateProcessTree,
@@ -749,29 +751,66 @@ export class AppServerHandle implements RunnerHandle {
     prompt: string,
     attachments?: AttachmentMeta[],
   ): Promise<{ accepted: boolean; reason?: string }> {
-    if (!this.isAlive() || !this.threadId || !this.activeTurnId) {
+    if (this.aborted || !this.isAlive() || !this.threadId) {
       return {
         accepted: false,
         reason: `${this.preset.label} has no active turn to steer`,
       };
     }
 
-    const params: Record<string, unknown> = {
-      threadId: this.threadId,
-      expectedTurnId: this.activeTurnId,
-      input: buildAppServerUserInput(prompt, attachments),
-    };
-    if (this.preset.includeSteerClientUserMessageId) {
-      params.clientUserMessageId = randomUUID();
+    if (!this.turnStartedId && (this.inFlightTurnSetup || this.activeTurnId)) {
+      await this.waitForTurnStarted(500);
     }
 
-    try {
-      await this.request('turn/steer', params, this.preset.steerTimeoutMs ?? 15_000);
-      return { accepted: true };
-    } catch (err) {
+    const turnId = this.turnStartedId ?? this.activeTurnId;
+    if (this.aborted || !this.isAlive() || !this.threadId || !turnId) {
       return {
         accepted: false,
-        reason: err instanceof Error ? err.message : String(err),
+        reason: `${this.preset.label} has no active turn to steer`,
+      };
+    }
+
+    const buildParams = (targetTurnId: string): Record<string, unknown> => {
+      const params: Record<string, unknown> = {
+        threadId: this.threadId,
+        expectedTurnId: targetTurnId,
+        input: buildAppServerUserInput(prompt, attachments),
+      };
+      if (this.preset.includeSteerClientUserMessageId) {
+        params.clientUserMessageId = randomUUID();
+      }
+      return params;
+    };
+
+    const timeoutMs = this.preset.steerTimeoutMs ?? 15_000;
+    try {
+      await this.request('turn/steer', buildParams(turnId), timeoutMs);
+      return { accepted: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        /expected active turn id/i.test(msg) &&
+        !this.aborted &&
+        this.isAlive() &&
+        this.threadId
+      ) {
+        await new Promise((r) => setTimeout(r, 60));
+        const retryTurnId = this.turnStartedId ?? this.activeTurnId;
+        if (!this.aborted && this.isAlive() && this.threadId && retryTurnId) {
+          try {
+            await this.request('turn/steer', buildParams(retryTurnId), timeoutMs);
+            return { accepted: true };
+          } catch (retryErr) {
+            return {
+              accepted: false,
+              reason: retryErr instanceof Error ? retryErr.message : String(retryErr),
+            };
+          }
+        }
+      }
+      return {
+        accepted: false,
+        reason: msg,
       };
     }
   }
@@ -982,6 +1021,17 @@ export class AppServerHandle implements RunnerHandle {
         providerSessionId: activeThreadId,
         ...(input.model ? { model: input.model } : {}),
       };
+
+      // Snapshot baseline direct children of the warm app-server before `turn/start`
+      // so interrupted tool subprocesses (e.g. `bash -c "sleep 20"` in a detached PTY)
+      // can be reaped cleanly without touching persistent app-server helpers.
+      const baselineChildPids = new Set<number>(
+        this.child?.pid
+          ? listDescendantProcesses(this.child.pid)
+              .filter((p) => p.ppid === this.child!.pid)
+              .map((p) => p.pid)
+          : [],
+      );
 
       // Discard any late notifications (e.g. delayed `item/completed`) from a prior turn
       // before starting a new turn on the same warm app-server process.
@@ -1209,6 +1259,14 @@ export class AppServerHandle implements RunnerHandle {
       }
 
       const wasAborted = this.aborted || signal.aborted;
+      if (wasAborted && this.child?.pid && !isProcessExited(this.child)) {
+        // Codex app-server emits `turn/completed (interrupted)` immediately while detached
+        // PTY commandExecution shells may still be alive; reap those tool trees while keeping
+        // the warm app-server and its internal helpers alive.
+        await reapAppServerToolChildren(this.child.pid, {
+          excludePids: baselineChildPids,
+        });
+      }
       return {
         finalText: finalText.trim(),
         providerSessionId: this.threadId ?? activeThreadId,

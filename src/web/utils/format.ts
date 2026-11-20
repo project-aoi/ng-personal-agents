@@ -161,6 +161,9 @@ export function formatTurnStatus(status?: string): FormattedTurnStatus {
   if (/^interrupting/i.test(raw)) {
     return { text: '正在中断当前执行…', isAlert: true };
   }
+  if (/^applying steering/i.test(raw)) {
+    return { text: '正在应用插话引导…', isAlert: false };
+  }
   if (/^recovering/i.test(raw)) {
     return { text: raw.replace(/^recovering/i, '正在自动恢复'), isAlert: true };
   }

@@ -142,7 +142,9 @@ export interface ChatStageProps {
   ) => Promise<void>;
   onCancelQueuedMessage: (sessionId: string, messageId: string) => Promise<void>;
   onClearCommandOutput: (sessionId: string) => void;
-  onInterrupt: (id: string) => Promise<boolean>;
+  onInterrupt: (
+    id: string,
+  ) => Promise<{ interrupted: boolean; cancelledQueuedCount: number }>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
@@ -403,11 +405,17 @@ export function ChatStage({
     if (interrupting) return;
     setInterrupting(true);
     try {
-      const interrupted = await onInterrupt(session.id);
-      onToast(
-        interrupted ? '已发送中断信号' : '已校准会话状态（当前无运行中轮次）',
-        'info',
-      );
+      const { interrupted, cancelledQueuedCount } = await onInterrupt(session.id);
+      if (interrupted) {
+        onToast(
+          cancelledQueuedCount > 0
+            ? `已停止当前执行，并取消 ${cancelledQueuedCount} 条排队消息`
+            : '已发送中断信号',
+          'info',
+        );
+      } else {
+        onToast('已校准会话状态（当前无运行中轮次）', 'info');
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '中断失败', 'err');
     } finally {

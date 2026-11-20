@@ -8,10 +8,11 @@ An always-on, single-owner personal agent daemon powered by **Node.js 24+ built-
 
 ## 核心特性 / Highlights
 
-- **四大原生 CLI Runner 统一调度**：直接复用本机已登录的 `claude`、`codex`、`agy`（Antigravity）与 `traex`（TraeX），零二次密钥托管；支持流式文本/思考/工具追踪、真实用量统计、会话级中断与热进程管理。
+- **四大原生 CLI Runner 统一调度**：直接复用本机已登录的 `claude`、`codex`、`agy`（Antigravity）与 `traex`（TraeX），零二次密钥托管；支持流式文本/思考/工具追踪、真实用量统计、全引擎中途插话（Steering）、可靠中断与零孤儿进程树清理。
+- **跨 Runner / 跨会话全局 `AGENTS.md` 持久化规则机制**：单一权威规则文件 `<dataDir>/agents/AGENTS.md` + 软链安全的项目级 `<cwd>/AGENTS.md` 桥接，自动注入全部 4 个 Runner 的新旧会话；支持 WebUI 专属 `/agents` 分栏编辑与实时同步、Web/IM `/agents` 命令、以及 Agent 在对话中自我更新并经 SSE 实时广播；通过哈希增量感知实现已打开旧会话的动态热更新且保持未变更时 100% Prompt Cache 命中。
 - **多端 IM 实时双向网关**：内置 **飞书 / Lark**（长连接 WebSocket + CardKit 2.0 流式卡片 + 进度卡停止按钮 + 交互式 `/model` 卡片 + 话题自动拆会话）、**Telegram**（长轮询 + 代理 + 流式编辑 + HTML 渲染）、**QQ 机器人**（官方 WebSocket 网关 + 5 分钟被动回复窗口）与 **微信 iLink**（WebUI 扫码登录 + AES-128-ECB 媒体解密 + 过期检测）。
-- **Paper & Ink 极简三界面 WebUI**：仅有 **Chat / Transcripts / Settings** 三个核心视图；SSE 实时推送（50ms Delta 合并 + 断线重放 + Epoch 校准，零轮询）、块级记忆化流式 Markdown、对话内一键切换 Runner/Model/Effort、中文 IME 友好输入框、附件拖拽/粘贴上传、亮/暗/跟随系统主题。
-- **零破坏 Prompt Cache 的 Transcript 长期记忆**：所有 Web 与 IM 对话按单调序号持久化为纯文本 Markdown（`<dataDir>/transcripts/sessions/YYYY-MM/<date>_<sessionId>.md`）并原子维护 `INDEX.md`。通过 **100% 静态系统提示 + `--add-dir` 只读授权**，让 Agent 按需用原生 `rg`/文件工具跨会话检索记忆，同时支持 **跨 Runner 无缝切换上下文桥接**。
+- **Paper & Ink 极简四界面 WebUI**：提供 **对话 Chat / 归档 Transcripts / 规则 AGENTS.md / 设置 Settings** 四个核心视图；SSE 实时推送（50ms Delta 合并 + 断线重放 + Epoch 校准，零轮询）、块级记忆化流式 Markdown、对话内一键切换 Runner/Model/Effort、空框 `Esc` 一键中断与单条排队消息取消、中文 IME 友好输入框、附件拖拽/粘贴上传、亮/暗/跟随系统主题。
+- **零破坏 Prompt Cache 的 Transcript 长期记忆**：所有 Web 与 IM 对话按单调序号持久化为纯文本 Markdown（`<dataDir>/transcripts/sessions/YYYY-MM/<date>_<sessionId>.md`）并原子维护 `INDEX.md`。通过静态系统提示 + `--add-dir` 授权，让 Agent 按需用原生 `rg`/文件工具跨会话检索记忆，同时支持 **跨 Runner 无缝切换上下文桥接**。
 - **24/7 定时任务（Cron & Once）**：支持标准 Cron 表达式与单次定时提醒，内置防休眠风暴保护与可选 IM 渠道结果推送。
 - **纵深安全模型**：本机回环零阻力访问；监听非回环地址或开启 `NGPA_REQUIRE_AUTH=1` 时强制 fail-closed 访问令牌认证；AES-256-GCM 加密凭据库；防 DNS Rebinding、CSRF、路径/软链穿越、敏感文件泄露及 SVG XSS。
 
@@ -20,25 +21,26 @@ An always-on, single-owner personal agent daemon powered by **Node.js 24+ built-
 ## 系统架构 / Architecture
 
 ```text
-                    ┌──────────────────────────────────────────┐
-                    │       WebUI (React 19 + Vite 6 SPA)      │
-                    │  Chat · Transcripts · Settings  (SSE)    │
-                    └────────────────────┬─────────────────────┘
-                                         │ HTTP REST + GET /api/events (SSE)
-┌─────────────────────────────┐          ▼
+                    ┌──────────────────────────────────────────────┐
+                    │        WebUI (React 19 + Vite 6 SPA)         │
+                    │  Chat · Transcripts · Rules(AGENTS) · Settings│
+                    └──────────────────────┬───────────────────────┘
+                                           │ HTTP REST + GET /api/events (SSE)
+┌─────────────────────────────┐            ▼
 │      Multi-IM Gateway       │   ┌────────────────────────────────────────────┐
 │  Feishu · Telegram · QQ     ├──►│       ngpa Daemon (Hono + Node 24)         │
 │  WeChat (iLink QR + CDN)    │◄──┤  TurnCoordinator · EventBus · CronScheduler│
-│  Pairing · Slash · Outbox   │   │  AuthManager · SecretStore (AES-256-GCM)   │
+│  Pairing · Slash · Outbox   │   │  AgentsMdManager · Auth · SecretStore      │
 └─────────────────────────────┘   └──────────┬───────────────────────┬─────────┘
                                              │                       │
                     ┌────────────────────────▼──────┐     ┌──────────▼────────────────────┐
                     │   SQLite WAL + FTS5 (ngpa.db) │     │      Native CLI Runners       │
                     │  + Markdown Transcripts       │     │  claude  (stream-json / steer)│
                     │    transcripts/INDEX.md       │     │  codex   (warm app-server)    │
-                    │    transcripts/sessions/...md │     │  agy     (stream-json / conv) │
-                    └───────────────────────────────┘     │  traex   (warm app-server)    │
-                                                          └───────────────────────────────┘
+                    │    transcripts/sessions/...md │     │  agy     (stream-json / steer)│
+                    │  + Global Cross-Agent Rules   │     │  traex   (warm app-server)    │
+                    │    agents/AGENTS.md           │     └───────────────────────────────┘
+                    └───────────────────────────────┘
 ```
 
 ### 目录结构 / Project Layout
@@ -51,17 +53,18 @@ src/
 │   └── slash.ts             # Web/IM 统一斜杠命令解析器（含 Unix 路径防误判保护）
 ├── server/
 │   ├── main.ts              # createDaemon() 装配、PID 锁、优雅停机、CLI 子命令
-│   ├── app.ts               # Hono HTTP API、SSE 流、附件安全服务、静态 SPA 托管
+│   ├── app.ts               # Hono HTTP API、SSE 流、AGENTS.md CRUD、附件安全服务、静态 SPA 托管
 │   ├── config.ts            # 环境变量解析、数据目录初始化、AES-256-GCM SecretStore
 │   ├── security.ts          # AuthManager (scrypt + HMAC Cookie)、Host/CSRF、路径 containment
 │   ├── lockfile.ts          # 单实例 PID 锁与过期锁清理
+│   ├── agents-md/           # AgentsMdManager（全局 AGENTS.md 原子读写、项目级安全桥接、哈希变更感知）
 │   ├── db/                  # SQLite WAL Schema、FTS5 Trigram、Sessions/Messages/Outbox/Cron
 │   ├── events/bus.ts        # 50ms Delta 合并 + 环形重放缓冲 + Server Epoch 事件总线
 │   ├── transcripts/         # Markdown Transcript 增量刷盘、原子 INDEX.md 重建、跨 Runner 桥接
-│   ├── runtime/             # TurnCoordinator（并发信号量/插话/排队/自动恢复）与 CronScheduler
-│   ├── runners/             # claude / codex / agy / traex 原生适配器与进程树管理
+│   ├── runtime/             # TurnCoordinator（并发信号量/插话/排队/中断/自动恢复）与 CronScheduler
+│   ├── runners/             # claude / codex / agy / traex 原生适配器与全树进程清理
 │   └── im/                  # IMGateway、PairingStore、OutboxWorker、斜杠命令与 4 大渠道适配器
-└── web/                     # Editorial Paper & Ink React 19 前端应用
+└── web/                     # Editorial Paper & Ink React 19 前端应用（含 /agents 规则编辑器）
 test/                        # 单元测试 + 集成测试（core / runners / im / web / integration）
 ```
 
@@ -138,16 +141,18 @@ ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 
 ---
 
-## 原生 CLI Runner 支持 / Native Runners
+## 原生 CLI Runner 支持、Steering 与可靠中断 / Native Runners, Steering & Interrupt
 
-| Runner | 传输协议与会话续聊 | 中途插话 (Steer) | 思考/工具流 | 用量统计 | 关键特性 |
-| --- | --- | :---: | :---: | :---: | --- |
-| **`claude`** | `-p --input-format stream-json --output-format stream-json --include-partial-messages`；`--resume <sessionId>` | 支持（保持 stdin 打开） | 细粒度思考 + 工具进度 + TodoWrite | 精确 Token + USD | 静态 `--append-system-prompt` + `--add-dir`；`opus`/`sonnet`/`haiku` + `low..max` |
-| **`codex`** | 每会话独立热进程 `codex app-server`（JSON-RPC 2.0 stdio）；`thread/start` + `thread/resume` | 支持（`turn/steer`） | 思考摘要 + 粗粒度工具 | 单轮 `.last` 用量 | 5 分钟空闲自动回收；`models_cache.json` 自动发现；`codex-instructions.md` 静态指令；无人值守自动拒绝审批弹窗 |
-| **`agy`** | `--print=<prompt> --output-format stream-json`（>64KB 自动切 `--input-format stream-json`）；`--conversation <id>` | 不支持（自动入队 FIFO） | 细粒度思考 + 工具输出 | 精确 Token + Thinking | 自动识别模型名自带 effort 后缀避免冲突；静默重置检测与提示重注入；启动卡死自动重试；`agy --output-format json models` 目录发现 |
-| **`traex`** | 每会话独立热进程 `traex app-server`（JSON-RPC 2.0 stdio） | 支持（无 `clientUserMessageId`） | 思考摘要 + 粗粒度工具 | 单轮 `.last` 用量 | 完整遵循 6 项 TraeX 协议差异（`developerInstructions`、无 `web_search_mode`/`mcp_servers`、`modelProvider`、`standard`/`max` 后端变体）、多源 `$TRAE_HOME` 目录融合与遗留 `openai→trae` 自动修复 |
+| Runner | 传输协议与会话续聊 | 中途插话 (Steer) | 中断机制与孤儿清理 | 思考/工具流 | 用量统计 | 关键特性 |
+| --- | --- | :---: | --- | :---: | :---: | --- |
+| **`claude`** | `-p --input-format stream-json --output-format stream-json --include-partial-messages --replay-user-messages`；`--resume <sessionId>` | 支持（保持 stdin 打开，按 `isReplay` 精确同步多子轮） | `SIGINT → SIGTERM → SIGKILL` 全进程树清理 + 退出后管道防卡死守卫 | 细粒度思考 + 工具进度 + TodoWrite | 精确 Token + USD | `--append-system-prompt` + `--add-dir`；`opus`/`sonnet`/`haiku` + `low..max` |
+| **`codex`** | 每会话独立热进程 `codex app-server`（JSON-RPC 2.0 stdio）；`thread/start` + `thread/resume` | 支持（`turn/steer`，含 `turn/started` 竞态防抖） | 单飞 `turn/interrupt`（等待 `turn/started` 防 `-32600`）+ 自动回收被中断的 `setsid` PTY 工具子进程，保持热进程存活 | 思考摘要 + 粗粒度工具 | 单轮 `.last` 用量 | 5 分钟空闲自动回收；`models_cache.json` 自动发现；`codex-instructions.md` 动态热刷新；无人值守自动拒绝审批弹窗 |
+| **`agy`** | `--print=<prompt> --output-format stream-json`（>64KB 自动切 `--input-format stream-json`）；`--conversation <id>` | 支持（**Native Soft-Steer**：单轮内优雅中断当前子进程并无缝续聊同一 `--conversation`） | `SIGINT → SIGTERM → SIGKILL` 全进程树清理 + 中断后保留 `conversation_id` 即刻续聊 | 细粒度思考 + 工具输出 | 精确 Token + Thinking | 自动识别模型名自带 effort 后缀避免冲突；静默重置检测与提示重注入；启动卡死自动重试；`agy --output-format json models` 目录发现 |
+| **`traex`** | 每会话独立热进程 `traex app-server`（JSON-RPC 2.0 stdio） | 支持（无 `clientUserMessageId`，含 `turn/started` 竞态防抖） | 同 Codex 单飞 `turn/interrupt` + 孤儿工具清理 + 超时升级强杀 | 思考摘要 + 粗粒度工具 | 单轮 `.last` 用量 | 完整遵循 6 项 TraeX 协议差异（`developerInstructions`、无 `web_search_mode`/`mcp_servers`、`modelProvider`、`standard`/`max` 后端变体）、多源 `$TRAE_HOME` 目录融合与遗留 `openai→trae` 自动修复 |
 
-> **自动恢复与进程清理**：当任意 Runner 返回可恢复的 `session_resume_failed` 或 `context_overflow` 错误时，`TurnCoordinator` 会自动清理失效的原生会话 ID、重建热句柄并保留所有中途插话重试一次。所有子进程均以独立 POSIX 进程组（`detached: true`）拉起，支持 `SIGINT → SIGTERM → SIGKILL` 级联清理，停机零孤儿进程。
+> **WebUI 中断与排队体验**：运行中可点击顶部状态条/实时回复卡/输入框中的 **停止** 按钮、空框按 **`Esc`** 或发送 **`/stop`** 立即中断当前执行，并默认取消尚未执行的排队消息（`POST /api/sessions/:id/interrupt` 同步等待结算并返回最新 `session`/`activeTurn` 状态，前端自动自愈校准）；按 **`⌘/Ctrl + Enter`** 或点击 **插话引导** 可向全部 4 个 Runner 发送中途插话；按 **`Enter`** 排队等待接力，并可随时通过 **`DELETE /api/sessions/:id/messages/:messageId`** 单独取消任意一条排队消息。
+>
+> **自动恢复与进程清理**：当任意 Runner 返回可恢复的 `session_resume_failed` 或 `context_overflow` 错误时，`TurnCoordinator` 会自动清理失效的原生会话 ID、重建热句柄并保留所有中途插话重试一次。所有子进程均以独立 POSIX 进程组（`detached: true`）拉起，支持 `SIGINT → SIGTERM → SIGKILL` 级联清理以及脱离进程组的 `setsid()` 孙进程回收，停机与中断零孤儿进程。
 
 ---
 
@@ -181,10 +186,27 @@ ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 1. **原子去重**（SQLite `inbound_dedup`）→ 防止平台重投导致重复执行
 2. **配对白名单门禁**（Telegram / QQ / WeChat 默认开启，群聊被拉入**绝不**自动放行）→ 陌生会话返回 6 位配对码，在 WebUI 或执行 `ngpa pair <code>` 批准；亦可在 WebUI 生成主人配对码，在 IM 中发送 `/pair <code>` 反向核销
 3. **群聊 `@Mention` 门禁**（默认 fail-closed，可用 `/mention off` 按绑定单独关闭）
-4. **统一斜杠命令解析** → `/help`、`/stop`、`/status`、`/where`、`/new [title]`、`/clear`、`/model [...]`、`/effort <level|default>`、`/sessions`、`/bind <id|title>`、`/unbind`、`/mention [on|off]`、`/pair <code>`
+4. **统一斜杠命令解析** → `/help`、`/stop`、`/status`、`/where`、`/new [title]`、`/clear`、`/model [...]`、`/effort <level|default>`、`/agents [show|add <rule>|clear]`、`/sessions`、`/bind <id|title>`、`/unbind`、`/mention [on|off]`、`/pair <code>`
 5. **有界媒体下载**（严格限制单文件字节上限并做魔数嗅探）→ **会话/话题路由** → **提交 `TurnCoordinator`**
 
 当 IM 实时流式推送失败或网络瞬断时，回复会自动降级写入 **持久化 Outbox（`im_outbox`）**，按单目标严格 FIFO 顺序指数退避重试，并可在 WebUI 中查看/手动重试/删除。
+
+---
+
+## 跨 Runner / 跨会话全局规则机制 (`AGENTS.md`) / Cross-Agent Persistent Rules
+
+当你在 `claude`、`codex`、`agy`、`traex` 之间自由切换或开启全新会话时，`ngpa` 通过统一的 **`AGENTS.md` 持久化规则机制**确保个人偏好、开发规范与本机环境约定始终自动生效：
+
+1. **单一权威文件 + 项目级安全桥接**：
+   - 全局持久化规则存放于 **`<dataDir>/agents/AGENTS.md`**（首次启动自动初始化清晰模板，原子写入，单文件写上限 256 KB，单区注入上限 32 KB）。
+   - 若当前会话工作目录存在 **`<cwd>/AGENTS.md`**，守护进程在通过软链安全的 `assertPathWithin` 校验后，会自动为 `claude`、`agy`、`traex` 注入项目级规则（`codex` 原生自动读取 `<cwd>/AGENTS.md`，避免重复注入）。
+2. **四种自然编辑入口（实时双向同步）**：
+   - **WebUI「规则」视图（`/agents`）**：Paper & Ink 分栏/编辑/预览 Markdown 编辑器，内置常用规则模板一键插入、文件路径一键复制、`⌘/Ctrl+S` 保存，以及无损 SSE 冲突保护（未修改时实时热同步，有未保存草稿时弹出顶部横幅供选择合并）。
+   - **Web / IM 斜杠命令**：在任意 Web 对话或飞书 / Telegram / QQ / 微信聊天中发送 `/agents`（查看）、`/agents add <规则>`（追加）或 `/agents clear`（重置）。
+   - **对话中直接让 Agent 自我更新**：系统提示已告知全局 `AGENTS.md` 路径并通过 `--add-dir <dataDir>/agents` 授予读写目录范围；当用户说出“记住这条长期规则 / 写进 AGENTS.md”时，Agent 直接编辑该文件，轮次结束后守护进程自动检测 SHA-256 变更并推送 SSE `agents_md_updated` 刷新 WebUI。
+   - **REST API**：`GET /api/agents-md` 与 `PUT /api/agents-md`（自动广播 SSE）。
+3. **热更新与 Prompt Cache 兼顾**：
+   - 每个 Runner 原生会话都会记录最近一次同步时的 `agentsMdHash`：规则未变化时**零额外注入**，100% 保护 Prompt Cache；一旦规则在会话中途通过 WebUI、`/agents` 或其他会话发生更新，已打开的旧会话（`claude --resume`、`codex`/`traex` 热进程 `thread/resume`、`agy --conversation`）会在下一轮自动获知最新规则，无需重启或 `/clear`。
 
 ---
 

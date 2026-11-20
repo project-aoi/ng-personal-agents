@@ -180,6 +180,226 @@ export function killProcessGroup(
   }
 }
 
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  sid?: number;
+  args: string;
+}
+
+function readProcessTable(): { rows: ProcessInfo[]; ownPgid: number | null } {
+  if (process.platform === 'win32') {
+    return { rows: [], ownPgid: null };
+  }
+  const hasSid = process.platform === 'linux';
+  const args = hasSid
+    ? ['-eo', 'pid=,ppid=,pgid=,sid=,args=']
+    : ['-axo', 'pid=,ppid=,pgid=,args='];
+
+  let stdout = '';
+  try {
+    stdout = execFileSync('ps', args, {
+      encoding: 'utf8',
+      timeout: 2_000,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return { rows: [], ownPgid: null };
+  }
+
+  const rows: ProcessInfo[] = [];
+  let ownPgid: number | null = null;
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = hasSid
+      ? /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line)
+      : /^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+
+    const pid = Number.parseInt(match[1]!, 10);
+    const ppid = Number.parseInt(match[2]!, 10);
+    const pgid = Number.parseInt(match[3]!, 10);
+    const sid = hasSid ? Number.parseInt(match[4]!, 10) : undefined;
+    const cmdArgs = (hasSid ? match[5] : match[4]) ?? '';
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid) || !Number.isFinite(pgid)) continue;
+
+    if (pid === process.pid) {
+      ownPgid = pgid;
+    }
+    rows.push({ pid, ppid, pgid, sid, args: cmdArgs });
+  }
+  return { rows, ownPgid };
+}
+
+/**
+ * Lists all descendant processes of `rootPid` (including grandchildren that called `setsid()`
+ * and moved into a separate process group/session). Returns `[]` on Windows or if `ps` fails.
+ */
+export function listDescendantProcesses(rootPid: number): ProcessInfo[] {
+  if (process.platform === 'win32' || !Number.isInteger(rootPid) || rootPid <= 1) {
+    return [];
+  }
+  const { rows } = readProcessTable();
+  if (rows.length === 0) return [];
+
+  const childrenByParent = new Map<number, ProcessInfo[]>();
+  for (const row of rows) {
+    let list = childrenByParent.get(row.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(row.ppid, list);
+    }
+    list.push(row);
+  }
+
+  const descendants: ProcessInfo[] = [];
+  const visited = new Set<number>([rootPid]);
+  const queue: number[] = [rootPid];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const kids = childrenByParent.get(current);
+    if (!kids) continue;
+    for (const kid of kids) {
+      if (visited.has(kid.pid) || kid.pid <= 1 || kid.pid === process.pid) continue;
+      visited.add(kid.pid);
+      descendants.push(kid);
+      queue.push(kid.pid);
+    }
+  }
+  return descendants;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function signalProcessList(
+  targets: Iterable<ProcessInfo>,
+  signal: NodeJS.Signals,
+  opts: { rootPgid?: number; ownPgid?: number | null } = {},
+): void {
+  if (process.platform === 'win32') return;
+  const signaledPgids = new Set<number>();
+  const targetList = [...targets];
+
+  // Signal distinct descendant process groups first (covers setsid() PTY/shell trees).
+  for (const proc of targetList) {
+    if (
+      proc.pgid > 1 &&
+      proc.pgid !== process.pid &&
+      proc.pgid !== opts.ownPgid &&
+      proc.pgid !== opts.rootPgid &&
+      !signaledPgids.has(proc.pgid)
+    ) {
+      signaledPgids.add(proc.pgid);
+      try {
+        process.kill(-proc.pgid, signal);
+      } catch {
+        // Group may already have exited.
+      }
+    }
+  }
+
+  // Fallback direct PID signal for any process still alive (e.g. non-group-leader).
+  for (const proc of targetList) {
+    if (proc.pid > 1 && proc.pid !== process.pid && proc.pid !== opts.rootPgid) {
+      try {
+        process.kill(proc.pid, signal);
+      } catch {
+        // Process already exited.
+      }
+    }
+  }
+}
+
+const APP_SERVER_INTERNAL_HELPER_RE =
+  /(?:codex-code-mode-host|__codex_snapshot_command|codex-mcp|traex-mcp)/i;
+
+/**
+ * Reaps orphaned tool child process trees (e.g. `bash -c "sleep 20"` launched inside a new PTY
+ * session via `setsid()`) left running under a warm `codex`/`traex app-server` after `turn/interrupt`,
+ * without touching the warm app-server itself or its internal helpers (e.g. `codex-code-mode-host`).
+ */
+export async function reapAppServerToolChildren(
+  parentPid: number,
+  options: { excludePids?: ReadonlySet<number>; sigkillAfterMs?: number } = {},
+): Promise<number> {
+  if (process.platform === 'win32' || !Number.isInteger(parentPid) || parentPid <= 1) {
+    return 0;
+  }
+
+  const { rows, ownPgid } = readProcessTable();
+  if (rows.length === 0) return 0;
+
+  const childrenByParent = new Map<number, ProcessInfo[]>();
+  for (const row of rows) {
+    let list = childrenByParent.get(row.ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(row.ppid, list);
+    }
+    list.push(row);
+  }
+
+  const directChildren = childrenByParent.get(parentPid) ?? [];
+  const toolRoots = directChildren.filter((child) => {
+    if (child.pid <= 1 || child.pid === process.pid) return false;
+    if (options.excludePids?.has(child.pid)) return false;
+    if (APP_SERVER_INTERNAL_HELPER_RE.test(child.args)) return false;
+    // On Linux, PTY/shell tool executions call `setsid()`, so their SID differs from `parentPid`,
+    // whereas persistent app-server helpers (`codex-code-mode-host`, MCP servers) share `parentPid`'s SID.
+    if (child.sid !== undefined) {
+      return child.sid !== parentPid;
+    }
+    // On macOS (no `sid` column), exclude codex/traex runtime binaries and require a separate PGID.
+    if (/(?:^|\/)(?:codex|traex)(?:-[\w-]+)?(?:\s|$)/i.test(child.args)) {
+      return false;
+    }
+    return child.pgid !== parentPid;
+  });
+
+  if (toolRoots.length === 0) return 0;
+
+  // Collect every tool root and all of its descendants before signaling.
+  const targets = new Map<number, ProcessInfo>();
+  const bfsQueue: ProcessInfo[] = [...toolRoots];
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.shift()!;
+    if (targets.has(cur.pid) || cur.pid <= 1 || cur.pid === process.pid) continue;
+    targets.set(cur.pid, cur);
+    const kids = childrenByParent.get(cur.pid);
+    if (kids) bfsQueue.push(...kids);
+  }
+
+  const targetList = [...targets.values()];
+  signalProcessList(targetList, 'SIGTERM', { rootPgid: parentPid, ownPgid });
+
+  const sigkillAfterMs = options.sigkillAfterMs ?? 500;
+  const deadline = Date.now() + Math.max(0, sigkillAfterMs);
+  while (Date.now() < deadline) {
+    if (!targetList.some((p) => isPidAlive(p.pid))) {
+      return toolRoots.length;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+
+  const survivors = targetList.filter((p) => isPidAlive(p.pid));
+  if (survivors.length > 0) {
+    signalProcessList(survivors, 'SIGKILL', { rootPgid: parentPid, ownPgid });
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return toolRoots.length;
+}
+
 export interface TerminateOptions {
   firstSignal?: 'SIGINT' | 'SIGTERM';
   sigtermAfterMs?: number;
@@ -189,6 +409,7 @@ export interface TerminateOptions {
 /**
  * Gracefully terminates a detached child process tree using signal escalation:
  * `firstSignal` (default SIGINT) -> optional SIGTERM -> SIGKILL.
+ * Also tracks and reaps descendants that called `setsid()` and escaped `child`'s process group.
  * Resolves as soon as the process exits or after final escalation.
  */
 export function terminateProcessTree(
@@ -201,26 +422,94 @@ export function terminateProcessTree(
   const sigtermAfterMs = options.sigtermAfterMs;
   const sigkillAfterMs = options.sigkillAfterMs ?? 1_500;
 
+  const childPid = typeof child.pid === 'number' && child.pid > 0 ? child.pid : null;
+  const trackedEscaped = new Map<number, ProcessInfo>();
+  let ownPgid: number | null = null;
+
+  const refreshEscapedDescendants = (): void => {
+    if (!childPid || process.platform === 'win32') return;
+    const { rows, ownPgid: detectedOwn } = readProcessTable();
+    if (detectedOwn !== null) ownPgid = detectedOwn;
+    if (rows.length === 0) return;
+
+    const byParent = new Map<number, ProcessInfo[]>();
+    for (const row of rows) {
+      let list = byParent.get(row.ppid);
+      if (!list) {
+        list = [];
+        byParent.set(row.ppid, list);
+      }
+      list.push(row);
+    }
+
+    const visited = new Set<number>([childPid]);
+    const q: number[] = [childPid];
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      const kids = byParent.get(cur);
+      if (!kids) continue;
+      for (const kid of kids) {
+        if (visited.has(kid.pid) || kid.pid <= 1 || kid.pid === process.pid) continue;
+        visited.add(kid.pid);
+        q.push(kid.pid);
+        if (kid.pgid !== childPid) {
+          trackedEscaped.set(kid.pid, kid);
+        }
+      }
+    }
+  };
+
   return new Promise<void>((resolve) => {
     let settled = false;
     const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const sweepEscapedAfterExit = (): void => {
+      if (trackedEscaped.size === 0) return;
+      const alive = [...trackedEscaped.values()].filter((p) => isPidAlive(p.pid));
+      if (alive.length === 0) return;
+      signalProcessList(alive, 'SIGTERM', { rootPgid: childPid ?? undefined, ownPgid });
+      const finalSweep = setTimeout(() => {
+        const stillAlive = alive.filter((p) => isPidAlive(p.pid));
+        if (stillAlive.length > 0) {
+          signalProcessList(stillAlive, 'SIGKILL', { rootPgid: childPid ?? undefined, ownPgid });
+        }
+      }, 400);
+      finalSweep.unref();
+    };
 
     const done = (): void => {
       if (settled) return;
       settled = true;
       for (const timer of timers) clearTimeout(timer);
+      sweepEscapedAfterExit();
       resolve();
     };
 
     child.once('close', done);
     child.once('exit', done);
 
+    // Snapshot setsid() descendants BEFORE signaling child so reparenting to PID 1 cannot hide them.
+    refreshEscapedDescendants();
     killProcessGroup(child, firstSignal);
+    if (trackedEscaped.size > 0) {
+      // Escaped setsid() processes often ignore SIGINT; send SIGTERM directly to escaped groups.
+      signalProcessList(trackedEscaped.values(), firstSignal === 'SIGINT' ? 'SIGTERM' : firstSignal, {
+        rootPgid: childPid ?? undefined,
+        ownPgid,
+      });
+    }
 
     if (firstSignal === 'SIGINT' && typeof sigtermAfterMs === 'number' && sigtermAfterMs > 0) {
       const termTimer = setTimeout(() => {
         if (!settled && !isProcessExited(child)) {
+          refreshEscapedDescendants();
           killProcessGroup(child, 'SIGTERM');
+          if (trackedEscaped.size > 0) {
+            signalProcessList(trackedEscaped.values(), 'SIGTERM', {
+              rootPgid: childPid ?? undefined,
+              ownPgid,
+            });
+          }
         }
       }, sigtermAfterMs);
       termTimer.unref();
@@ -234,7 +523,14 @@ export function terminateProcessTree(
 
     const killTimer = setTimeout(() => {
       if (!settled && !isProcessExited(child)) {
+        refreshEscapedDescendants();
         killProcessGroup(child, 'SIGKILL');
+        if (trackedEscaped.size > 0) {
+          signalProcessList(trackedEscaped.values(), 'SIGKILL', {
+            rootPgid: childPid ?? undefined,
+            ownPgid,
+          });
+        }
       }
       // Give kernel a brief moment to emit close/exit, then release caller regardless.
       const finishTimer = setTimeout(done, 250);

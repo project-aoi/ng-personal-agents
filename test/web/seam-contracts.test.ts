@@ -243,6 +243,10 @@ describe('Turn status localization & transcript YAML frontmatter parser', () => 
       text: '正在中断当前执行…',
       isAlert: true,
     });
+    expect(formatTurnStatus('Applying steering instruction…')).toEqual({
+      text: '正在应用插话引导…',
+      isAlert: false,
+    });
     expect(formatTurnStatus('Recovering (context_overflow)…').isAlert).toBe(true);
   });
 

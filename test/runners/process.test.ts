@@ -5,6 +5,8 @@ import {
   createCachedCatalog,
   createNdjsonSplitter,
   formatAttachmentsForPrompt,
+  listDescendantProcesses,
+  reapAppServerToolChildren,
   spawnDetached,
   summarizeToolInput,
   terminateProcessTree,
@@ -207,5 +209,110 @@ describe('runners/process helpers', () => {
         }
       }
     }
+  });
+
+  it('reapAppServerToolChildren reaps setsid() tool subtrees while keeping parent and non-setsid helpers alive', async () => {
+    // Spawn a mock warm app-server that spawns:
+    //  1) a same-session helper (like codex-code-mode-host: detached: false)
+    //  2) a detached setsid() tool shell (like codex PTY commandExecution: detached: true)
+    const server = spawnDetached(process.execPath, [
+      '-e',
+      `
+      const { spawn } = require('node:child_process');
+      const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+        detached: false,
+        stdio: 'ignore',
+      });
+      const tool = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      process.stdout.write(JSON.stringify({ helperPid: helper.pid, toolPid: tool.pid }) + '\\n');
+      setInterval(() => {}, 10000);
+      `,
+    ]);
+
+    const { helperPid, toolPid } = await new Promise<{ helperPid: number; toolPid: number }>(
+      (resolve, reject) => {
+        let buf = '';
+        server.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            resolve(JSON.parse(buf.slice(0, nl)) as { helperPid: number; toolPid: number });
+          }
+        });
+        server.once('error', reject);
+      },
+    );
+
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      expect(server.pid).toBeGreaterThan(0);
+      expect(listDescendantProcesses(server.pid!).map((p) => p.pid)).toEqual(
+        expect.arrayContaining([helperPid, toolPid]),
+      );
+
+      const reaped = await reapAppServerToolChildren(server.pid!, { sigkillAfterMs: 400 });
+      expect(reaped).toBe(1);
+      expect(isAlive(toolPid)).toBe(false);
+      // Warm parent & same-SID helper MUST remain alive!
+      expect(isAlive(server.pid!)).toBe(true);
+      expect(isAlive(helperPid)).toBe(true);
+    } finally {
+      await terminateProcessTree(server, { firstSignal: 'SIGTERM', sigkillAfterMs: 300 });
+      await new Promise((r) => setTimeout(r, 80));
+      // Full terminateProcessTree must also reap everything cleanly
+      expect(isAlive(server.pid!)).toBe(false);
+      expect(isAlive(helperPid)).toBe(false);
+      expect(isAlive(toolPid)).toBe(false);
+    }
+  });
+
+  it('terminateProcessTree also reaps detached setsid() grandchildren that escaped the child process group', async () => {
+    const child = spawnDetached(process.execPath, [
+      '-e',
+      `
+      const { spawn } = require('node:child_process');
+      const escaped = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      process.stdout.write(String(escaped.pid) + '\\n');
+      setInterval(() => {}, 10000);
+      `,
+    ]);
+
+    const escapedPid = await new Promise<number>((resolve, reject) => {
+      let buf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('\n')) resolve(Number(buf.trim()));
+      });
+      child.once('error', reject);
+    });
+
+    expect(escapedPid).toBeGreaterThan(0);
+    await terminateProcessTree(child, {
+      firstSignal: 'SIGTERM',
+      sigkillAfterMs: 300,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    let escapedAlive = true;
+    try {
+      process.kill(escapedPid, 0);
+    } catch {
+      escapedAlive = false;
+    }
+    expect(escapedAlive).toBe(false);
   });
 });

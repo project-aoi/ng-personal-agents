@@ -87,6 +87,8 @@ export function AgentsMdView({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const savingRef = useRef(false);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncStateRef = useRef(syncState);
+  syncStateRef.current = syncState;
 
   const isDirty = syncState.initialized && syncState.draft !== syncState.baseContent;
   const externalUpdate = syncState.externalUpdate;
@@ -129,15 +131,15 @@ export function AgentsMdView({
   // Reconcile store updates (initial REST load OR live SSE `agents_md_updated`)
   useEffect(() => {
     if (!agentsMd) return;
-    setSyncState((prev) => {
-      const result = reconcileAgentsMdUpdate(prev, agentsMd);
-      if (result.kind === 'auto_synced' && !savingRef.current) {
-        setLiveSyncedNotice(true);
-        if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-        syncTimerRef.current = setTimeout(() => setLiveSyncedNotice(false), 3200);
-      }
-      return result.state;
-    });
+    const result = reconcileAgentsMdUpdate(syncStateRef.current, agentsMd);
+    if (result.state !== syncStateRef.current) {
+      setSyncState(result.state);
+    }
+    if (result.kind === 'auto_synced' && !savingRef.current) {
+      setLiveSyncedNotice(true);
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = setTimeout(() => setLiveSyncedNotice(false), 3200);
+    }
   }, [agentsMd]);
 
   useEffect(() => {
