@@ -1,0 +1,1154 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  ActiveTurnSnapshot,
+  AttachmentMeta,
+  BackendVariant,
+  MessageDto,
+  MessageSource,
+  RunnerId,
+  StreamEvent,
+  SystemPreferencesDto,
+  ToolTraceStep,
+  TurnTrace,
+  TurnUsage,
+} from '../../shared/protocol.js';
+import type { DaemonConfig } from '../config.js';
+import type { AppStore, MessageRow, SessionRow } from '../db/store.js';
+import { mapMessageRow } from '../db/store.js';
+import type { EventBus } from '../events/bus.js';
+import type {
+  IMGatewayLike,
+  OutboundTarget,
+  TurnObserver,
+  TurnProgressSnapshot,
+} from '../im/types.js';
+import type {
+  RunnerHandle,
+  RunnerHandleFingerprint,
+  RunnerRegistryLike,
+  TurnInput,
+  TurnResult,
+} from '../runners/types.js';
+import type { TranscriptManager } from '../transcripts/manager.js';
+
+export interface SubmitMessageInput {
+  sessionId: string;
+  content: string;
+  sourceChannel: MessageSource;
+  sourceChatId?: string;
+  sourceMessageId?: string;
+  senderName?: string;
+  attachments?: AttachmentMeta[];
+  replyTarget?: OutboundTarget;
+  notifyBindingKey?: string;
+  mode?: 'auto' | 'steer' | 'queue';
+}
+
+export interface SubmitMessageResult {
+  action: 'started' | 'steered' | 'queued';
+  message: MessageDto;
+}
+
+interface SteeredPromptEntry {
+  seq: number;
+  messageId: string;
+  prompt: string;
+  attachments?: AttachmentMeta[];
+}
+
+interface ActiveTurnState {
+  turnId: string;
+  generation: number;
+  sessionId: string;
+  runner: RunnerId;
+  model?: string;
+  modelProvider?: string;
+  effort?: string;
+  sourceChannel: MessageSource;
+  targetKey: string;
+  replyTarget?: OutboundTarget;
+  notifyBindingKey?: string;
+  startedAt: number;
+  status: string;
+  thinkingText: string;
+  partialText: string;
+  tools: ToolTraceStep[];
+  usage?: TurnUsage;
+  abortController: AbortController;
+  handle: RunnerHandle | null;
+  disposeHandleAfterTurn: boolean;
+  userMessages: MessageRow[];
+  steeredPrompts: SteeredPromptEntry[];
+  observer: TurnObserver | null;
+  donePromise: Promise<void>;
+  resolveDone: () => void;
+}
+
+const MAX_THINKING_CHARS = 32 * 1024;
+const MAX_TOOL_STEPS = 200;
+
+function computeReplyTargetKey(
+  sourceChannel: MessageSource,
+  replyTarget?: OutboundTarget,
+  notifyBindingKey?: string,
+): string {
+  if (replyTarget) {
+    return `${replyTarget.channel}:${replyTarget.chatId}:${replyTarget.threadId ?? ''}`;
+  }
+  if (sourceChannel === 'cron') {
+    return notifyBindingKey ? `cron:${notifyBindingKey}` : 'cron';
+  }
+  return sourceChannel;
+}
+
+function fingerprintsEqual(a: RunnerHandleFingerprint, b: RunnerHandleFingerprint): boolean {
+  return (
+    a.runner === b.runner &&
+    a.cwd === b.cwd &&
+    (a.modelProvider ?? undefined) === (b.modelProvider ?? undefined) &&
+    (a.backendVariant ?? undefined) === (b.backendVariant ?? undefined)
+  );
+}
+
+function buildExpectedFingerprint(
+  session: SessionRow,
+  effectiveModelProvider?: string,
+): RunnerHandleFingerprint {
+  return {
+    runner: session.runner,
+    cwd: session.cwd,
+    modelProvider: effectiveModelProvider ?? session.model_provider ?? undefined,
+    backendVariant: session.backend_variant ?? undefined,
+  };
+}
+
+function formatPromptWithAttachments(prompt: string, attachments?: AttachmentMeta[]): string {
+  if (!attachments || attachments.length === 0) return prompt;
+  const lines = attachments.map((att) => `- ${att.name} (${att.mimeType}): ${att.path}`);
+  const header = `[Attached files]\n${lines.join('\n')}`;
+  return prompt.trim() ? `${prompt}\n\n${header}` : header;
+}
+
+function parseStoredReplyTarget(raw: string | null): OutboundTarget | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as OutboundTarget;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseStoredAttachments(raw: string): AttachmentMeta[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AttachmentMeta[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+class DynamicSemaphore {
+  private active = 0;
+  private readonly waiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+  }> = [];
+
+  constructor(private readonly getLimit: () => number) {}
+
+  get activeCount(): number {
+    return this.active;
+  }
+
+  acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error('Aborted while waiting for turn capacity'));
+    }
+    const limit = Math.max(1, this.getLimit());
+    if (this.active < limit) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const waiter: {
+        resolve: () => void;
+        reject: (err: Error) => void;
+        signal?: AbortSignal;
+        onAbort?: () => void;
+      } = { resolve, reject, signal };
+
+      if (signal) {
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new Error('Aborted while waiting for turn capacity'));
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.waiters.push(waiter);
+    });
+  }
+
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+    this.pump();
+  }
+
+  private pump(): void {
+    const limit = Math.max(1, this.getLimit());
+    while (this.active < limit && this.waiters.length > 0) {
+      const next = this.waiters.shift()!;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener('abort', next.onAbort);
+      }
+      this.active += 1;
+      next.resolve();
+    }
+  }
+}
+
+export interface TurnCoordinatorDeps {
+  config: DaemonConfig;
+  store: AppStore;
+  bus: EventBus;
+  transcripts: TranscriptManager;
+  runnerRegistry: RunnerRegistryLike;
+  getIMGateway: () => IMGatewayLike | null;
+  getPreferences: () => SystemPreferencesDto;
+}
+
+export class TurnCoordinator {
+  private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly warmHandles = new Map<string, RunnerHandle>();
+  private readonly sessionGenerations = new Map<string, number>();
+  private readonly semaphore: DynamicSemaphore;
+  private shuttingDown = false;
+
+  constructor(private readonly deps: TurnCoordinatorDeps) {
+    this.semaphore = new DynamicSemaphore(() => deps.getPreferences().maxConcurrentTurns);
+  }
+
+  getActiveTurnCount(): number {
+    return this.activeTurns.size;
+  }
+
+  getRunningSessionIds(): string[] {
+    return [...this.activeTurns.keys()];
+  }
+
+  getActiveTurnId(sessionId: string): string | undefined {
+    return this.activeTurns.get(sessionId)?.turnId;
+  }
+
+  getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
+    const active = this.activeTurns.get(sessionId);
+    if (!active) return null;
+    // Flush any coalesced delta chunks so snapshot.eventSeq aligns exactly with snapshot text.
+    this.deps.bus.flushSessionDeltas(sessionId);
+    return {
+      turnId: active.turnId,
+      sessionId: active.sessionId,
+      runner: active.runner,
+      model: active.model,
+      modelProvider: active.modelProvider,
+      effort: active.effort,
+      sourceChannel: active.sourceChannel,
+      startedAt: active.startedAt,
+      status: active.status,
+      thinkingText: active.thinkingText,
+      partialText: active.partialText,
+      tools: active.tools.map((t) => ({ ...t })),
+      usage: active.usage ? { ...active.usage } : undefined,
+      eventSeq: this.deps.bus.getLatestSeq(),
+    };
+  }
+
+  getSessionAttachmentsDir(sessionId: string): string {
+    return path.join(this.deps.config.attachmentsDir, sessionId);
+  }
+
+  /**
+   * Startup crash recovery:
+   * 1. Mark orphaned `status = 'running'` messages as `'interrupted'` (never blindly re-run mid-flight CLI turns).
+   * 2. Drain any untouched `status = 'queued'` user messages.
+   */
+  recoverOnStartup(): { interruptedCount: number; drainedSessions: number } {
+    const interruptedCount = this.deps.store.markRunningMessagesInterrupted();
+    const queuedSessionIds = this.deps.store.listSessionsWithQueuedMessages();
+    let drainedSessions = 0;
+    for (const sessionId of queuedSessionIds) {
+      if (this.deps.store.getSessionRow(sessionId)) {
+        drainedSessions += 1;
+        queueMicrotask(() => {
+          this.drainNextQueuedTurn(sessionId);
+        });
+      }
+    }
+    return { interruptedCount, drainedSessions };
+  }
+
+  /**
+   * Submit a user or cron message into a session.
+   * - If idle: starts a new turn immediately.
+   * - If active + same reply target + runner supports midTurnSteer + mode !== 'queue': attempts `handle.steer()`.
+   * - Otherwise: persists as `status = 'queued'` in SQLite for deterministic FIFO drain.
+   */
+  async submitMessage(input: SubmitMessageInput): Promise<SubmitMessageResult> {
+    if (this.shuttingDown) {
+      throw new Error('Daemon is shutting down');
+    }
+    const session = this.deps.store.getSessionRow(input.sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${input.sessionId}`);
+    }
+
+    const row = this.deps.store.insertMessage({
+      sessionId: input.sessionId,
+      role: 'user',
+      status: 'queued',
+      sourceChannel: input.sourceChannel,
+      sourceChatId: input.sourceChatId,
+      sourceMessageId: input.sourceMessageId,
+      senderName: input.senderName,
+      replyTarget: input.replyTarget,
+      content: input.content,
+      attachments: input.attachments,
+    });
+
+    const createdDto = mapMessageRow(row);
+    this.deps.bus.publish({
+      type: 'message_created',
+      sessionId: input.sessionId,
+      message: createdDto,
+    });
+
+    const active = this.activeTurns.get(input.sessionId);
+    if (!active) {
+      this.startTurnForMessages(session, [row], {
+        notifyBindingKey: input.notifyBindingKey,
+      });
+      const updated = this.deps.store.getMessageById(row.id) ?? row;
+      return { action: 'started', message: mapMessageRow(updated) };
+    }
+
+    // Active turn exists: evaluate same-target-only mid-turn steering.
+    const incomingTargetKey = computeReplyTargetKey(
+      input.sourceChannel,
+      input.replyTarget,
+      input.notifyBindingKey,
+    );
+    const mode = input.mode ?? 'auto';
+    const runner = this.deps.runnerRegistry.get(active.runner);
+    const canAttemptSteer =
+      mode !== 'queue' &&
+      incomingTargetKey === active.targetKey &&
+      runner.capabilities.midTurnSteer &&
+      active.handle !== null &&
+      typeof active.handle.steer === 'function' &&
+      !active.abortController.signal.aborted;
+
+    if (canAttemptSteer && active.handle?.steer) {
+      try {
+        const steerPrompt = formatPromptWithAttachments(input.content, input.attachments);
+        const steerRes = await active.handle.steer(steerPrompt, input.attachments);
+        if (steerRes.accepted) {
+          const updatedRow =
+            this.deps.store.updateMessage(row.id, {
+              turnId: active.turnId,
+              status: 'steered',
+            }) ?? row;
+          active.userMessages.push(updatedRow);
+          active.steeredPrompts.push({
+            seq: updatedRow.seq,
+            messageId: updatedRow.id,
+            prompt: steerPrompt,
+            attachments: input.attachments,
+          });
+          const updatedDto = mapMessageRow(updatedRow);
+          this.deps.bus.publish({
+            type: 'message_updated',
+            sessionId: input.sessionId,
+            message: updatedDto,
+          });
+          return { action: 'steered', message: updatedDto };
+        }
+      } catch {
+        // Fall through to SQLite FIFO queue if steer rejects.
+      }
+    }
+
+    return { action: 'queued', message: createdDto };
+  }
+
+  /**
+   * Handle session configuration changes (runner / cwd / modelProvider / backendVariant).
+   * Invalidates warm handles and clears native runner sessions when required by §7.3.
+   */
+  async onSessionUpdated(prev: SessionRow, next: SessionRow): Promise<void> {
+    const cwdChanged = prev.cwd !== next.cwd;
+    const runnerChanged = prev.runner !== next.runner;
+    const traexConfigChanged =
+      next.runner === 'traex' &&
+      (prev.model_provider !== next.model_provider ||
+        prev.backend_variant !== next.backend_variant);
+
+    if (cwdChanged) {
+      this.deps.store.clearAllRunnerSessions(next.id, false);
+    } else if (traexConfigChanged) {
+      this.deps.store.setRunnerSession(next.id, 'traex', null);
+    }
+
+    const needsHandleDispose =
+      cwdChanged ||
+      runnerChanged ||
+      prev.model_provider !== next.model_provider ||
+      prev.backend_variant !== next.backend_variant;
+
+    if (needsHandleDispose) {
+      const active = this.activeTurns.get(next.id);
+      if (active) {
+        active.disposeHandleAfterTurn = true;
+      } else {
+        await this.disposeWarmHandle(next.id);
+      }
+    }
+  }
+
+  async interruptSession(sessionId: string): Promise<boolean> {
+    const active = this.activeTurns.get(sessionId);
+    if (!active) return false;
+
+    active.status = 'Interrupting…';
+    this.deps.bus.publish({
+      type: 'turn_status',
+      sessionId,
+      turnId: active.turnId,
+      status: active.status,
+    });
+
+    active.abortController.abort();
+    if (active.handle) {
+      try {
+        await active.handle.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Abort any active turn, await settlement, dispose warm handle, reset native runner sessions,
+   * set `context_reset_seq`, and append a `--- [context reset] ---` divider to transcript.
+   */
+  async clearSessionContext(sessionId: string): Promise<SessionRow | null> {
+    await this.abortAndDisposeSession(sessionId);
+    const updated = this.deps.store.clearAllRunnerSessions(sessionId, true);
+    if (!updated) return null;
+    this.deps.transcripts.appendContextResetDivider(sessionId);
+    this.emitSessionUpsert(sessionId);
+    return updated;
+  }
+
+  /**
+   * Abort active turn (if any), wait for it to finish cleanly, and dispose warm handle.
+   * Must be called before deleting a session row to prevent FK/transcript races.
+   */
+  async abortAndDisposeSession(sessionId: string): Promise<void> {
+    const active = this.activeTurns.get(sessionId);
+    if (active) {
+      await this.interruptSession(sessionId);
+      await Promise.race([
+        active.donePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+      ]);
+    }
+    await this.disposeWarmHandle(sessionId);
+  }
+
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+
+    const activeList = [...this.activeTurns.values()];
+    await Promise.allSettled(
+      activeList.map((active) => this.interruptSession(active.sessionId)),
+    );
+    await Promise.race([
+      Promise.allSettled(activeList.map((active) => active.donePromise)),
+      new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+    ]);
+
+    await Promise.allSettled(
+      [...this.warmHandles.keys()].map((sessionId) => this.disposeWarmHandle(sessionId)),
+    );
+    await this.deps.runnerRegistry.disposeAll();
+  }
+
+  private async disposeWarmHandle(sessionId: string): Promise<void> {
+    const handle = this.warmHandles.get(sessionId);
+    if (!handle) return;
+    this.warmHandles.delete(sessionId);
+    try {
+      await handle.dispose();
+    } catch {
+      // ignore dispose failure
+    }
+  }
+
+  private nextGeneration(sessionId: string): number {
+    const next = (this.sessionGenerations.get(sessionId) ?? 0) + 1;
+    this.sessionGenerations.set(sessionId, next);
+    return next;
+  }
+
+  private emitSessionUpsert(sessionId: string): void {
+    const row = this.deps.store.getSessionRow(sessionId);
+    if (!row) return;
+    const dto = this.deps.store.toSessionDto(row, {
+      activeTurnId: this.getActiveTurnId(sessionId),
+    });
+    this.deps.bus.publish({ type: 'session_upsert', session: dto });
+  }
+
+  private startTurnForMessages(
+    session: SessionRow,
+    userRows: MessageRow[],
+    opts?: { notifyBindingKey?: string },
+  ): void {
+    const primaryMsg = userRows[0]!;
+    const replyTarget = parseStoredReplyTarget(primaryMsg.reply_target_json);
+    const turnId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const generation = this.nextGeneration(session.id);
+
+    for (const u of userRows) {
+      this.deps.store.updateMessage(u.id, { turnId, status: 'running' });
+      const updated = this.deps.store.getMessageById(u.id);
+      if (updated) {
+        this.deps.bus.publish({
+          type: 'message_updated',
+          sessionId: session.id,
+          message: mapMessageRow(updated),
+        });
+      }
+    }
+
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const targetKey = computeReplyTargetKey(
+      primaryMsg.source_channel,
+      replyTarget,
+      opts?.notifyBindingKey,
+    );
+
+    const active: ActiveTurnState = {
+      turnId,
+      generation,
+      sessionId: session.id,
+      runner: session.runner,
+      model: session.model ?? undefined,
+      modelProvider: session.model_provider ?? undefined,
+      effort: session.effort ?? undefined,
+      sourceChannel: primaryMsg.source_channel,
+      targetKey,
+      replyTarget,
+      notifyBindingKey: opts?.notifyBindingKey,
+      startedAt: Date.now(),
+      status: 'Starting…',
+      thinkingText: '',
+      partialText: '',
+      tools: [],
+      abortController: new AbortController(),
+      handle: null,
+      disposeHandleAfterTurn: false,
+      userMessages: [...userRows],
+      steeredPrompts: [],
+      observer: null,
+      donePromise,
+      resolveDone,
+    };
+
+    this.activeTurns.set(session.id, active);
+
+    const initialSnapshot: ActiveTurnSnapshot = {
+      turnId: active.turnId,
+      sessionId: active.sessionId,
+      runner: active.runner,
+      model: active.model,
+      modelProvider: active.modelProvider,
+      effort: active.effort,
+      sourceChannel: active.sourceChannel,
+      startedAt: active.startedAt,
+      status: active.status,
+      thinkingText: '',
+      partialText: '',
+      tools: [],
+      eventSeq: this.deps.bus.getLatestSeq(),
+    };
+
+    this.deps.bus.publish({
+      type: 'turn_started',
+      sessionId: session.id,
+      turn: initialSnapshot,
+    });
+    this.emitSessionUpsert(session.id);
+
+    void this.executeTurn(active);
+  }
+
+  private buildProgressSnapshot(active: ActiveTurnState): TurnProgressSnapshot {
+    return {
+      turnId: active.turnId,
+      sessionId: active.sessionId,
+      runner: active.runner,
+      model: active.model,
+      effort: active.effort,
+      startedAt: active.startedAt,
+      status: active.status,
+      thinkingText: active.thinkingText,
+      tools: active.tools.map((t) => ({ ...t })),
+      usage: active.usage ? { ...active.usage } : undefined,
+    };
+  }
+
+  private async getOrCreateHandle(
+    session: SessionRow,
+    effectiveModelProvider?: string,
+  ): Promise<RunnerHandle> {
+    const desiredFp = buildExpectedFingerprint(session, effectiveModelProvider);
+    const existing = this.warmHandles.get(session.id);
+    if (existing) {
+      const alive = existing.isAlive ? existing.isAlive() : true;
+      if (alive && fingerprintsEqual(existing.fingerprint, desiredFp)) {
+        return existing;
+      }
+      await this.disposeWarmHandle(session.id);
+    }
+
+    const runner = this.deps.runnerRegistry.get(session.runner);
+    const handle = runner.createHandle(session.id);
+    this.warmHandles.set(session.id, handle);
+    return handle;
+  }
+
+  private async executeTurn(active: ActiveTurnState): Promise<void> {
+    let slotAcquired = false;
+    let finalText = '';
+    let finalStatus: 'done' | 'interrupted' | 'error' = 'done';
+    let finalError: string | undefined;
+    let sessionCwd = '';
+    const sessionAttachmentsDir = this.getSessionAttachmentsDir(active.sessionId);
+
+    try {
+      await this.semaphore.acquire(active.abortController.signal);
+      slotAcquired = true;
+
+      const session = this.deps.store.getSessionRow(active.sessionId);
+      if (!session) {
+        finalStatus = 'interrupted';
+        return;
+      }
+      sessionCwd = session.cwd;
+      fs.mkdirSync(sessionAttachmentsDir, { recursive: true });
+
+      const runner = this.deps.runnerRegistry.get(session.runner);
+      active.runner = session.runner;
+      active.model = session.model ?? undefined;
+      active.modelProvider = session.model_provider ?? undefined;
+      active.effort = session.effort ?? undefined;
+
+      // Optional runner model/provider normalization hook (e.g., TraeX legacy openai->trae remap).
+      let runnerSessions = this.deps.store.getRunnerSessions(session.id);
+      let runnerEntry = runnerSessions[session.runner];
+      let effectiveModel = session.model ?? undefined;
+      let effectiveModelProvider = session.model_provider ?? undefined;
+
+      if (runner.resolveModelSelection) {
+        const resolved = await runner.resolveModelSelection({
+          model: effectiveModel,
+          modelProvider: effectiveModelProvider,
+          providerSessionId: runnerEntry?.sessionId,
+        });
+        effectiveModel = resolved.model;
+        effectiveModelProvider = resolved.modelProvider;
+        active.model = effectiveModel;
+        active.modelProvider = effectiveModelProvider;
+        if (resolved.dropProviderSession) {
+          this.deps.store.setRunnerSession(session.id, session.runner, null);
+          runnerSessions = this.deps.store.getRunnerSessions(session.id);
+          runnerEntry = undefined;
+        }
+      }
+
+      // Build initial combined prompt & attachments from coalesced user messages.
+      const combinedAttachments: AttachmentMeta[] = [];
+      const basePrompts: string[] = [];
+      for (const u of active.userMessages) {
+        const atts = parseStoredAttachments(u.attachments_json);
+        combinedAttachments.push(...atts);
+        basePrompts.push(formatPromptWithAttachments(u.content, atts));
+      }
+      const basePromptText = basePrompts.join('\n\n');
+
+      // Cross-runner continuity bridge respecting `context_reset_seq`!
+      const seenSeq = Math.max(session.context_reset_seq, runnerEntry?.lastMsgSeq ?? 0);
+      const excludeSeqs = active.userMessages.map((u) => u.seq);
+      const needsBridge = this.deps.store.hasFinalizedMessageAfter(
+        session.id,
+        seenSeq,
+        excludeSeqs,
+      );
+      let bridgePrefix = '';
+      if (needsBridge) {
+        this.deps.transcripts.flushSessionMessages(session.id);
+        const absTranscriptPath = this.deps.transcripts.getSessionTranscriptAbsPath(session);
+        bridgePrefix = this.deps.transcripts.buildCrossRunnerBridgePrefix(absTranscriptPath);
+      }
+
+      // Attach IM TurnObserver (for IM-originated turns, cron notifications, or mirrored bindings).
+      const imGateway = this.deps.getIMGateway();
+      if (imGateway) {
+        active.observer = imGateway.createTurnObserver({
+          sessionId: session.id,
+          sourceChannel: active.sourceChannel,
+          replyTarget: active.replyTarget,
+          notifyBindingKey: active.notifyBindingKey,
+        });
+      }
+      active.status = 'Thinking…';
+      active.observer?.onStart(this.buildProgressSnapshot(active));
+
+      const addDirs = [this.deps.config.transcriptsDir, sessionAttachmentsDir];
+      const staticSystemPrompt = this.deps.transcripts.getStaticSystemPromptHint();
+
+      let providerSessionId = runnerEntry?.sessionId;
+      let turnResult: TurnResult | null = null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const handle = await this.getOrCreateHandle(session, effectiveModelProvider);
+        active.handle = handle;
+
+        // Include any steered prompts if this is a recoverable retry (attempt === 1).
+        const promptParts: string[] = [];
+        if (bridgePrefix) promptParts.push(bridgePrefix);
+        promptParts.push(basePromptText);
+        if (attempt > 0 && active.steeredPrompts.length > 0) {
+          for (const sp of active.steeredPrompts) {
+            promptParts.push(sp.prompt);
+          }
+        }
+        const effectiveAttachments: AttachmentMeta[] = [...combinedAttachments];
+        if (attempt > 0) {
+          for (const sp of active.steeredPrompts) {
+            if (sp.attachments) effectiveAttachments.push(...sp.attachments);
+          }
+        }
+
+        const turnInput: TurnInput = {
+          prompt: promptParts.join('\n\n'),
+          systemPrompt: staticSystemPrompt,
+          providerSessionId,
+          cwd: session.cwd,
+          addDirs,
+          attachments: effectiveAttachments.length > 0 ? effectiveAttachments : undefined,
+          model: effectiveModel,
+          modelProvider: effectiveModelProvider,
+          effort: session.effort ?? undefined,
+          backendVariant: session.backend_variant ?? undefined,
+        };
+
+        turnResult = await this.consumeRunnerTurn(active, handle, turnInput);
+
+        const isRecoverableResetError =
+          attempt === 0 &&
+          !turnResult.aborted &&
+          !active.abortController.signal.aborted &&
+          turnResult.error?.recoverable === true &&
+          (turnResult.error.code === 'session_resume_failed' ||
+            turnResult.error.code === 'context_overflow');
+
+        if (!isRecoverableResetError) {
+          break;
+        }
+
+        // 1x automatic recovery: drop broken provider session, dispose warm handle, retry with steered prompts intact.
+        this.deps.store.setRunnerSession(session.id, session.runner, null);
+        providerSessionId = undefined;
+        await this.disposeWarmHandle(session.id);
+        active.handle = null;
+        active.partialText = '';
+        active.thinkingText = '';
+        active.tools = [];
+        active.status = `Recovering (${turnResult.error!.code})…`;
+        this.deps.bus.publish({
+          type: 'turn_status',
+          sessionId: session.id,
+          turnId: active.turnId,
+          status: active.status,
+        });
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+      }
+
+      if (!turnResult) {
+        finalStatus = 'error';
+        finalError = 'Runner exited without result';
+      } else if (turnResult.aborted || active.abortController.signal.aborted) {
+        finalStatus = 'interrupted';
+        finalText = turnResult.finalText || active.partialText;
+      } else if (turnResult.error) {
+        finalStatus = 'error';
+        finalError = turnResult.error.message;
+        finalText = turnResult.finalText || active.partialText;
+      } else {
+        finalStatus = 'done';
+        finalText = turnResult.finalText || active.partialText;
+      }
+
+      if (turnResult?.usage) {
+        active.usage = turnResult.usage;
+      }
+
+      // Persist assistant reply & update user message statuses ONLY if session still exists.
+      const stillExists = this.deps.store.getSessionRow(active.sessionId);
+      if (stillExists) {
+        const userFinalStatus = finalStatus === 'interrupted' ? 'interrupted' : 'done';
+        for (const u of active.userMessages) {
+          const current = this.deps.store.getMessageById(u.id);
+          if (current && current.status === 'running') {
+            const upd = this.deps.store.updateMessage(u.id, { status: userFinalStatus });
+            if (upd) {
+              this.deps.bus.publish({
+                type: 'message_updated',
+                sessionId: active.sessionId,
+                message: mapMessageRow(upd),
+              });
+            }
+          }
+        }
+
+        const trace: TurnTrace = {
+          runner: active.runner,
+          model: active.model,
+          modelProvider: active.modelProvider,
+          effort: active.effort,
+          thinkingText: active.thinkingText || undefined,
+          tools: active.tools,
+          usage: active.usage,
+          error: finalError,
+        };
+
+        const assistantRow = this.deps.store.insertMessage({
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          role: 'assistant',
+          status: finalStatus,
+          sourceChannel: active.sourceChannel,
+          content: finalText || (finalError ? `Error: ${finalError}` : ''),
+          trace,
+        });
+        const assistantDto = mapMessageRow(assistantRow);
+
+        // Save native provider session + latest message seq for cross-runner bridge accuracy.
+        const resultingProviderId =
+          turnResult?.providerSessionId ?? providerSessionId;
+        if (resultingProviderId) {
+          this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+            sessionId: resultingProviderId,
+            lastMsgSeq: assistantRow.seq,
+          });
+        }
+
+        this.deps.store.recordTurnCompletionMeta(active.sessionId, {
+          incrementTurn: true,
+          lastMessagePreview: finalText || finalError || undefined,
+        });
+
+        // Append newly finalized turns (user + steered + assistant) to Markdown transcript.
+        this.deps.transcripts.flushSessionMessages(active.sessionId);
+
+        this.deps.bus.publish({
+          type: 'turn_completed',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: finalStatus,
+          message: assistantDto,
+          error: finalError,
+        });
+      } else {
+        this.deps.bus.publish({
+          type: 'turn_completed',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: 'interrupted',
+        });
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isAbort = active.abortController.signal.aborted;
+      finalStatus = isAbort ? 'interrupted' : 'error';
+      finalError = isAbort ? undefined : errMsg;
+
+      const stillExists = this.deps.store.getSessionRow(active.sessionId);
+      if (stillExists) {
+        for (const u of active.userMessages) {
+          const current = this.deps.store.getMessageById(u.id);
+          if (current && current.status === 'running') {
+            this.deps.store.updateMessage(u.id, {
+              status: isAbort ? 'interrupted' : 'error',
+            });
+          }
+        }
+        const assistantRow = this.deps.store.insertMessage({
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          role: 'assistant',
+          status: finalStatus,
+          sourceChannel: active.sourceChannel,
+          content: active.partialText || (finalError ? `Error: ${finalError}` : ''),
+          trace: {
+            runner: active.runner,
+            model: active.model,
+            modelProvider: active.modelProvider,
+            effort: active.effort,
+            thinkingText: active.thinkingText || undefined,
+            tools: active.tools,
+            usage: active.usage,
+            error: finalError,
+          },
+        });
+        this.deps.transcripts.flushSessionMessages(active.sessionId);
+        this.deps.bus.publish({
+          type: 'turn_completed',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: finalStatus,
+          message: mapMessageRow(assistantRow),
+          error: finalError,
+        });
+      } else {
+        this.deps.bus.publish({
+          type: 'turn_completed',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: finalStatus,
+          error: finalError,
+        });
+      }
+    } finally {
+      if (active.observer) {
+        try {
+          await active.observer.onComplete({
+            finalText,
+            aborted: finalStatus === 'interrupted',
+            error: finalError,
+            sessionCwd: sessionCwd || this.deps.config.defaultCwd,
+            sessionAttachmentsDir,
+          });
+        } catch {
+          // Never allow IM delivery error to break coordinator cleanup.
+        }
+      }
+
+      if (active.disposeHandleAfterTurn) {
+        await this.disposeWarmHandle(active.sessionId);
+      }
+
+      // Generation guard ensures we only remove our own active turn entry.
+      const current = this.activeTurns.get(active.sessionId);
+      if (current && current.generation === active.generation) {
+        this.activeTurns.delete(active.sessionId);
+      }
+
+      if (slotAcquired) {
+        this.semaphore.release();
+      }
+
+      this.emitSessionUpsert(active.sessionId);
+      active.resolveDone();
+
+      if (!this.shuttingDown && this.deps.store.getSessionRow(active.sessionId)) {
+        this.drainNextQueuedTurn(active.sessionId);
+      }
+    }
+  }
+
+  private async consumeRunnerTurn(
+    active: ActiveTurnState,
+    handle: RunnerHandle,
+    input: TurnInput,
+  ): Promise<TurnResult> {
+    const gen = handle.runTurn(input, active.abortController.signal);
+    while (true) {
+      const next = await gen.next();
+      if (next.done) {
+        return next.value;
+      }
+      this.handleStreamEvent(active, next.value);
+    }
+  }
+
+  private handleStreamEvent(active: ActiveTurnState, event: StreamEvent): void {
+    switch (event.type) {
+      case 'init': {
+        if (event.model) active.model = event.model;
+        if (event.providerSessionId) {
+          const existing = this.deps.store.getRunnerSessions(active.sessionId)[active.runner];
+          this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+            sessionId: event.providerSessionId,
+            lastMsgSeq: existing?.lastMsgSeq ?? 0,
+          });
+        }
+        break;
+      }
+      case 'text_delta': {
+        if (!event.text) break;
+        active.partialText += event.text;
+        active.status = 'Writing…';
+        this.deps.bus.publishDelta(active.sessionId, active.turnId, {
+          textDelta: event.text,
+        });
+        active.observer?.onText(active.partialText);
+        break;
+      }
+      case 'thinking_delta': {
+        if (!event.text) break;
+        if (active.thinkingText.length < MAX_THINKING_CHARS) {
+          active.thinkingText += event.text.slice(
+            0,
+            MAX_THINKING_CHARS - active.thinkingText.length,
+          );
+        }
+        active.status = 'Thinking…';
+        this.deps.bus.publishDelta(active.sessionId, active.turnId, {
+          thinkingDelta: event.text,
+        });
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'tool_start': {
+        const step: ToolTraceStep = {
+          toolUseId: event.toolUseId,
+          toolName: event.toolName,
+          input: event.input,
+          inputSummary: event.inputSummary,
+          startedAt: Date.now(),
+          parentToolUseId: event.parentToolUseId,
+        };
+        if (active.tools.length < MAX_TOOL_STEPS) {
+          active.tools.push(step);
+        }
+        active.status = `Running ${event.toolName}…`;
+        this.deps.bus.publish({
+          type: 'turn_tool',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          step: { ...step },
+        });
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'tool_progress': {
+        const existing = active.tools.find((t) => t.toolUseId === event.toolUseId);
+        if (existing && event.summary) {
+          existing.outputSummary = event.summary;
+          this.deps.bus.publish({
+            type: 'turn_tool',
+            sessionId: active.sessionId,
+            turnId: active.turnId,
+            step: { ...existing },
+          });
+        }
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'tool_end': {
+        const existing = active.tools.find((t) => t.toolUseId === event.toolUseId);
+        const now = Date.now();
+        if (existing) {
+          existing.endedAt = now;
+          existing.durationMs = Math.max(0, now - existing.startedAt);
+          if (event.outputSummary !== undefined) {
+            existing.outputSummary = event.outputSummary;
+          }
+          if (event.isError !== undefined) {
+            existing.isError = event.isError;
+          }
+          this.deps.bus.publish({
+            type: 'turn_tool',
+            sessionId: active.sessionId,
+            turnId: active.turnId,
+            step: { ...existing },
+          });
+        }
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'usage': {
+        const { type: _t, ...usage } = event;
+        active.usage = usage;
+        this.deps.bus.publish({
+          type: 'turn_status',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: active.status,
+          usage: { ...usage },
+        });
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'status': {
+        active.status = event.message;
+        this.deps.bus.publish({
+          type: 'turn_status',
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: event.message,
+          usage: active.usage ? { ...active.usage } : undefined,
+        });
+        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        break;
+      }
+      case 'todo_update':
+      case 'error':
+        break;
+    }
+  }
+
+  private drainNextQueuedTurn(sessionId: string): void {
+    if (this.shuttingDown) return;
+    if (this.activeTurns.has(sessionId)) return;
+
+    const session = this.deps.store.getSessionRow(sessionId);
+    if (!session) return;
+
+    const queued = this.deps.store.listQueuedMessages(sessionId);
+    if (queued.length === 0) return;
+
+    // Coalesce contiguous queued messages that share the exact same reply target.
+    const first = queued[0]!;
+    const firstTargetKey = computeReplyTargetKey(
+      first.source_channel,
+      parseStoredReplyTarget(first.reply_target_json),
+    );
+    const batch: MessageRow[] = [first];
+    for (let i = 1; i < queued.length; i++) {
+      const candidate = queued[i]!;
+      const candidateKey = computeReplyTargetKey(
+        candidate.source_channel,
+        parseStoredReplyTarget(candidate.reply_target_json),
+      );
+      if (candidateKey !== firstTargetKey) break;
+      batch.push(candidate);
+    }
+
+    this.startTurnForMessages(session, batch);
+  }
+}
