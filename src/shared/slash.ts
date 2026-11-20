@@ -18,6 +18,7 @@ export const KNOWN_SLASH_COMMANDS = [
   'unbind',
   'mention',
   'pair',
+  'agents',
 ] as const;
 
 export type KnownSlashCommand = (typeof KNOWN_SLASH_COMMANDS)[number];

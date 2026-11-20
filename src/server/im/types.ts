@@ -1,4 +1,5 @@
 import type {
+  AgentsMdDto,
   AllowlistEntryDto,
   AttachmentMeta,
   BackendVariant,
@@ -241,6 +242,8 @@ export interface IMHostServices {
   }): Promise<{ messageId: string; action: 'started' | 'steered' | 'queued' }>;
 
   interruptSession(sessionId: string): Promise<boolean>;
+  getAgentsMd?(): AgentsMdDto;
+  updateAgentsMd?(content: string): AgentsMdDto;
   readonly outbox: OutboxStoreLike;
   publishEvent(event: LiveEvent): void;
 }

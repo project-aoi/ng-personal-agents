@@ -108,6 +108,7 @@ export type StreamEvent =
 export interface RunnerSessionEntry {
   sessionId: string;
   lastMsgSeq: number;
+  agentsMdHash?: string;
 }
 
 export interface LinkedChannelSummary {
@@ -334,6 +335,14 @@ export interface TranscriptDetailDto {
   updatedAt: number;
 }
 
+export interface AgentsMdDto {
+  path: string;
+  content: string;
+  hash: string;
+  sizeBytes: number;
+  updatedAt: number;
+}
+
 export interface SystemPreferencesDto {
   defaultCwd: string;
   defaultRunner: RunnerId;
@@ -352,6 +361,7 @@ export interface SystemStatusDto {
   port: number;
   dataDir: string;
   transcriptsDir: string;
+  agentsMdPath?: string;
   authRequired: boolean;
   authenticated: boolean;
   activeTurns: number;
@@ -413,7 +423,8 @@ export type LiveEvent =
       pending: PairingRequestDto[];
       allowlist: AllowlistEntryDto[];
     }
-  | { type: 'outbox_updated'; pending: number; failed: number };
+  | { type: 'outbox_updated'; pending: number; failed: number }
+  | { type: 'agents_md_updated'; agentsMd: AgentsMdDto };
 
 export interface SequencedLiveEvent {
   seq: number;

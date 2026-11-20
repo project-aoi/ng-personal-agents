@@ -685,6 +685,42 @@ export async function executeImCommand(
 
     case 'model':
       return handleModelCommand(cmd.rawArgs, ctx, host);
+
+    case 'agents': {
+      if (!host.getAgentsMd || !host.updateAgentsMd) {
+        return { text: 'Global AGENTS.md service is not available.' };
+      }
+      const sub = cmd.args[0]?.toLowerCase();
+      if (!sub || sub === 'show') {
+        const doc = host.getAgentsMd();
+        const preview = doc.content.trim() || '(empty)';
+        return {
+          text: `📄 Global AGENTS.md (${doc.path}):\n\n${preview}`,
+        };
+      }
+      if (sub === 'add') {
+        const rule = cmd.rawArgs.replace(/^add\s+/i, '').trim();
+        if (!rule) {
+          return { text: 'Usage: /agents add <persistent rule or preference>' };
+        }
+        const current = host.getAgentsMd();
+        const bullet = rule.startsWith('- ') ? rule : `- ${rule}`;
+        const nextContent = current.content.trimEnd()
+          ? `${current.content.trimEnd()}\n${bullet}\n`
+          : `# Global Agent Rules (AGENTS.md)\n\n${bullet}\n`;
+        const updated = host.updateAgentsMd(nextContent);
+        return {
+          text: `✅ Added rule to AGENTS.md (${updated.sizeBytes} bytes). All runners and future sessions will inherit it.`,
+        };
+      }
+      if (sub === 'clear') {
+        const updated = host.updateAgentsMd('# Global Agent Rules (AGENTS.md)\n\n');
+        return { text: `✅ Reset AGENTS.md (${updated.path}).` };
+      }
+      return {
+        text: 'Usage:\n- `/agents` — View global AGENTS.md\n- `/agents add <rule>` — Append a persistent cross-runner rule\n- `/agents clear` — Reset global AGENTS.md',
+      };
+    }
   }
 }
 

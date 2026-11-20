@@ -642,6 +642,14 @@ export function applyLiveEvent(
         outboxCounts: { pending: event.pending, failed: event.failed },
       };
     }
+
+    case 'agents_md_updated': {
+      return {
+        ...state,
+        lastEventSeq: nextSeq,
+        recentLiveEvents,
+      };
+    }
   }
 }
 
