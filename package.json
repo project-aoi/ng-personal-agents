@@ -1,0 +1,54 @@
+{
+  "name": "ng-personal-agents",
+  "version": "0.1.0",
+  "description": "Always-on 24/7 personal agent daemon with multi-IM gateway, editorial WebUI, transcript memory, and native CLI runners (Claude, Codex, AGY, TraeX).",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "ngpa": "./bin/ngpa.mjs"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server/main.ts",
+    "dev:web": "vite --config src/web/vite.config.ts",
+    "start": "tsx src/server/main.ts",
+    "build:server": "tsc -p tsconfig.build.json",
+    "build:web": "vite build --config src/web/vite.config.ts",
+    "build": "pnpm run build:server && pnpm run build:web",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.9",
+    "@larksuiteoapi/node-sdk": "^1.71.1",
+    "cron-parser": "^5.5.0",
+    "dompurify": "^3.2.4",
+    "grammy": "^1.40.0",
+    "highlight.js": "^11.11.1",
+    "hono": "^4.11.9",
+    "https-proxy-agent": "^8.0.0",
+    "lucide-react": "^0.475.0",
+    "marked": "^15.0.7",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.19.0"
+  },
+  "devDependencies": {
+    "@types/dompurify": "^3.0.5",
+    "@types/node": "^24.19.2",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}
