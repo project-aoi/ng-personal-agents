@@ -132,11 +132,26 @@ export interface FeishuAdapterDeps {
 }
 
 export function resolveFeishuDomain(apiDomain?: string): lark.Domain | string {
-  const configured = (apiDomain || 'open.feishu.cn').trim().toLowerCase();
-  if (configured === 'open.feishu.cn') return lark.Domain.Feishu;
+  const configured = (apiDomain || 'open.feishu.cn')
+    .trim()
+    .toLowerCase()
+    .replace(/\/+$/, '');
   if (
+    configured === 'feishu' ||
+    configured === 'feishu.cn' ||
+    configured === 'open.feishu.cn' ||
+    configured === 'https://open.feishu.cn'
+  ) {
+    return lark.Domain.Feishu;
+  }
+  if (
+    configured === 'lark' ||
+    configured === 'larksuite' ||
+    configured === 'larksuite.com' ||
     configured === 'open.larksuite.com' ||
-    configured === 'open.larkoffice.com'
+    configured === 'https://open.larksuite.com' ||
+    configured === 'open.larkoffice.com' ||
+    configured === 'https://open.larkoffice.com'
   ) {
     return lark.Domain.Lark;
   }

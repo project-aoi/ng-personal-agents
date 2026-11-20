@@ -15,6 +15,7 @@ import {
   fetchBounded,
   MAX_OUTBOUND_FILE_BYTES,
   MAX_TELEGRAM_DOWNLOAD_BYTES,
+  MediaSizeLimitError,
 } from '../media.js';
 
 const POLLING_RESTART_MIN_MS = 5_000;
@@ -238,12 +239,18 @@ function defaultDownloadWithAgent(
         reject(new Error(`Telegram file download HTTP ${res.statusCode}`));
         return;
       }
+      const declaredLen = Number(res.headers['content-length']);
+      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+        res.destroy();
+        reject(new MediaSizeLimitError(maxBytes, declaredLen, 'Telegram file'));
+        return;
+      }
       const chunks: Buffer[] = [];
       let total = 0;
       res.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > maxBytes) {
-          res.destroy(new Error(`Telegram file exceeds ${maxBytes} bytes`));
+          res.destroy(new MediaSizeLimitError(maxBytes, total, 'Telegram file'));
           return;
         }
         chunks.push(chunk);

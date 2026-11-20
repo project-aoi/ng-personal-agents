@@ -162,6 +162,23 @@ function maskSecret(secret: string | undefined): string | null {
   return `${secret.slice(0, 4)}***${secret.slice(-4)}`;
 }
 
+/**
+ * Treat empty strings, placeholder masks (`***`, `••••`), or an echoed-back `maskSecret(existing)`
+ * preview as "unchanged" so saving non-secret channel fields never clobbers stored credentials.
+ */
+function isMaskedOrEmptySecret(
+  incoming: unknown,
+  existing: string | undefined,
+): boolean {
+  if (typeof incoming !== 'string') return true;
+  const trimmed = incoming.trim();
+  if (!trimmed) return true;
+  if (/^[*•·]+$/.test(trimmed)) return true;
+  const currentMasked = maskSecret(existing);
+  if (currentMasked && trimmed === currentMasked) return true;
+  return false;
+}
+
 function secretKey(channel: ChannelId): string {
   return `im:${channel}`;
 }
@@ -326,7 +343,7 @@ export function createIMGateway(
     const adapter = activeAdapters.get(channel) ?? injectedAdapters.get(channel);
     const injected = injectedAdapters.has(channel);
     const hasCreds = injected || hasCredentialsForChannel(channel, cfg);
-    const enabled = injected ? true : cfg.enabled === true;
+    const enabled = injected ? (cfg.enabled ?? true) : cfg.enabled === true;
 
     let state: ChannelConnectionState = channelStates.get(channel) ?? 'disabled';
     if (adapter?.isConnected()) {
@@ -404,6 +421,7 @@ export function createIMGateway(
             channelStates.set('feishu', connected ? 'connected' : 'reconnecting');
             channelErrors.set('feishu', err);
             emitChannelStatus('feishu');
+            if (connected) outboxWorker.wake();
           },
         });
       }
@@ -419,6 +437,7 @@ export function createIMGateway(
             channelStates.set('telegram', connected ? 'connected' : 'reconnecting');
             channelErrors.set('telegram', err);
             emitChannelStatus('telegram');
+            if (connected) outboxWorker.wake();
           },
         });
       }
@@ -434,6 +453,7 @@ export function createIMGateway(
             channelStates.set('qq', connected ? 'connected' : 'reconnecting');
             channelErrors.set('qq', err);
             emitChannelStatus('qq');
+            if (connected) outboxWorker.wake();
           },
         });
       }
@@ -453,6 +473,7 @@ export function createIMGateway(
             channelStates.set('wechat', state);
             channelErrors.set('wechat', err);
             emitChannelStatus('wechat');
+            if (state === 'connected') outboxWorker.wake();
           },
         });
       }
@@ -478,7 +499,11 @@ export function createIMGateway(
     const cfg = readStoredConfig(channel);
     const injected = injectedAdapters.get(channel);
 
-    if (!injected && (cfg.enabled !== true || !hasCredentialsForChannel(channel, cfg))) {
+    if (
+      injected
+        ? cfg.enabled === false
+        : cfg.enabled !== true || !hasCredentialsForChannel(channel, cfg)
+    ) {
       channelStates.set(channel, 'disabled');
       emitChannelStatus(channel);
       return;
@@ -501,6 +526,9 @@ export function createIMGateway(
       channelStates.set(channel, adapter.isConnected() ? 'connected' : 'reconnecting');
       channelErrors.set(channel, undefined);
       emitChannelStatus(channel);
+      if (adapter.isConnected()) {
+        outboxWorker.wake();
+      }
 
       // Clean up any stale Feishu progress cards left by a previous crash
       if (channel === 'feishu' && adapter instanceof FeishuAdapter) {
@@ -532,11 +560,16 @@ export function createIMGateway(
     const baseBinding = host.getBinding(baseKey);
 
     // Feishu Topic Auto-Splitting (groups only, never DMs)
+    const feishuAgentThreading =
+      event.channel === 'feishu' &&
+      event.chatType === 'group' &&
+      readStoredConfig('feishu').replyThreadingMode === 'agent';
     const shouldSplitTopic =
       event.channel === 'feishu' &&
       event.chatType === 'group' &&
       (Boolean(event.thread?.threadId) ||
-        baseBinding?.conversationMode === 'thread');
+        baseBinding?.conversationMode === 'thread' ||
+        (!baseBinding && feishuAgentThreading));
 
     if (shouldSplitTopic) {
       const anchor =
@@ -624,7 +657,8 @@ export function createIMGateway(
       chatName: event.chatName ?? title,
       sessionId: created.id,
       requireMention: event.chatType === 'group',
-      conversationMode: baseBinding?.conversationMode ?? 'chat',
+      conversationMode:
+        baseBinding?.conversationMode ?? (feishuAgentThreading ? 'thread' : 'chat'),
       replyPolicy: baseBinding?.replyPolicy ?? 'origin',
       enabled: true,
     });
@@ -992,6 +1026,26 @@ export function createIMGateway(
 
   // ─── Turn Observer (Live Progress + Live Stream + Outbox) ────
 
+  function buildTargetFromBinding(
+    binding: LinkedChannelSummary,
+  ): OutboundTarget {
+    const topicMatch = binding.bindingKey.match(/:topic:(.+)$/);
+    const anchor = topicMatch?.[1];
+    const target: OutboundTarget = {
+      channel: binding.channel,
+      chatId: binding.chatId,
+      replyInThread: binding.conversationMode === 'thread' || Boolean(anchor),
+    };
+    if (anchor) {
+      if (anchor.startsWith('omt_')) {
+        target.threadId = anchor;
+      } else if (anchor.startsWith('om_')) {
+        target.replyToMessageId = anchor;
+      }
+    }
+    return target;
+  }
+
   function resolveTargetsForTurn(opts: {
     sessionId: string;
     replyTarget?: OutboundTarget;
@@ -1014,21 +1068,25 @@ export function createIMGateway(
     if (opts.notifyBindingKey) {
       const notifyBinding = host.getBinding(opts.notifyBindingKey);
       if (notifyBinding && notifyBinding.enabled) {
-        add({
-          channel: notifyBinding.channel,
-          chatId: notifyBinding.chatId,
-          replyInThread: notifyBinding.conversationMode === 'thread',
-        });
+        add(buildTargetFromBinding(notifyBinding));
       }
     }
 
     for (const binding of host.listBindingsForSession(opts.sessionId)) {
       if (binding.enabled && binding.replyPolicy === 'mirror') {
-        add({
-          channel: binding.channel,
-          chatId: binding.chatId,
-          replyInThread: binding.conversationMode === 'thread',
-        });
+        const candidate = buildTargetFromBinding(binding);
+        // Avoid sending a duplicate mirror message to the exact same origin chat/topic
+        if (
+          opts.replyTarget &&
+          opts.replyTarget.channel === candidate.channel &&
+          opts.replyTarget.chatId === candidate.chatId &&
+          (!candidate.threadId ||
+            !opts.replyTarget.threadId ||
+            candidate.threadId === opts.replyTarget.threadId)
+        ) {
+          continue;
+        }
+        add(candidate);
       }
     }
 
@@ -1258,10 +1316,13 @@ export function createIMGateway(
             }
 
             if (effectiveFinalText.trim()) {
+              const outboundText = result.error
+                ? `${effectiveFinalText}\n\n⚠️ Error: ${result.error}`
+                : effectiveFinalText;
               if (set.stream) {
                 let delivered = false;
                 try {
-                  const res = await set.stream.finish(effectiveFinalText);
+                  const res = await set.stream.finish(outboundText);
                   delivered = res.delivered;
                 } catch {
                   delivered = false;
@@ -1270,14 +1331,14 @@ export function createIMGateway(
                 if (!delivered) {
                   enqueueToOutbox(
                     set.target,
-                    effectiveFinalText,
+                    outboundText,
                     turnOpts.sessionId,
                   );
                 }
               } else {
                 enqueueToOutbox(
                   set.target,
-                  effectiveFinalText,
+                  outboundText,
                   turnOpts.sessionId,
                 );
               }
@@ -1316,10 +1377,10 @@ export function createIMGateway(
 
   return {
     async start(): Promise<void> {
-      outboxWorker.start();
       await Promise.allSettled(
         CHANNEL_IDS.map((channel) => startChannelAdapter(channel)),
       );
+      outboxWorker.start();
     },
 
     async stop(): Promise<void> {
@@ -1360,8 +1421,8 @@ export function createIMGateway(
         if (typeof patch.appId === 'string') next.appId = patch.appId.trim();
         if (patch.clearAppSecret === true) {
           next.appSecret = '';
-        } else if (typeof patch.appSecret === 'string' && patch.appSecret.trim()) {
-          next.appSecret = patch.appSecret.trim();
+        } else if (!isMaskedOrEmptySecret(patch.appSecret, current.appSecret)) {
+          next.appSecret = (patch.appSecret as string).trim();
         }
         if (typeof patch.apiDomain === 'string' && patch.apiDomain.trim()) {
           next.apiDomain = patch.apiDomain.trim();
@@ -1381,8 +1442,8 @@ export function createIMGateway(
       } else if (channel === 'telegram') {
         if (patch.clearBotToken === true) {
           next.botToken = '';
-        } else if (typeof patch.botToken === 'string' && patch.botToken.trim()) {
-          next.botToken = patch.botToken.trim();
+        } else if (!isMaskedOrEmptySecret(patch.botToken, current.botToken)) {
+          next.botToken = (patch.botToken as string).trim();
         }
         if (patch.clearProxyUrl === true) {
           next.proxyUrl = '';
@@ -1396,15 +1457,15 @@ export function createIMGateway(
         if (typeof patch.appId === 'string') next.appId = patch.appId.trim();
         if (patch.clearAppSecret === true) {
           next.appSecret = '';
-        } else if (typeof patch.appSecret === 'string' && patch.appSecret.trim()) {
-          next.appSecret = patch.appSecret.trim();
+        } else if (!isMaskedOrEmptySecret(patch.appSecret, current.appSecret)) {
+          next.appSecret = (patch.appSecret as string).trim();
         }
       } else if (channel === 'wechat') {
         if (patch.clearBotToken === true) {
           next.botToken = '';
           next.ilinkBotId = '';
-        } else if (typeof patch.botToken === 'string' && patch.botToken.trim()) {
-          next.botToken = patch.botToken.trim();
+        } else if (!isMaskedOrEmptySecret(patch.botToken, current.botToken)) {
+          next.botToken = (patch.botToken as string).trim();
         }
         if (typeof patch.ilinkBotId === 'string' && patch.ilinkBotId.trim()) {
           next.ilinkBotId = patch.ilinkBotId.trim();
@@ -1595,7 +1656,10 @@ export function createIMGateway(
     },
 
     async flushOutboxNow(): Promise<void> {
-      await outboxWorker.flushOnce();
+      const processed = await outboxWorker.flushOnce();
+      if (processed > 0) {
+        outboxWorker.wake();
+      }
     },
   };
 }

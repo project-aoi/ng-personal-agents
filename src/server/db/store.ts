@@ -279,7 +279,7 @@ export class OutboxStore implements OutboxStoreLike {
 
       const updateStmt = this.store.db.prepare(
         `UPDATE im_outbox
-         SET status = 'sending', attempts = attempts + 1, updated_at = ?
+         SET status = 'sending', updated_at = ?
          WHERE seq = ? AND status = 'pending'`,
       );
 
@@ -290,7 +290,6 @@ export class OutboxStore implements OutboxStoreLike {
           const updated: OutboxRow = {
             ...row,
             status: 'sending',
-            attempts: row.attempts + 1,
             updated_at: now,
           };
           const payload = safeParseJson<OutboxPayload>(row.payload_json, {
@@ -309,7 +308,7 @@ export class OutboxStore implements OutboxStoreLike {
     this.store.db
       .prepare(
         `UPDATE im_outbox
-         SET status = 'sent', external_id = COALESCE(?, external_id), last_error = NULL, updated_at = ?
+         SET status = 'sent', attempts = attempts + 1, external_id = COALESCE(?, external_id), last_error = NULL, updated_at = ?
          WHERE id = ?`,
       )
       .run(externalId ?? null, now, id);
@@ -320,7 +319,7 @@ export class OutboxStore implements OutboxStoreLike {
     this.store.db
       .prepare(
         `UPDATE im_outbox
-         SET status = 'pending', next_attempt_at = ?, last_error = ?, updated_at = ?
+         SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(nextAttemptAt, error.slice(0, 1000), now, id);
@@ -331,7 +330,7 @@ export class OutboxStore implements OutboxStoreLike {
     this.store.db
       .prepare(
         `UPDATE im_outbox
-         SET status = 'failed', last_error = ?, updated_at = ?
+         SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(error.slice(0, 1000), now, id);
@@ -636,8 +635,16 @@ export class AppStore {
   }
 
   deleteSession(sessionId: string): boolean {
-    const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
-    return Number(res.changes) > 0;
+    return this.withTransaction(() => {
+      const res = this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+      if (Number(res.changes) > 0) {
+        this.db
+          .prepare(`DELETE FROM kv_state WHERE key LIKE ? ESCAPE '\\'`)
+          .run(`att:${escapeLike(sessionId)}:%`);
+        return true;
+      }
+      return false;
+    });
   }
 
   getRunnerSessions(sessionId: string): Partial<Record<RunnerId, RunnerSessionEntry>> {
