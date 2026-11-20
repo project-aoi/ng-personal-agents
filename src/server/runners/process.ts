@@ -425,7 +425,24 @@ export function summarizeToolInput(input: unknown, maxLen = 500): string | undef
   }
   if (typeof input === 'object' && !Array.isArray(input)) {
     const record = input as Record<string, unknown>;
-    for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'prompt']) {
+    for (const key of [
+      'command',
+      'CommandLine',
+      'file_path',
+      'path',
+      'Path',
+      'AbsolutePath',
+      'TargetFile',
+      'pattern',
+      'Pattern',
+      'query',
+      'Query',
+      'SearchPath',
+      'DirectoryPath',
+      'url',
+      'Url',
+      'prompt',
+    ]) {
       const candidate = record[key];
       if (typeof candidate === 'string' && candidate.trim()) {
         return truncateText(candidate.trim(), maxLen);

@@ -4,12 +4,7 @@ import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  RUNNER_IDS,
-  type RunnerId,
-  type RunnerInfoDto,
-  type SystemPreferencesDto,
-} from '../shared/protocol.js';
+import { type SystemPreferencesDto } from '../shared/protocol.js';
 import { createAttachmentHelpers, createHttpApp } from './app.js';
 import {
   defaultSystemPreferences,
@@ -21,14 +16,11 @@ import {
 } from './config.js';
 import { AppStore } from './db/store.js';
 import { EventBus } from './events/bus.js';
+import { createIMGateway, type CreateIMGatewayOptions } from './im/index.js';
 import type { IMGatewayLike, IMHostServices } from './im/types.js';
 import { acquireDaemonLock, type DaemonLock } from './lockfile.js';
-import type {
-  AgentRunner,
-  RunnerHandle,
-  RunnerRegistryLike,
-  RunnerRuntimeOptions,
-} from './runners/types.js';
+import { createRunnerRegistry } from './runners/index.js';
+import type { RunnerRegistryLike } from './runners/types.js';
 import { TurnCoordinator } from './runtime/coordinator.js';
 import { CronScheduler } from './runtime/cron.js';
 import { assertStartupSecurity, AuthManager } from './security.js';
@@ -40,7 +32,9 @@ const DEDUP_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export interface CreateDaemonOptions extends ConfigOverrides {
   runnerRegistry?: RunnerRegistryLike;
   imGateway?: IMGatewayLike | null;
-  /** Skip loading dynamic `./im/index.js` module when `imGateway` is omitted (useful in isolated core tests). */
+  /** Optional overrides forwarded to the default `createIMGateway(host, imGatewayOptions)` (e.g. test adapters). */
+  imGatewayOptions?: CreateIMGatewayOptions;
+  /** Skip creating the default IM gateway when `imGateway` is omitted (useful in isolated core tests). */
   disableAutoIM?: boolean;
   skipLockfile?: boolean;
   skipSignals?: boolean;
@@ -61,115 +55,6 @@ export interface DaemonInstance {
   app: ReturnType<typeof createHttpApp>;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
-}
-
-function createFallbackRunnerRegistry(): RunnerRegistryLike {
-  const makeStubRunner = (id: RunnerId): AgentRunner => ({
-    id,
-    label: id.toUpperCase(),
-    capabilities: {
-      midTurnSteer: false,
-      toolStreaming: 'coarse',
-      thinkingStreaming: false,
-      usage: 'approx',
-      supportedEfforts: [],
-    },
-    async checkHealth() {
-      return {
-        available: false,
-        authenticated: false,
-        error: 'Runner module not installed',
-        checkedAt: Date.now(),
-      };
-    },
-    async listModels() {
-      return [];
-    },
-    createHandle(): RunnerHandle {
-      return {
-        fingerprint: { runner: id, cwd: process.cwd() },
-        async *runTurn() {
-          return {
-            finalText: '',
-            aborted: false,
-            error: {
-              message: `Runner "${id}" module is not available`,
-              code: 'process_error',
-              recoverable: false,
-            },
-          };
-        },
-        async abort() {},
-        async dispose() {},
-      };
-    },
-  });
-
-  const runners = new Map<RunnerId, AgentRunner>(
-    RUNNER_IDS.map((id) => [id, makeStubRunner(id)]),
-  );
-
-  const infoFor = async (id: RunnerId): Promise<RunnerInfoDto> => {
-    const r = runners.get(id)!;
-    return {
-      id: r.id,
-      label: r.label,
-      capabilities: r.capabilities,
-      health: await r.checkHealth(),
-      models: await r.listModels(),
-    };
-  };
-
-  return {
-    get(id) {
-      return runners.get(id)!;
-    },
-    async listAll() {
-      return Promise.all(RUNNER_IDS.map(infoFor));
-    },
-    async refresh(id) {
-      return infoFor(id);
-    },
-    async disposeAll() {},
-  };
-}
-
-async function loadDefaultRunnerRegistry(
-  options: RunnerRuntimeOptions,
-): Promise<RunnerRegistryLike> {
-  try {
-    const spec: string = new URL('./runners/index.js', import.meta.url).href;
-    const mod = (await import(spec)) as {
-      createRunnerRegistry?: (opts: RunnerRuntimeOptions) => RunnerRegistryLike;
-    };
-    if (typeof mod.createRunnerRegistry === 'function') {
-      return mod.createRunnerRegistry(options);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'ENOENT') {
-      throw err;
-    }
-  }
-  return createFallbackRunnerRegistry();
-}
-
-async function loadDefaultIMGateway(host: IMHostServices): Promise<IMGatewayLike | null> {
-  try {
-    const spec: string = new URL('./im/index.js', import.meta.url).href;
-    const mod = (await import(spec)) as {
-      createIMGateway?: (h: IMHostServices) => IMGatewayLike;
-    };
-    if (typeof mod.createIMGateway === 'function') {
-      return mod.createIMGateway(host);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'ENOENT') {
-      throw err;
-    }
-  }
-  return null;
 }
 
 export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<DaemonInstance> {
@@ -219,8 +104,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   };
 
   const runnerRegistry =
-    opts.runnerRegistry ??
-    (await loadDefaultRunnerRegistry({ runtimeDir: config.runtimeDir }));
+    opts.runnerRegistry ?? createRunnerRegistry({ runtimeDir: config.runtimeDir });
 
   const { saveAttachmentBuffer, resolveAttachmentsByIds } = createAttachmentHelpers(
     config,
@@ -357,7 +241,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   };
 
   if (imGateway === null && !opts.disableAutoIM && opts.imGateway === undefined) {
-    imGateway = await loadDefaultIMGateway(imHost);
+    imGateway = createIMGateway(imHost, opts.imGatewayOptions);
   }
 
   const app = createHttpApp({
@@ -614,7 +498,7 @@ async function runCli(argv: string[]): Promise<void> {
     ).v;
     store.checkpointAndClose();
 
-    const registry = await loadDefaultRunnerRegistry({ runtimeDir: config.runtimeDir });
+    const registry = createRunnerRegistry({ runtimeDir: config.runtimeDir });
     const runners = await registry.listAll({ force: true });
     await registry.disposeAll();
 
@@ -625,11 +509,12 @@ async function runCli(argv: string[]): Promise<void> {
     console.log(`  Lockfile:    ${fs.existsSync(config.lockPath) ? 'present' : 'not locked'}`);
     console.log(`  Runners:`);
     for (const r of runners) {
-      const state = r.health.available
-        ? r.health.authenticated
+      const state =
+        r.health.available && r.health.authenticated
           ? `ready (${r.health.version ?? 'ok'})`
-          : `installed, unauthenticated (${r.health.error ?? 'login required'})`
-        : `unavailable (${r.health.error ?? 'not found'})`;
+          : r.health.version
+            ? `installed, unauthenticated (${r.health.version} — ${r.health.error ?? 'login required'})`
+            : `unavailable (${r.health.error ?? 'not found'})`;
       console.log(`    - ${r.id}: ${state}`);
     }
     return;

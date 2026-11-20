@@ -5,6 +5,7 @@ import {
   createNdjsonSplitter,
   formatAttachmentsForPrompt,
   spawnDetached,
+  summarizeToolInput,
   terminateProcessTree,
 } from '../../src/server/runners/process.js';
 
@@ -131,5 +132,14 @@ describe('runners/process helpers', () => {
     ]);
     expect(out).toContain('Check this screenshot');
     expect(out).toContain('- [image] shot.png: /tmp/shot.png');
+  });
+
+  it('summarizeToolInput extracts both snake_case and AGY PascalCase tool parameters', () => {
+    expect(summarizeToolInput({ command: 'rg foo src/' })).toBe('rg foo src/');
+    expect(summarizeToolInput({ CommandLine: 'ls -la' })).toBe('ls -la');
+    expect(summarizeToolInput({ Path: '/tmp/transcript.md' })).toBe('/tmp/transcript.md');
+    expect(summarizeToolInput({ AbsolutePath: '/tmp/notes.md' })).toBe('/tmp/notes.md');
+    expect(summarizeToolInput({ Query: 'NGPA-CANARY' })).toBe('NGPA-CANARY');
+    expect(summarizeToolInput({})).toBeUndefined();
   });
 });
