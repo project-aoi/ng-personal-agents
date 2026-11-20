@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type SystemPreferencesDto } from '../shared/protocol.js';
+import { AgentsMdManager } from './agents-md/manager.js';
 import { createAttachmentHelpers, createHttpApp } from './app.js';
 import {
   defaultSystemPreferences,
@@ -48,6 +49,7 @@ export interface DaemonInstance {
   auth: AuthManager;
   bus: EventBus;
   transcripts: TranscriptManager;
+  agentsMd: AgentsMdManager;
   coordinator: TurnCoordinator;
   cron: CronScheduler;
   runnerRegistry: RunnerRegistryLike;
@@ -78,6 +80,8 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   const store = new AppStore(config.dbPath);
   const bus = new EventBus();
   const transcripts = new TranscriptManager(store, config.transcriptsDir);
+  const agentsMd = new AgentsMdManager(config.agentsMdPath);
+  agentsMd.ensureFile();
 
   const getPreferences = (): SystemPreferencesDto => {
     const defaults = defaultSystemPreferences(config);
@@ -118,6 +122,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     store,
     bus,
     transcripts,
+    agentsMd,
     runnerRegistry,
     getIMGateway: () => imGateway,
     getPreferences,
@@ -233,7 +238,13 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
       });
       return { messageId: res.message.id, action: res.action };
     },
-    interruptSession: (sessionId) => coordinator.interruptSession(sessionId),
+    interruptSession: async (sessionId) => (await coordinator.interruptSession(sessionId)).interrupted,
+    getAgentsMd: () => agentsMd.read(),
+    updateAgentsMd: (content) => {
+      const updated = agentsMd.write(content);
+      bus.publish({ type: 'agents_md_updated', agentsMd: updated });
+      return updated;
+    },
     outbox: store.outbox,
     publishEvent: (event) => {
       bus.publish(event);
@@ -250,6 +261,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     auth,
     bus,
     transcripts,
+    agentsMd,
     coordinator,
     cron,
     runnerRegistry,
@@ -401,6 +413,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     auth,
     bus,
     transcripts,
+    agentsMd,
     coordinator,
     cron,
     runnerRegistry,

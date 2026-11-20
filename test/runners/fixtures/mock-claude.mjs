@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 
@@ -51,6 +52,7 @@ const sessionId = resumeId || 'claude-sess-001';
 
 const rl = readline.createInterface({ input: process.stdin });
 let initialHandled = false;
+let multiSteerMode = false;
 let steeredMessages = [];
 let resolveSteer = null;
 
@@ -62,25 +64,257 @@ rl.on('line', (line) => {
 
   if (!initialHandled) {
     initialHandled = true;
+    multiSteerMode = String(content).includes('[MULTI_STEER_TEXT]');
     void handleInitialPrompt(String(content));
     return;
   }
 
   steeredMessages.push(String(content));
   // Echo replayed user message (--replay-user-messages)
-  emit({
-    type: 'user',
-    session_id: sessionId,
-    uuid: `user-steer-${steeredMessages.length}`,
-    message: { role: 'user', content },
-  });
+  if (!multiSteerMode) {
+    emit({
+      type: 'user',
+      isReplay: true,
+      session_id: sessionId,
+      uuid: `user-steer-${steeredMessages.length}`,
+      message: { role: 'user', content },
+    });
+  }
   if (resolveSteer) {
-    resolveSteer(String(content));
+    const fn = resolveSteer;
     resolveSteer = null;
+    fn(String(content));
   }
 });
 
 async function handleInitialPrompt(prompt) {
+  if (prompt.includes('[PIPE_HANG]')) {
+    const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+      detached: true,
+      stdio: ['ignore', 1, 2],
+    });
+    record({ kind: 'pipe_grandchild', pid: grand.pid });
+    grand.unref();
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+    emit({
+      type: 'user',
+      isReplay: true,
+      session_id: sessionId,
+      message: { role: 'user', content: prompt },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'Pipe hang ok' },
+      },
+    });
+    emit({
+      type: 'result',
+      session_id: sessionId,
+      subtype: 'success',
+      is_error: false,
+      result: 'Pipe hang ok',
+    });
+    process.exit(0);
+  }
+
+  if (prompt.includes('[EXIT_143]')) {
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+    process.exit(143);
+  }
+
+  if (prompt.includes('[ABORT_ERROR_RESULT]')) {
+    let sigintCount = 0;
+    process.on('SIGINT', () => {
+      sigintCount += 1;
+      record({ kind: 'sigint', count: sigintCount });
+      if (sigintCount === 1) {
+        emit({
+          type: 'result',
+          session_id: sessionId,
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: '',
+        });
+        setTimeout(() => process.exit(0), 40);
+      }
+    });
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+    emit({
+      type: 'user',
+      isReplay: true,
+      session_id: sessionId,
+      message: { role: 'user', content: prompt },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_abort', name: 'Bash', input: { command: 'sleep 20' } },
+      },
+    });
+    setInterval(() => {}, 10_000);
+    return;
+  }
+
+  if (prompt.includes('[MULTI_STEER_TEXT]')) {
+    let stdinClosed = false;
+    rl.once('close', () => {
+      stdinClosed = true;
+      record({ kind: 'stdin_eof' });
+    });
+
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+    emit({
+      type: 'user',
+      isReplay: true,
+      session_id: sessionId,
+      message: { role: 'user', content: prompt },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'First answer' },
+      },
+    });
+
+    // Wait briefly for steer #1 to arrive during text streaming BEFORE emitting RESULT #1.
+    if (steeredMessages.length < 1) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        resolveSteer = (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        };
+      });
+    }
+
+    // Emit RESULT #1 while steer #1 has NOT been replayed yet (written=2, replayed=1) -> stdin MUST stay open!
+    emit({
+      type: 'result',
+      session_id: sessionId,
+      subtype: 'success',
+      is_error: false,
+      result: 'First answer',
+      duration_ms: 300,
+      num_turns: 1,
+      total_cost_usd: 0.01,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_read_input_tokens: 20,
+        cache_creation_input_tokens: 5,
+      },
+    });
+
+    // Yield a short tick to prove runner did NOT close stdin after RESULT #1.
+    await new Promise((r) => setTimeout(r, 30));
+    record({ kind: 'after_result_1', stdinClosed });
+
+    // Sub-turn 2: replay steer #1, start a tool, and wait for steer #2 while stdin is STILL open!
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+    emit({
+      type: 'user',
+      isReplay: true,
+      session_id: sessionId,
+      message: { role: 'user', content: steeredMessages[0] ?? '' },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'toolu_steer_1', name: 'Bash', input: { command: 'sleep 2' } },
+      },
+    });
+
+    if (steeredMessages.length < 2) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2_000);
+        resolveSteer = (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        };
+      });
+    }
+
+    emit({
+      type: 'user',
+      session_id: sessionId,
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_steer_1', content: 'done' }],
+      },
+    });
+    if (steeredMessages.length >= 2) {
+      emit({
+        type: 'user',
+        isReplay: true,
+        session_id: sessionId,
+        message: { role: 'user', content: steeredMessages[1] },
+      });
+    }
+
+    const secondText = `Steered answer: ${steeredMessages.join(' + ')}`;
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+    });
+    emit({
+      type: 'stream_event',
+      session_id: sessionId,
+      event: {
+        type: 'content_block_delta',
+        index: 1,
+        delta: { type: 'text_delta', text: secondText },
+      },
+    });
+    emit({
+      type: 'result',
+      session_id: sessionId,
+      subtype: 'success',
+      is_error: false,
+      result: secondText,
+      duration_ms: 450,
+      num_turns: 2,
+      total_cost_usd: 0.025,
+      usage: {
+        input_tokens: 150,
+        output_tokens: 80,
+        cache_read_input_tokens: 40,
+        cache_creation_input_tokens: 10,
+      },
+    });
+
+    // Exit only after stdin EOF (proving endStdin() fired once replayedUserMessages >= writtenUserMessages).
+    if (stdinClosed) {
+      process.exit(0);
+    }
+    rl.once('close', () => process.exit(0));
+    setTimeout(() => process.exit(2), 3_000);
+    return;
+  }
+
   if (prompt.includes('[HANG]')) {
     emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
     // Stay alive until SIGINT/SIGTERM
@@ -122,6 +356,12 @@ async function handleInitialPrompt(prompt) {
   }
 
   emit({ type: 'system', subtype: 'init', session_id: sessionId, model });
+  emit({
+    type: 'user',
+    isReplay: true,
+    session_id: sessionId,
+    message: { role: 'user', content: prompt },
+  });
   emit({
     type: 'system',
     subtype: 'api_retry',

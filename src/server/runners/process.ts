@@ -49,6 +49,11 @@ export class AsyncQueue<T> {
     }
   }
 
+  drain(): T[] {
+    if (this.items.length === 0) return [];
+    return this.items.splice(0, this.items.length);
+  }
+
   next(): Promise<IteratorResult<T>> {
     if (this.items.length > 0) {
       return Promise.resolve({ done: false, value: this.items.shift()! });
@@ -239,6 +244,73 @@ export function terminateProcessTree(
     killTimer.unref();
     timers.push(killTimer);
   });
+}
+
+export interface ExitPipeDrainGuardOptions {
+  /** Grace window after `exit` before forcibly destroying stdio pipes & finalizing. Default: 400ms. */
+  graceMs?: number;
+  onFinalize: (code: number | null, signal: NodeJS.Signals | null) => void;
+}
+
+/**
+ * Guards child-process stream consumers against orphaned grandchildren inheriting
+ * stdout/stderr file descriptors (which prevent Node's `close` event from firing
+ * even after the direct child has already emitted `exit`).
+ */
+export function attachProcessExitGuard(
+  child: ChildProcessWithoutNullStreams,
+  options: ExitPipeDrainGuardOptions,
+): () => void {
+  const graceMs = options.graceMs ?? 400;
+  let finalized = false;
+  let exitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const finalize = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (finalized) return;
+    finalized = true;
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    options.onFinalize(code, signal);
+  };
+
+  const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+    finalize(code, signal);
+  };
+
+  const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (finalized || exitTimer) return;
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      if (finalized) return;
+      try {
+        child.stdout.destroy();
+      } catch {
+        // ignore stream destroy errors
+      }
+      try {
+        child.stderr.destroy();
+      } catch {
+        // ignore stream destroy errors
+      }
+      finalize(code, signal);
+    }, graceMs);
+    exitTimer.unref();
+  };
+
+  child.once('close', onClose);
+  child.once('exit', onExit);
+
+  return () => {
+    finalized = true;
+    if (exitTimer) {
+      clearTimeout(exitTimer);
+      exitTimer = null;
+    }
+    child.off('close', onClose);
+    child.off('exit', onExit);
+  };
 }
 
 export interface ExecCommandResult {
@@ -466,7 +538,8 @@ export function formatAttachmentsForPrompt(
     const kind = att.isImage ? 'image' : 'file';
     return `- [${kind}] ${att.name}: ${att.path}`;
   });
-  return `${prompt}\n\nAttached files (local paths on disk; inspect with your file-reading tool if relevant):\n${lines.join('\n')}`;
+  const header = `Attached files (local paths on disk; inspect with your file-reading tool if relevant):\n${lines.join('\n')}`;
+  return prompt.trim() ? `${prompt}\n\n${header}` : header;
 }
 
 export interface CachedCatalogOptions<T> {

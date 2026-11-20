@@ -330,6 +330,118 @@ describe('CodexRunner & AppServerHandle (mock app-server)', () => {
     // Direct cache parser check
     expect(parseCodexModelsCacheFiles([path.join(codexHome, 'models_cache.json')])).toHaveLength(2);
   });
+
+  it('waits for turn/started before sending singleflight turn/interrupt so warm app-server survives pre-turn/started aborts', async () => {
+    const runner = new CodexRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { codex: MOCK_APP_SERVER },
+    });
+    const handle = runner.createHandle('codex-pre-started');
+
+    try {
+      const ac = new AbortController();
+      let triggered = false;
+      const { events, result } = await collectTurn(
+        handle.runTurn(
+          { prompt: '[DELAY_TURN_STARTED]', cwd: tmpDir, addDirs: [] },
+          ac.signal,
+        ),
+        (event) => {
+          if (!triggered && event.type === 'init') {
+            triggered = true;
+            // Fire abort right after `init` (which is BEFORE `turn/started` arrives 120ms later!)
+            setTimeout(() => {
+              ac.abort();
+              void handle.abort();
+            }, 25);
+          }
+        },
+      );
+
+      expect(triggered).toBe(true);
+      expect(result.aborted).toBe(true);
+      expect(result.error).toBeUndefined();
+      // Warm process MUST stay alive instead of getting killed by `-32600 expected active turn id`!
+      expect(handle.isAlive?.()).toBe(true);
+
+      const rpcMsgs = readRpcLog(recordFile)
+        .filter((l) => l.kind === 'rpc_in')
+        .map((l) => l.msg as { method?: string });
+      expect(rpcMsgs.filter((m) => m.method === 'turn/interrupt')).toHaveLength(1);
+      // Any open tool that started before interrupt gets closed cleanly
+      const starts = events.filter((e) => e.type === 'tool_start').map((e) => e.toolUseId);
+      const ends = events.filter((e) => e.type === 'tool_end').map((e) => e.toolUseId);
+      for (const id of starts) {
+        expect(ends).toContain(id);
+      }
+    } finally {
+      await runner.disposeAll();
+    }
+  });
+
+  it('synthesizes tool_end for open tools on turn/completed, drains stale notifications before next turn, and refreshes dynamic systemPrompt on warm handles', async () => {
+    const runner = new CodexRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { codex: MOCK_APP_SERVER },
+    });
+    const handle = runner.createHandle('codex-tools-prompt');
+
+    try {
+      // Turn 1: completes while cmd-unclosed is still running, then emits a delayed item/completed 25ms later
+      const t1 = await collectTurn(
+        handle.runTurn(
+          {
+            prompt: '[EARLY_COMPLETE_OPEN_TOOL]',
+            systemPrompt: 'Rules version 1',
+            cwd: tmpDir,
+            addDirs: [],
+          },
+          new AbortController().signal,
+        ),
+      );
+      expect(t1.result.error).toBeUndefined();
+      expect(t1.result.finalText).toBe('Early complete text');
+      expect(
+        t1.events.some((e) => e.type === 'tool_start' && e.toolUseId === 'cmd-unclosed'),
+      ).toBe(true);
+      expect(
+        t1.events.some((e) => e.type === 'tool_end' && e.toolUseId === 'cmd-unclosed'),
+      ).toBe(true);
+
+      // Let delayed item/completed arrive into the idle handle's notification queue
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Turn 2: updated systemPrompt on SAME warm handle -> updates instructionsFile + thread/resume, drains stale notifications, stays warm (spawns === 1)
+      const t2 = await collectTurn(
+        handle.runTurn(
+          {
+            prompt: 'Follow-up turn',
+            systemPrompt: 'Rules version 2 (updated AGENTS.md)',
+            providerSessionId: t1.result.providerSessionId,
+            cwd: tmpDir,
+            addDirs: [],
+          },
+          new AbortController().signal,
+        ),
+      );
+      expect(t2.result.error).toBeUndefined();
+      expect(
+        t2.events.some((e) => e.type === 'tool_end' && e.toolUseId === 'cmd-unclosed'),
+      ).toBe(false);
+
+      const instrFile = path.join(tmpDir, 'codex-instructions.md');
+      expect(fs.readFileSync(instrFile, 'utf8')).toBe('Rules version 2 (updated AGENTS.md)');
+
+      const logs = readRpcLog(recordFile);
+      expect(logs.filter((l) => l.kind === 'spawn')).toHaveLength(1);
+      const rpcMsgs = logs
+        .filter((l) => l.kind === 'rpc_in')
+        .map((l) => l.msg as { method?: string; params?: Record<string, unknown> });
+      expect(rpcMsgs.filter((m) => m.method === 'thread/resume')).toHaveLength(1);
+    } finally {
+      await runner.disposeAll();
+    }
+  });
 });
 
 describe('TraexRunner (100% happyclaw fidelity via mock app-server & fixtures)', () => {
@@ -638,5 +750,57 @@ describe('TraexRunner (100% happyclaw fidelity via mock app-server & fixtures)',
       hasOpenAiApiKey: false,
       userId: 'user-1234567890',
     });
+  });
+
+  it('refreshes TraeX developerInstructions via thread/resume when systemPrompt changes on warm handle', async () => {
+    const runner = new TraexRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { traex: MOCK_APP_SERVER },
+    });
+    const handle = runner.createHandle('traex-prompt-refresh');
+
+    try {
+      const t1 = await collectTurn(
+        handle.runTurn(
+          {
+            prompt: 'Turn 1 [NO_DELTA]',
+            systemPrompt: 'TraeX rules v1',
+            cwd: tmpDir,
+            addDirs: [],
+            model: 'c_seed_2_1',
+            modelProvider: 'seed',
+          },
+          new AbortController().signal,
+        ),
+      );
+      expect(t1.result.error).toBeUndefined();
+
+      const t2 = await collectTurn(
+        handle.runTurn(
+          {
+            prompt: 'Turn 2 [NO_DELTA]',
+            systemPrompt: 'TraeX rules v2',
+            providerSessionId: t1.result.providerSessionId,
+            cwd: tmpDir,
+            addDirs: [],
+            model: 'c_seed_2_1',
+            modelProvider: 'seed',
+          },
+          new AbortController().signal,
+        ),
+      );
+      expect(t2.result.error).toBeUndefined();
+
+      const logs = readRpcLog(recordFile);
+      expect(logs.filter((l) => l.kind === 'spawn')).toHaveLength(1);
+      const resumes = logs
+        .filter((l) => l.kind === 'rpc_in')
+        .map((l) => l.msg as { method?: string; params?: Record<string, unknown> })
+        .filter((m) => m.method === 'thread/resume');
+      expect(resumes).toHaveLength(1);
+      expect(resumes[0]?.params?.developerInstructions).toBe('TraeX rules v2');
+    } finally {
+      await runner.disposeAll();
+    }
   });
 });

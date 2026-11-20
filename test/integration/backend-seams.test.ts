@@ -231,7 +231,13 @@ async function createRealSeamDaemon(opts: {
       });
       return { messageId: res.message.id, action: res.action };
     },
-    interruptSession: (sid) => daemon.coordinator.interruptSession(sid),
+    interruptSession: async (sid) => (await daemon.coordinator.interruptSession(sid)).interrupted,
+    getAgentsMd: () => daemon.agentsMd.read(),
+    updateAgentsMd: (content) => {
+      const updated = daemon.agentsMd.write(content);
+      daemon.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
+      return updated;
+    },
     outbox: daemon.store.outbox,
     publishEvent: (ev) => {
       daemon.bus.publish(ev);

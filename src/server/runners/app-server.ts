@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -392,6 +392,11 @@ export class AppServerHandle implements RunnerHandle {
   private notifications = new AsyncQueue<AppNotification>();
   private threadId: string | null = null;
   private activeTurnId: string | null = null;
+  private inFlightTurnSetup = false;
+  private turnStartedId: string | null = null;
+  private turnStartedWaiters: Array<(turnId: string | null) => void> = [];
+  private abortPromise: Promise<void> | null = null;
+  private lastSystemPromptHash: string | null = null;
   private lastUsageByTurn = new Map<string, TurnUsage>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private abortEscalationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -438,6 +443,33 @@ export class AppServerHandle implements RunnerHandle {
     }
   }
 
+  private resolveTurnStartedWaiters(turnId: string | null): void {
+    if (this.turnStartedWaiters.length === 0) return;
+    const waiters = this.turnStartedWaiters.splice(0, this.turnStartedWaiters.length);
+    for (const resolve of waiters) {
+      resolve(turnId);
+    }
+  }
+
+  private waitForTurnStarted(timeoutMs: number): Promise<string | null> {
+    if (this.turnStartedId) return Promise.resolve(this.turnStartedId);
+    if (!this.inFlightTurnSetup && !this.activeTurnId) return Promise.resolve(null);
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      const finish = (id: string | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.turnStartedWaiters.indexOf(finish);
+        if (idx >= 0) this.turnStartedWaiters.splice(idx, 1);
+        resolve(id);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      timer.unref();
+      this.turnStartedWaiters.push(finish);
+    });
+  }
+
   private failAll(error: Error): void {
     for (const req of this.pending.values()) {
       if (req.timer) clearTimeout(req.timer);
@@ -448,7 +480,11 @@ export class AppServerHandle implements RunnerHandle {
     this.child = null;
     this.initialized = false;
     this.activeTurnId = null;
+    this.inFlightTurnSetup = false;
+    this.turnStartedId = null;
+    this.lastSystemPromptHash = null;
     this.threadId = null;
+    this.resolveTurnStartedWaiters(null);
   }
 
   private async closeProcess(): Promise<void> {
@@ -458,7 +494,11 @@ export class AppServerHandle implements RunnerHandle {
     this.child = null;
     this.initialized = false;
     this.activeTurnId = null;
+    this.inFlightTurnSetup = false;
+    this.turnStartedId = null;
+    this.lastSystemPromptHash = null;
     this.threadId = null;
+    this.resolveTurnStartedWaiters(null);
 
     for (const req of this.pending.values()) {
       if (req.timer) clearTimeout(req.timer);
@@ -644,6 +684,16 @@ export class AppServerHandle implements RunnerHandle {
     }
 
     if (typeof message.method === 'string') {
+      if (message.method === 'turn/started') {
+        const p = isObject(message.params) ? message.params : {};
+        const turnObj = isObject(p.turn) ? p.turn : undefined;
+        const startedTid = asString(turnObj?.id) ?? asString(p.turnId);
+        const notifThreadId = asString(p.threadId);
+        if (startedTid && (!notifThreadId || !this.threadId || notifThreadId === this.threadId)) {
+          this.turnStartedId = startedTid;
+          this.resolveTurnStartedWaiters(startedTid);
+        }
+      }
       this.notifications.push({
         method: message.method,
         params: message.params,
@@ -726,12 +776,37 @@ export class AppServerHandle implements RunnerHandle {
     }
   }
 
-  async abort(): Promise<void> {
+  abort(): Promise<void> {
     this.aborted = true;
-    const threadId = this.threadId;
-    const turnId = this.activeTurnId;
+    if (this.abortPromise) return this.abortPromise;
+    const p = this.performAbort().finally(() => {
+      if (this.abortPromise === p) {
+        this.abortPromise = null;
+      }
+    });
+    this.abortPromise = p;
+    return p;
+  }
+
+  private async performAbort(): Promise<void> {
+    if (!this.child || isProcessExited(this.child)) return;
+
+    // Empirically on codex 0.167+: `turn/start` returns `turn.id` 20-46ms BEFORE `turn/started`
+    // arrives; calling `turn/interrupt` before `turn/started` fails with `-32600 expected active turn id`.
+    if (!this.turnStartedId && (this.inFlightTurnSetup || this.activeTurnId)) {
+      await this.waitForTurnStarted(800);
+    }
 
     if (!this.child || isProcessExited(this.child)) return;
+
+    const threadId = this.threadId;
+    const turnId = this.turnStartedId ?? this.activeTurnId;
+
+    if (!turnId && !this.inFlightTurnSetup) {
+      // Turn already finished or aborted before turn/start — warm process is clean and idle.
+      return;
+    }
+
     if (!this.initialized || !threadId || !turnId) {
       await this.closeProcess();
       return;
@@ -742,7 +817,7 @@ export class AppServerHandle implements RunnerHandle {
     this.clearAbortEscalation();
     this.abortEscalationTimer = setTimeout(() => {
       this.abortEscalationTimer = null;
-      if (this.activeTurnId === turnId) {
+      if (this.activeTurnId === turnId || this.turnStartedId === turnId) {
         void this.closeProcess();
       }
     }, timeoutMs);
@@ -750,7 +825,25 @@ export class AppServerHandle implements RunnerHandle {
 
     try {
       await this.request('turn/interrupt', { threadId, turnId }, timeoutMs);
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/expected active turn id/i.test(msg) && this.child && !isProcessExited(this.child)) {
+        await new Promise((r) => setTimeout(r, 60));
+        const retryThreadId = this.threadId;
+        const retryTurnId = this.turnStartedId ?? this.activeTurnId;
+        if (this.initialized && retryThreadId && retryTurnId) {
+          try {
+            await this.request(
+              'turn/interrupt',
+              { threadId: retryThreadId, turnId: retryTurnId },
+              timeoutMs,
+            );
+            return;
+          } catch {
+            // Fall through to hard escalation below.
+          }
+        }
+      }
       // Escalate immediately if turn/interrupt itself failed or timed out.
       await this.closeProcess();
     }
@@ -807,12 +900,32 @@ export class AppServerHandle implements RunnerHandle {
     let finalText = '';
     let turnUsage: TurnUsage | undefined;
     let fatalError: TurnResult['error'] | undefined;
+    const openToolIds = new Set<string>();
+    const nextPromptHash = createHash('sha256')
+      .update(input.systemPrompt ?? '', 'utf8')
+      .digest('hex');
+
+    this.abortPromise = null;
+    this.turnStartedId = null;
+    this.inFlightTurnSetup = true;
 
     try {
       await this.ensureServer(input.cwd);
+      if (this.aborted || signal.aborted) {
+        return {
+          finalText: '',
+          providerSessionId: this.threadId ?? input.providerSessionId,
+          aborted: true,
+        };
+      }
 
       const resumeTarget = input.providerSessionId;
-      if (!resumeTarget || resumeTarget !== this.threadId) {
+      const systemPromptChanged =
+        input.systemPrompt !== undefined &&
+        this.lastSystemPromptHash !== null &&
+        this.lastSystemPromptHash !== nextPromptHash;
+
+      if (!resumeTarget || resumeTarget !== this.threadId || systemPromptChanged) {
         const threadParams = this.buildThreadParams(input);
         try {
           const result = resumeTarget
@@ -831,11 +944,13 @@ export class AppServerHandle implements RunnerHandle {
             throw new Error(`${this.preset.label} app-server did not return a thread id`);
           }
           this.threadId = resolvedId;
+          this.lastSystemPromptHash = nextPromptHash;
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           const classified = classifyAppServerError(message);
           if (resumeTarget && classified.code === 'session_resume_failed') {
             this.threadId = null;
+            this.lastSystemPromptHash = null;
           }
           fatalError = {
             message,
@@ -853,12 +968,25 @@ export class AppServerHandle implements RunnerHandle {
         }
       }
 
+      if (this.aborted || signal.aborted) {
+        return {
+          finalText: '',
+          providerSessionId: this.threadId ?? input.providerSessionId,
+          aborted: true,
+        };
+      }
+
       const activeThreadId = this.threadId!;
       yield {
         type: 'init',
         providerSessionId: activeThreadId,
         ...(input.model ? { model: input.model } : {}),
       };
+
+      // Discard any late notifications (e.g. delayed `item/completed`) from a prior turn
+      // before starting a new turn on the same warm app-server process.
+      this.notifications.drain();
+      this.turnStartedId = null;
 
       const startResult = await this.request(
         'turn/start',
@@ -880,6 +1008,7 @@ export class AppServerHandle implements RunnerHandle {
         throw new Error(`${this.preset.label} app-server did not return a turn id`);
       }
       this.activeTurnId = turnId;
+      this.inFlightTurnSetup = false;
 
       const streamedTextItemIds = new Set<string>();
       const streamedReasoningItemIds = new Set<string>();
@@ -948,7 +1077,12 @@ export class AppServerHandle implements RunnerHandle {
           const item = isObject(params.item) ? params.item : undefined;
           if (!item) continue;
           const event = mapToolStartFromItem(item);
-          if (event) yield event;
+          if (event) {
+            if (event.type === 'tool_start') {
+              openToolIds.add(event.toolUseId);
+            }
+            yield event;
+          }
           continue;
         }
 
@@ -989,7 +1123,12 @@ export class AppServerHandle implements RunnerHandle {
             if (planEvent) yield planEvent;
           } else {
             const endEvent = mapToolEndFromItem(item);
-            if (endEvent) yield endEvent;
+            if (endEvent) {
+              if (endEvent.type === 'tool_end') {
+                openToolIds.delete(endEvent.toolUseId);
+              }
+              yield endEvent;
+            }
           }
           continue;
         }
@@ -1057,6 +1196,13 @@ export class AppServerHandle implements RunnerHandle {
         }
       }
 
+      // Synthesize `tool_end` for any open tools left unclosed when `turn/completed`
+      // arrives early (e.g. during Codex `turn/steer` or `turn/interrupt`).
+      for (const toolUseId of openToolIds) {
+        yield { type: 'tool_end', toolUseId };
+      }
+      openToolIds.clear();
+
       const finalUsage = turnUsage ?? this.lastUsageByTurn.get(turnId);
       if (finalUsage) {
         yield { type: 'usage', ...finalUsage };
@@ -1071,6 +1217,11 @@ export class AppServerHandle implements RunnerHandle {
         ...(fatalError && !wasAborted ? { error: fatalError } : {}),
       };
     } catch (err) {
+      for (const toolUseId of openToolIds) {
+        yield { type: 'tool_end', toolUseId };
+      }
+      openToolIds.clear();
+
       const wasAborted = this.aborted || signal.aborted;
       if (wasAborted) {
         return {
@@ -1098,7 +1249,13 @@ export class AppServerHandle implements RunnerHandle {
     } finally {
       signal.removeEventListener('abort', onSignalAbort);
       this.clearAbortEscalation();
+      if (this.activeTurnId) {
+        this.lastUsageByTurn.delete(this.activeTurnId);
+      }
       this.activeTurnId = null;
+      this.inFlightTurnSetup = false;
+      this.turnStartedId = null;
+      this.resolveTurnStartedWaiters(null);
       if (this.isAlive()) {
         this.scheduleIdleReaper();
       }

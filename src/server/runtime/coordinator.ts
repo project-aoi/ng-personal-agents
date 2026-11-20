@@ -14,6 +14,8 @@ import type {
   TurnTrace,
   TurnUsage,
 } from '../../shared/protocol.js';
+import type { AgentsMdManager } from '../agents-md/manager.js';
+import { AgentsMdManager as DefaultAgentsMdManager } from '../agents-md/manager.js';
 import type { DaemonConfig } from '../config.js';
 import type { AppStore, MessageRow, SessionRow } from '../db/store.js';
 import { mapMessageRow } from '../db/store.js';
@@ -51,6 +53,11 @@ export interface SubmitMessageResult {
   message: MessageDto;
 }
 
+export interface InterruptSessionResult {
+  interrupted: boolean;
+  cancelledQueuedCount: number;
+}
+
 interface SteeredPromptEntry {
   seq: number;
   messageId: string;
@@ -78,6 +85,8 @@ interface ActiveTurnState {
   usage?: TurnUsage;
   abortController: AbortController;
   handle: RunnerHandle | null;
+  finishing: boolean;
+  agentsMdHash?: string;
   disposeHandleAfterTurn: boolean;
   skipDrainAfterTurn: boolean;
   userMessages: MessageRow[];
@@ -123,13 +132,6 @@ function buildExpectedFingerprint(
     modelProvider: effectiveModelProvider ?? session.model_provider ?? undefined,
     backendVariant: session.backend_variant ?? undefined,
   };
-}
-
-function formatPromptWithAttachments(prompt: string, attachments?: AttachmentMeta[]): string {
-  if (!attachments || attachments.length === 0) return prompt;
-  const lines = attachments.map((att) => `- ${att.name} (${att.mimeType}): ${att.path}`);
-  const header = `[Attached files]\n${lines.join('\n')}`;
-  return prompt.trim() ? `${prompt}\n\n${header}` : header;
 }
 
 function parseStoredReplyTarget(raw: string | null): OutboundTarget | undefined {
@@ -219,6 +221,7 @@ export interface TurnCoordinatorDeps {
   store: AppStore;
   bus: EventBus;
   transcripts: TranscriptManager;
+  agentsMd?: AgentsMdManager;
   runnerRegistry: RunnerRegistryLike;
   getIMGateway: () => IMGatewayLike | null;
   getPreferences: () => SystemPreferencesDto;
@@ -231,10 +234,12 @@ export class TurnCoordinator {
   private readonly suppressDrainSessions = new Set<string>();
   private readonly deletingSessions = new Set<string>();
   private readonly semaphore: DynamicSemaphore;
+  private readonly agentsMd: AgentsMdManager;
   private shuttingDown = false;
 
   constructor(private readonly deps: TurnCoordinatorDeps) {
     this.semaphore = new DynamicSemaphore(() => deps.getPreferences().maxConcurrentTurns);
+    this.agentsMd = deps.agentsMd ?? new DefaultAgentsMdManager(deps.config.agentsMdPath);
   }
 
   getActiveTurnCount(): number {
@@ -361,35 +366,54 @@ export class TurnCoordinator {
       runner.capabilities.midTurnSteer &&
       active.handle !== null &&
       typeof active.handle.steer === 'function' &&
+      !active.finishing &&
       !active.abortController.signal.aborted;
 
     if (canAttemptSteer && active.handle?.steer) {
       try {
-        const steerPrompt = formatPromptWithAttachments(input.content, input.attachments);
-        const steerRes = await active.handle.steer(steerPrompt, input.attachments);
+        // Pass raw content + attachments (each runner formats attachments once natively).
+        const steerRes = await active.handle.steer(input.content, input.attachments);
         if (steerRes.accepted) {
-          const updatedRow =
-            this.deps.store.updateMessage(row.id, {
-              turnId: active.turnId,
-              status: 'steered',
-            }) ?? row;
-          active.userMessages.push(updatedRow);
-          active.steeredPrompts.push({
-            seq: updatedRow.seq,
-            messageId: updatedRow.id,
-            prompt: steerPrompt,
-            attachments: input.attachments,
+          // Guard against steer-vs-turn-completion race: verify this exact turn is still actively executing.
+          const stillActive =
+            this.activeTurns.get(input.sessionId) === active &&
+            !active.finishing &&
+            !active.abortController.signal.aborted;
+          if (stillActive) {
+            const updatedRow =
+              this.deps.store.updateMessage(row.id, {
+                turnId: active.turnId,
+                status: 'steered',
+              }) ?? row;
+            active.userMessages.push(updatedRow);
+            active.steeredPrompts.push({
+              seq: updatedRow.seq,
+              messageId: updatedRow.id,
+              prompt: input.content,
+              attachments: input.attachments,
+            });
+            const updatedDto = mapMessageRow(updatedRow);
+            this.deps.bus.publish({
+              type: 'message_updated',
+              sessionId: input.sessionId,
+              message: updatedDto,
+            });
+            return { action: 'steered', message: updatedDto };
+          }
+          // Turn completed while steer() was in flight — keep message queued and trigger FIFO drain.
+          queueMicrotask(() => {
+            this.drainNextQueuedTurn(input.sessionId);
           });
-          const updatedDto = mapMessageRow(updatedRow);
-          this.deps.bus.publish({
-            type: 'message_updated',
-            sessionId: input.sessionId,
-            message: updatedDto,
-          });
-          return { action: 'steered', message: updatedDto };
+          return { action: 'queued', message: createdDto };
         }
       } catch {
         // Fall through to SQLite FIFO queue if steer rejects.
+      }
+      // If active turn finished while steer was rejecting/throwing, ensure queued message drains.
+      if (!this.activeTurns.has(input.sessionId)) {
+        queueMicrotask(() => {
+          this.drainNextQueuedTurn(input.sessionId);
+        });
       }
     }
 
@@ -430,9 +454,38 @@ export class TurnCoordinator {
     }
   }
 
-  async interruptSession(sessionId: string): Promise<boolean> {
+  async interruptSession(
+    sessionId: string,
+    opts?: { cancelQueued?: boolean; waitForSettleMs?: number },
+  ): Promise<InterruptSessionResult> {
+    const cancelQueued = opts?.cancelQueued ?? true;
     const active = this.activeTurns.get(sessionId);
-    if (!active) return false;
+
+    let cancelledQueuedCount = 0;
+    if (cancelQueued) {
+      if (active) {
+        active.skipDrainAfterTurn = true;
+      }
+      const cancelledRows = this.deps.store.cancelQueuedMessages(sessionId);
+      cancelledQueuedCount = cancelledRows.length;
+      for (const row of cancelledRows) {
+        this.deps.bus.publish({
+          type: 'message_updated',
+          sessionId,
+          message: mapMessageRow(row),
+        });
+      }
+    }
+
+    if (!active) {
+      if (cancelledQueuedCount > 0) {
+        this.emitSessionUpsert(sessionId);
+      }
+      return {
+        interrupted: cancelledQueuedCount > 0,
+        cancelledQueuedCount,
+      };
+    }
 
     active.status = 'Interrupting…';
     this.deps.bus.publish({
@@ -450,7 +503,34 @@ export class TurnCoordinator {
         // ignore abort errors
       }
     }
-    return true;
+
+    if (opts?.waitForSettleMs && opts.waitForSettleMs > 0) {
+      await Promise.race([
+        active.donePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, opts.waitForSettleMs)),
+      ]);
+    }
+
+    return { interrupted: true, cancelledQueuedCount };
+  }
+
+  cancelQueuedMessage(
+    sessionId: string,
+    messageId: string,
+  ):
+    | { ok: true; message: MessageDto }
+    | { ok: false; reason: 'not_found' | 'not_queued' } {
+    const res = this.deps.store.cancelQueuedMessage(sessionId, messageId);
+    if (res.status !== 'cancelled') {
+      return { ok: false, reason: res.status };
+    }
+    const dto = mapMessageRow(res.row);
+    this.deps.bus.publish({
+      type: 'message_updated',
+      sessionId,
+      message: dto,
+    });
+    return { ok: true, message: dto };
   }
 
   /**
@@ -488,7 +568,7 @@ export class TurnCoordinator {
       const active = this.activeTurns.get(sessionId);
       if (active) {
         active.skipDrainAfterTurn = true;
-        await this.interruptSession(sessionId);
+        await this.interruptSession(sessionId, { cancelQueued: false });
         await Promise.race([
           active.donePromise,
           new Promise<void>((resolve) => setTimeout(resolve, 5000)),
@@ -512,7 +592,7 @@ export class TurnCoordinator {
 
     const activeList = [...this.activeTurns.values()];
     await Promise.allSettled(
-      activeList.map((active) => this.interruptSession(active.sessionId)),
+      activeList.map((active) => this.interruptSession(active.sessionId, { cancelQueued: false })),
     );
     await Promise.race([
       Promise.allSettled(activeList.map((active) => active.donePromise)),
@@ -608,6 +688,7 @@ export class TurnCoordinator {
       tools: [],
       abortController: new AbortController(),
       handle: null,
+      finishing: false,
       disposeHandleAfterTurn: false,
       skipDrainAfterTurn: false,
       userMessages: [...userRows],
@@ -686,7 +767,24 @@ export class TurnCoordinator {
     let finalStatus: 'done' | 'interrupted' | 'error' = 'done';
     let finalError: string | undefined;
     let sessionCwd = '';
+    let preTurnGlobalAgentsHash: string | null = null;
     const sessionAttachmentsDir = this.getSessionAttachmentsDir(active.sessionId);
+
+    const publishAgentsMdIfChanged = (): void => {
+      if (preTurnGlobalAgentsHash === null) return;
+      try {
+        const afterDoc = this.agentsMd.read();
+        if (afterDoc.hash !== preTurnGlobalAgentsHash) {
+          preTurnGlobalAgentsHash = afterDoc.hash;
+          this.deps.bus.publish({
+            type: 'agents_md_updated',
+            agentsMd: afterDoc,
+          });
+        }
+      } catch {
+        // non-fatal
+      }
+    };
 
     try {
       await this.semaphore.acquire(active.abortController.signal);
@@ -742,12 +840,15 @@ export class TurnCoordinator {
       }
 
       // Build initial combined prompt & attachments from coalesced user messages.
+      // Pass raw prompt text + attachments; each runner formats attachments natively once.
       const combinedAttachments: AttachmentMeta[] = [];
       const basePrompts: string[] = [];
       for (const u of active.userMessages) {
         const atts = parseStoredAttachments(u.attachments_json);
         combinedAttachments.push(...atts);
-        basePrompts.push(formatPromptWithAttachments(u.content, atts));
+        if (u.content.trim()) {
+          basePrompts.push(u.content);
+        }
       }
       const basePromptText = basePrompts.join('\n\n');
 
@@ -779,8 +880,36 @@ export class TurnCoordinator {
       active.status = 'Thinking…';
       active.observer?.onStart(this.buildProgressSnapshot(active));
 
-      const addDirs = [this.deps.config.transcriptsDir, sessionAttachmentsDir];
-      const staticSystemPrompt = this.deps.transcripts.getStaticSystemPromptHint();
+      const addDirs = [
+        this.deps.config.transcriptsDir,
+        this.deps.config.agentsDir,
+        sessionAttachmentsDir,
+      ];
+      const agentsSection = this.agentsMd.buildSystemPromptSection({
+        runner: session.runner,
+        cwd: session.cwd,
+      });
+      preTurnGlobalAgentsHash = agentsSection.globalHash;
+      active.agentsMdHash = agentsSection.effectiveHash;
+
+      const combinedSystemPrompt = [
+        this.deps.transcripts.getStaticSystemPromptHint(),
+        agentsSection.text,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      let agentsUpdatePrefix = '';
+      if (
+        runnerEntry?.sessionId &&
+        runnerEntry.agentsMdHash &&
+        runnerEntry.agentsMdHash !== agentsSection.effectiveHash
+      ) {
+        agentsUpdatePrefix = this.agentsMd.buildMidSessionUpdateNotice({
+          runner: session.runner,
+          cwd: session.cwd,
+        });
+      }
 
       let providerSessionId = runnerEntry?.sessionId;
       let turnResult: TurnResult | null = null;
@@ -792,10 +921,13 @@ export class TurnCoordinator {
         // Include any steered prompts if this is a recoverable retry (attempt === 1).
         const promptParts: string[] = [];
         if (bridgePrefix) promptParts.push(bridgePrefix);
-        promptParts.push(basePromptText);
+        if (attempt === 0 && agentsUpdatePrefix) promptParts.push(agentsUpdatePrefix);
+        if (basePromptText) promptParts.push(basePromptText);
         if (attempt > 0 && active.steeredPrompts.length > 0) {
           for (const sp of active.steeredPrompts) {
-            promptParts.push(sp.prompt);
+            if (sp.prompt.trim()) {
+              promptParts.push(sp.prompt);
+            }
           }
         }
         const effectiveAttachments: AttachmentMeta[] = [...combinedAttachments];
@@ -807,7 +939,7 @@ export class TurnCoordinator {
 
         const turnInput: TurnInput = {
           prompt: promptParts.join('\n\n'),
-          systemPrompt: staticSystemPrompt,
+          systemPrompt: combinedSystemPrompt,
           providerSessionId,
           cwd: session.cwd,
           addDirs,
@@ -829,6 +961,7 @@ export class TurnCoordinator {
             turnResult.error.code === 'context_overflow');
 
         if (!isRecoverableResetError) {
+          active.finishing = true;
           break;
         }
 
@@ -849,6 +982,8 @@ export class TurnCoordinator {
         });
         active.observer?.onProgress(this.buildProgressSnapshot(active));
       }
+
+      active.finishing = true;
 
       if (!turnResult) {
         finalStatus = 'error';
@@ -909,7 +1044,7 @@ export class TurnCoordinator {
         });
         const assistantDto = mapMessageRow(assistantRow);
 
-        // Save native provider session + latest message seq for cross-runner bridge accuracy.
+        // Save native provider session + latest message seq + agentsMdHash for cross-runner bridge & rule sync.
         // Handle silent runner session resets (e.g. AGY `sessionReset: true`) & resume failures cleanly.
         if (turnResult?.sessionReset) {
           if (
@@ -920,6 +1055,7 @@ export class TurnCoordinator {
             this.deps.store.setRunnerSession(active.sessionId, active.runner, {
               sessionId: turnResult.providerSessionId,
               lastMsgSeq: stillExists.context_reset_seq,
+              agentsMdHash: active.agentsMdHash,
             });
           } else {
             this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
@@ -933,6 +1069,7 @@ export class TurnCoordinator {
             this.deps.store.setRunnerSession(active.sessionId, active.runner, {
               sessionId: resultingProviderId,
               lastMsgSeq: assistantRow.seq,
+              agentsMdHash: active.agentsMdHash,
             });
           }
         }
@@ -945,6 +1082,9 @@ export class TurnCoordinator {
         // Append newly finalized turns (user + steered + assistant) to Markdown transcript.
         this.deps.transcripts.flushSessionMessages(active.sessionId);
 
+        // Broadcast SSE `agents_md_updated` if the agent edited global AGENTS.md during this turn.
+        publishAgentsMdIfChanged();
+
         this.deps.bus.publish({
           type: 'turn_completed',
           sessionId: active.sessionId,
@@ -954,6 +1094,7 @@ export class TurnCoordinator {
           error: finalError,
         });
       } else {
+        publishAgentsMdIfChanged();
         this.deps.bus.publish({
           type: 'turn_completed',
           sessionId: active.sessionId,
@@ -962,6 +1103,8 @@ export class TurnCoordinator {
         });
       }
     } catch (err) {
+      active.finishing = true;
+      publishAgentsMdIfChanged();
       const errMsg = err instanceof Error ? err.message : String(err);
       const isAbort = active.abortController.signal.aborted;
       finalStatus = isAbort ? 'interrupted' : 'error';
@@ -1022,6 +1165,7 @@ export class TurnCoordinator {
         });
       }
     } finally {
+      active.finishing = true;
       if (active.observer) {
         try {
           await active.observer.onComplete({
@@ -1094,6 +1238,7 @@ export class TurnCoordinator {
           this.deps.store.setRunnerSession(active.sessionId, active.runner, {
             sessionId: event.providerSessionId,
             lastMsgSeq: resetLastSeq,
+            agentsMdHash: active.agentsMdHash ?? existing?.agentsMdHash,
           });
         }
         break;

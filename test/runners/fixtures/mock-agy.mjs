@@ -87,6 +87,107 @@ if (prompt.includes('[STALL_ONCE]')) {
   }
 }
 
+if (
+  prompt.includes('[STEER_BEFORE_INIT]') &&
+  !prompt.includes('[Steering update from user]')
+) {
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    process.exit(1);
+  });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+if (prompt.includes('[WAIT_SOFT_STEER]')) {
+  const convId = requestedConv || 'agy-conv-steer-1';
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: convId,
+        status: 'ERROR',
+        error: 'interrupted',
+        finished_reason: 'interrupted',
+        duration_seconds: 0.4,
+        num_turns: 1,
+        usage: {
+          input_tokens: 100,
+          output_tokens: 10,
+          thinking_tokens: 0,
+          cache_read_tokens: 5,
+          total_tokens: 110,
+        },
+      },
+    });
+    process.exit(1);
+  });
+  emit({ event: 'init', init: { conversation_id: convId, model: 'gemini-4-neon-high' } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'agent_response',
+      text_delta: 'Step 1 partial',
+    },
+  });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 2,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_info: {
+        id: 'agy-tool-1',
+        name: 'run_command',
+        parameters: { CommandLine: 'sleep 20' },
+      },
+    },
+  });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+if (prompt.includes('[OPEN_TOOL_HANG]')) {
+  const convId = requestedConv || 'agy-conv-open-tool';
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: convId,
+        status: 'ERROR',
+        error: 'interrupted',
+        finished_reason: 'interrupted',
+        duration_seconds: 0.2,
+        num_turns: 1,
+      },
+    });
+    process.exit(1);
+  });
+  emit({ event: 'init', init: { conversation_id: convId, model: 'gemini-4-neon-high' } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_info: {
+        id: 'agy-open-tool',
+        name: 'run_command',
+        parameters: { CommandLine: 'sleep 30' },
+      },
+    },
+  });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
 if (prompt.includes('[HANG]')) {
   emit({ event: 'init', init: { conversation_id: 'agy-conv-hang', model: 'gemini-4-neon-high' } });
   setInterval(() => {}, 10_000);
@@ -148,6 +249,42 @@ if (prompt.includes('[RESULT_ONLY]')) {
         thinking_tokens: 0,
         cache_read_tokens: 10,
         total_tokens: 62,
+      },
+    },
+  });
+  process.exit(0);
+}
+
+if (
+  prompt.includes('Previous turn was interrupted by a steering update') ||
+  prompt.includes('[Steering update from user]')
+) {
+  const steeredLine = prompt.split('\n').filter((l) => l.trim()).at(-1) || 'steered';
+  const replyText = `Steered AGY reply: ${steeredLine}`;
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 1,
+      state: 'DONE',
+      step_type: 'agent_response',
+      text_delta: replyText,
+    },
+  });
+  emit({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: replyText,
+      duration_seconds: 0.6,
+      num_turns: 2,
+      usage: {
+        input_tokens: 120,
+        output_tokens: 20,
+        thinking_tokens: 5,
+        cache_read_tokens: 15,
+        total_tokens: 140,
       },
     },
   });

@@ -38,9 +38,13 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Resp: `SessionHistoryResponse` (`{ session, messages, hasMore, activeTurn, queuedMessages, eventSeq }`, `messages` ordered ascending by `seq`)
 - `POST /api/sessions/:id/messages`
   - Body: `{ content: string, clientId?: string, attachmentIds?: string[], mode?: 'auto' | 'steer' | 'queue' }`
-  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
+  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/agents ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
+- `DELETE /api/sessions/:id/messages/:messageId`
+  - Cancels a single `status === 'queued'` user message (`status = 'interrupted'`, broadcasts `message_updated`); returns `409` if not `'queued'`, `404` if missing.
+  - Resp: `{ ok: true, message: MessageDto }`
 - `POST /api/sessions/:id/interrupt`
-  - Resp: `{ ok: true, interrupted: boolean }`
+  - Body (optional): `{ cancelQueued?: boolean }` (default `true`; cancels all queued messages in addition to interrupting the active turn, awaiting fast settlement up to 1200ms)
+  - Resp: `{ ok: true, interrupted: boolean, cancelledQueuedCount: number, session: SessionDto, activeTurn: ActiveTurnSnapshot | null }`
 - `POST /api/sessions/:id/attachments`
   - `multipart/form-data` with field `file` (or multiple `files`, 50MB max per file)
   - Resp: `{ attachments: AttachmentMeta[] }`
@@ -61,6 +65,13 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Resp: `{ entries: TranscriptEntryDto[], transcriptsDir: string }`
 - `GET /api/transcripts/:sessionId`
   - Resp: `{ transcript: TranscriptDetailDto }`
+
+## 6b. Persistent Global Rules (`AGENTS.md`)
+- `GET /api/agents-md`
+  - Resp: `{ agentsMd: AgentsMdDto }` (`{ path, content, hash, sizeBytes, updatedAt }`)
+- `PUT /api/agents-md`
+  - Body: `{ content: string }` (max 256 KB UTF-8, atomic write, broadcasts SSE `agents_md_updated`)
+  - Resp: `{ agentsMd: AgentsMdDto }`
 
 ## 7. IM Channels, Pairing, Bindings & Outbox
 - `GET /api/im/channels` → `{ channels: ChannelStatusDto[] }`

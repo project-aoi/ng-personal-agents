@@ -294,4 +294,112 @@ describe('AgyCliRunner (mock CLI)', () => {
       { id: 'GPT-OSS 120B (Medium)', label: 'GPT-OSS 120B (Medium)' },
     ]);
   });
+
+  it('exposes midTurnSteer: true and executes Native Soft-Steer preserving conversation_id, separating partial text, synthesizing tool_end, and summing usage', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+    expect(runner.capabilities.midTurnSteer).toBe(true);
+
+    const handle = runner.createHandle('agy-soft-steer');
+    let steered = false;
+    const { events, result } = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: 'Long running task [WAIT_SOFT_STEER]',
+          systemPrompt: 'Static hint',
+          cwd: tmpDir,
+          addDirs: [],
+        },
+        new AbortController().signal,
+      ),
+      async (event) => {
+        if (!steered && event.type === 'tool_start' && event.toolUseId === 'agy-tool-1') {
+          steered = true;
+          const steerRes = await handle.steer!('Switch to plan B');
+          expect(steerRes).toEqual({ accepted: true });
+        }
+      },
+    );
+
+    expect(steered).toBe(true);
+    expect(result.aborted).toBe(false);
+    expect(result.error).toBeUndefined();
+    expect(result.providerSessionId).toBe('agy-conv-steer-1');
+    expect(result.finalText).toBe('Step 1 partial\n\nSteered AGY reply: Switch to plan B');
+
+    const deltaConcat = events
+      .filter((e): e is Extract<StreamEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    expect(deltaConcat).toBe(result.finalText);
+
+    // Open tool from interrupted attempt #1 received synthetic tool_end
+    expect(events.some((e) => e.type === 'tool_end' && e.toolUseId === 'agy-tool-1')).toBe(true);
+    expect(
+      events.some((e) => e.type === 'status' && e.phase === 'info' && e.message.includes('steering')),
+    ).toBe(true);
+
+    // Summed usage across interrupted attempt #1 and steered attempt #2
+    expect(result.usage).toEqual({
+      inputTokens: 220,
+      outputTokens: 30,
+      cacheReadTokens: 20,
+      cacheCreationTokens: 0,
+      thinkingTokens: 5,
+      durationMs: 1000,
+    });
+
+    // Attempt 2 resumed `--conversation agy-conv-steer-1`
+    const recs = readRecords(recordFile) as Array<{ args: string[]; promptPreview: string }>;
+    expect(recs).toHaveLength(2);
+    expect(recs[1]!.args).toEqual(
+      expect.arrayContaining(['--conversation', 'agy-conv-steer-1']),
+    );
+    expect(recs[1]!.promptPreview).toContain('Previous turn was interrupted by a steering update');
+
+    // After turn finishes, steer returns accepted: false cleanly
+    expect((await handle.steer!('too late')).accepted).toBe(false);
+  });
+
+  it('handles Soft-Steer before init emits conversation_id and synthesizes tool_end on user abort', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+
+    // 1. Steer before init arrives -> combines original prompt + steering update on a fresh attempt
+    const h1 = runner.createHandle('agy-steer-pre-init');
+    const turnPromise = collectTurn(
+      h1.runTurn(
+        { prompt: 'Original pre-init [STEER_BEFORE_INIT]', cwd: tmpDir, addDirs: [] },
+        new AbortController().signal,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const steerRes = await h1.steer!('Follow updated goal');
+    expect(steerRes).toEqual({ accepted: true });
+    const r1 = await turnPromise;
+    expect(r1.result.aborted).toBe(false);
+    expect(r1.result.error).toBeUndefined();
+    expect(r1.result.finalText).toBe('Steered AGY reply: Follow updated goal');
+
+    // 2. User abort mid-tool synthesizes tool_end cleanly with zero error
+    const h2 = runner.createHandle('agy-open-tool-abort');
+    const ac = new AbortController();
+    const r2 = await collectTurn(
+      h2.runTurn({ prompt: '[OPEN_TOOL_HANG]', cwd: tmpDir, addDirs: [] }, ac.signal),
+      (event) => {
+        if (event.type === 'tool_start' && event.toolUseId === 'agy-open-tool') {
+          ac.abort();
+        }
+      },
+    );
+    expect(r2.result.aborted).toBe(true);
+    expect(r2.result.error).toBeUndefined();
+    expect(
+      r2.events.some((e) => e.type === 'tool_end' && e.toolUseId === 'agy-open-tool'),
+    ).toBe(true);
+  });
 });

@@ -105,6 +105,7 @@ export function formatHelpText(): string {
     '  /bind <id-or-title>        Bind this chat to an existing session',
     '  /unbind                    Unbind this chat from its current session',
     '  /mention [on|off]          Toggle group @mention requirement',
+    '  /agents [show|add|clear]   View or update global cross-agent AGENTS.md rules',
     '  /pair <code>               Pair an unauthorized chat using an owner code',
   ].join('\n');
 }
