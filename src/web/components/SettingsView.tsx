@@ -10,6 +10,7 @@ import type {
   SessionDto,
   SystemPreferencesDto,
 } from '../../shared/protocol';
+import type { SystemPreferencesPatch } from '../api/client';
 import type { WechatQrState } from '../state/reducer';
 import type { ThemePreference } from '../utils/theme';
 import { SettingsChannels } from './SettingsChannels';
@@ -37,7 +38,7 @@ export interface SettingsViewProps {
   onRefreshChannels: () => Promise<void>;
   onRefreshPairing: () => Promise<void>;
   onSetWechatQr: (qr: WechatQrState) => void;
-  onSavePreferences: (patch: Partial<SystemPreferencesDto>) => Promise<SystemPreferencesDto>;
+  onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
   onLogout: () => Promise<void>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }

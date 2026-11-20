@@ -399,4 +399,263 @@ describe('WebUI pure state reducer & SSE overlap-dedup', () => {
     expect(steps[0]?.inputSummary).toBe('foo.ts');
     expect(steps[0]?.durationMs).toBe(20);
   });
+
+  it('replays in-flight SSE deltas and turn_completed that arrived while GET /messages hydration was pending', () => {
+    let state = createInitialState();
+    const sessA = makeSession({ id: 'sess_a', isRunning: true, activeTurnId: 'turn_a' });
+    const sessB = makeSession({ id: 'sess_b', isRunning: true, activeTurnId: 'turn_b' });
+    state = appReducer(state, { type: 'SESSIONS_LOADED', sessions: [sessA, sessB] });
+
+    // Background SSE events arrive for sess_a (seq 101 & 102) BEFORE GET /messages (captured at seq 100) resolves!
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 101,
+        timestamp: 5010,
+        event: {
+          type: 'turn_delta',
+          sessionId: 'sess_a',
+          turnId: 'turn_a',
+          textDelta: ' world!',
+        },
+      },
+    });
+    const finalMsg = makeMessage({
+      id: 'msg_final_a',
+      sessionId: 'sess_a',
+      seq: 20,
+      role: 'assistant',
+      status: 'done',
+      content: 'Hello world!',
+      createdAt: 5020,
+    });
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 102,
+        timestamp: 5020,
+        event: {
+          type: 'turn_completed',
+          sessionId: 'sess_a',
+          turnId: 'turn_a',
+          status: 'done',
+          message: finalMsg,
+        },
+      },
+    });
+
+    // Now the stale REST hydration captured at eventSeq = 100 arrives!
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 'sess_a',
+      data: {
+        session: sessA,
+        messages: [makeMessage({ id: 'u_a', sessionId: 'sess_a', seq: 19, content: 'hi' })],
+        hasMore: false,
+        activeTurn: makeTurn({
+          turnId: 'turn_a',
+          sessionId: 'sess_a',
+          partialText: 'Hello',
+          eventSeq: 100,
+        }),
+        queuedMessages: [],
+        eventSeq: 100,
+      },
+    });
+
+    // Must NOT revert to frozen activeTurn — seq 101 & 102 were replayed cleanly!
+    expect(state.histories['sess_a']?.activeTurn).toBeNull();
+    expect(state.sessions['sess_a']?.isRunning).toBe(false);
+    expect(state.histories['sess_a']?.messages.map((m) => m.id)).toEqual(['u_a', 'msg_final_a']);
+
+    // Also test mid-stream delta replay (turn still running on sess_b)
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 105,
+        timestamp: 5050,
+        event: {
+          type: 'turn_delta',
+          sessionId: 'sess_b',
+          turnId: 'turn_b',
+          textDelta: ' streamed chunk',
+        },
+      },
+    });
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 'sess_b',
+      data: {
+        session: sessB,
+        messages: [makeMessage({ id: 'u_b', sessionId: 'sess_b', seq: 1, content: 'go' })],
+        hasMore: false,
+        activeTurn: makeTurn({
+          turnId: 'turn_b',
+          sessionId: 'sess_b',
+          partialText: 'Prefix',
+          eventSeq: 104,
+        }),
+        queuedMessages: [],
+        eventSeq: 104,
+      },
+    });
+    expect(state.histories['sess_b']?.activeTurn?.partialText).toBe('Prefix streamed chunk');
+    expect(state.histories['sess_b']?.activeTurn?.status).toBe('Writing…');
+  });
+
+  it('resets lastEventSeq and cached hydratedEventSeq watermarks on daemon restart (new serverEpoch)', () => {
+    let state = createInitialState();
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 500,
+        timestamp: 1000,
+        event: {
+          type: 'hello',
+          serverEpoch: 'epoch_old',
+          latestSeq: 500,
+          runningSessionIds: [],
+          channels: [],
+          authRequired: false,
+        },
+      },
+    });
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 'sess_1',
+      data: {
+        session: makeSession({ id: 'sess_1' }),
+        messages: [],
+        hasMore: false,
+        activeTurn: null,
+        queuedMessages: [],
+        eventSeq: 500,
+      },
+    });
+    expect(state.lastEventSeq).toBe(500);
+    expect(state.histories['sess_1']?.hydratedEventSeq).toBe(500);
+
+    // Daemon restarts with low event sequence in a brand-new epoch
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 3,
+        timestamp: 9000,
+        event: {
+          type: 'hello',
+          serverEpoch: 'epoch_new',
+          latestSeq: 3,
+          runningSessionIds: [],
+          channels: [],
+          authRequired: false,
+        },
+      },
+    });
+    expect(state.serverEpoch).toBe('epoch_new');
+    expect(state.lastEventSeq).toBe(3);
+    expect(state.resyncNeeded).toBe(true);
+    expect(state.histories['sess_1']?.hydratedEventSeq).toBe(0);
+
+    // Subsequent low-seq live turn in new epoch is NOT dropped!
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 4,
+        timestamp: 9010,
+        event: {
+          type: 'turn_started',
+          sessionId: 'sess_1',
+          turn: makeTurn({ turnId: 'turn_new', eventSeq: 4, partialText: '' }),
+        },
+      },
+    });
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 5,
+        timestamp: 9020,
+        event: {
+          type: 'turn_delta',
+          sessionId: 'sess_1',
+          turnId: 'turn_new',
+          textDelta: 'Fresh output',
+        },
+      },
+    });
+    expect(state.histories['sess_1']?.activeTurn?.partialText).toBe('Fresh output');
+  });
+
+  it('prevents stale replayed queued message_created from regressing promoted messages and preserves active/archived partitions', () => {
+    let state = createInitialState();
+    const active = makeSession({ id: 's_active', archived: false });
+    const archived = makeSession({ id: 's_arch', archived: true });
+
+    state = appReducer(state, { type: 'SESSIONS_LOADED', sessions: [active], archived: false });
+    state = appReducer(state, { type: 'SESSIONS_LOADED', sessions: [archived], archived: true });
+    expect(Object.keys(state.sessions).sort()).toEqual(['s_active', 's_arch']);
+
+    const runningMsg = makeMessage({ id: 'm1', sessionId: 's_active', seq: 10, status: 'running' });
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 's_active',
+      data: {
+        session: active,
+        messages: [runningMsg],
+        hasMore: false,
+        activeTurn: null,
+        queuedMessages: [],
+        eventSeq: 20,
+      },
+    });
+
+    // Stale queued message_created at seq 15 <= watermark 20 must NOT regress m1 back to queued!
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 15,
+        timestamp: 1000,
+        event: {
+          type: 'message_created',
+          sessionId: 's_active',
+          message: { ...runningMsg, status: 'queued' },
+        },
+      },
+    });
+    expect(state.histories['s_active']?.queuedMessages).toHaveLength(0);
+    expect(state.histories['s_active']?.messages[0]?.status).toBe('running');
+
+    // Command output persists across hydration and clears when a new turn starts
+    state = appReducer(state, {
+      type: 'COMMAND_OUTPUT_SET',
+      sessionId: 's_active',
+      output: { id: 'cmd_1', command: '/status', reply: 'State: idle', createdAt: 2000 },
+    });
+    state = appReducer(state, {
+      type: 'HISTORY_HYDRATED',
+      sessionId: 's_active',
+      data: {
+        session: active,
+        messages: [runningMsg],
+        hasMore: false,
+        activeTurn: null,
+        queuedMessages: [],
+        eventSeq: 21,
+      },
+    });
+    expect(state.histories['s_active']?.commandOutput?.reply).toBe('State: idle');
+
+    state = appReducer(state, {
+      type: 'LIVE_EVENT',
+      envelope: {
+        seq: 22,
+        timestamp: 2100,
+        event: {
+          type: 'turn_started',
+          sessionId: 's_active',
+          turn: makeTurn({ sessionId: 's_active', turnId: 't2', eventSeq: 22 }),
+        },
+      },
+    });
+    expect(state.histories['s_active']?.commandOutput).toBeNull();
+  });
 });

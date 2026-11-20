@@ -1,6 +1,6 @@
 // Settings Tab 3: System, Cron Scheduled Prompts, Outbox Inspector, Diagnostics, Theme & Logout.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Clock,
@@ -23,7 +23,7 @@ import type {
   SystemPreferencesDto,
   SystemStatusDto,
 } from '../../shared/protocol';
-import { api } from '../api/client';
+import { api, type BindingRecordDto, type SystemPreferencesPatch } from '../api/client';
 import { formatBytes, formatDateTime, formatUptime } from '../utils/format';
 import type { ThemePreference } from '../utils/theme';
 import { FolderPicker } from './FolderPicker';
@@ -35,7 +35,7 @@ export interface SettingsSystemProps {
   authRequired: boolean;
   themePref: ThemePreference;
   onThemeChange: (pref: ThemePreference) => void;
-  onSavePreferences: (patch: Partial<SystemPreferencesDto>) => Promise<SystemPreferencesDto>;
+  onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
   onLogout: () => Promise<void>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
@@ -56,6 +56,7 @@ export function SettingsSystem({
 
   const [status, setStatus] = useState<SystemStatusDto | null>(null);
   const [cronJobs, setCronJobs] = useState<CronJobDto[]>([]);
+  const [bindings, setBindings] = useState<BindingRecordDto[]>([]);
   const [outbox, setOutbox] = useState<OutboxRecordDto[]>([]);
   const [outboxFilter, setOutboxFilter] = useState<'failed' | 'pending' | 'all'>('failed');
   const [loadingAux, setLoadingAux] = useState(false);
@@ -70,6 +71,12 @@ export function SettingsSystem({
     prompt: '',
     notifyBindingKey: '',
   });
+
+  const sessionMap = useMemo(() => {
+    const map = new Map<string, SessionDto>();
+    for (const s of sessions) map.set(s.id, s);
+    return map;
+  }, [sessions]);
 
   useEffect(() => {
     if (!preferences) return;
@@ -86,17 +93,19 @@ export function SettingsSystem({
   const loadAll = useCallback(async () => {
     setLoadingAux(true);
     try {
-      const [sys, cronRes, outboxRes] = await Promise.all([
+      const [sys, cronRes, outboxRes, bindRes] = await Promise.all([
         api.getSystemStatus(),
         api.listCronJobs(),
         api.listImOutbox({
           status: outboxFilter === 'all' ? undefined : outboxFilter,
           limit: 50,
         }),
+        api.listImBindings().catch(() => ({ bindings: [] as BindingRecordDto[] })),
       ]);
       setStatus(sys);
       setCronJobs(cronRes.jobs);
       setOutbox(outboxRes.records);
+      setBindings(bindRes.bindings);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载系统信息失败', 'err');
     } finally {
@@ -113,7 +122,7 @@ export function SettingsSystem({
     try {
       await onSavePreferences({
         defaultCwd: defaultCwd.trim() || undefined,
-        maxConcurrentTurns: Math.max(1, Math.min(16, Number(maxConcurrent) || 4)),
+        maxConcurrentTurns: Math.max(1, Math.min(32, Math.round(Number(maxConcurrent) || 4))),
       });
       onToast('系统参数已保存', 'ok');
     } catch (err) {
@@ -277,11 +286,11 @@ export function SettingsSystem({
               className="input mono"
               type="number"
               min={1}
-              max={16}
+              max={32}
               value={maxConcurrent}
               onChange={(e) => setMaxConcurrent(Number(e.target.value))}
             />
-            <span className="field-hint">允许同时运行的 CLI 会话上限（推荐 2～6）。</span>
+            <span className="field-hint">允许同时运行的 CLI 会话上限（1～32，推荐 2～6）。</span>
           </div>
         </div>
       </section>
@@ -336,7 +345,9 @@ export function SettingsSystem({
                   className="select"
                   value={cronForm.sessionId}
                   onChange={(e) => setCronForm((f) => ({ ...f, sessionId: e.target.value }))}
+                  disabled={sessions.length === 0}
                 >
+                  {sessions.length === 0 && <option value="">请先新建会话</option>}
                   {sessions.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.title}
@@ -380,10 +391,20 @@ export function SettingsSystem({
                 <label className="field-label">通知 IM 绑定键（可选）</label>
                 <input
                   className="input mono"
+                  list="cron-binding-keys"
                   value={cronForm.notifyBindingKey}
                   onChange={(e) => setCronForm((f) => ({ ...f, notifyBindingKey: e.target.value }))}
                   placeholder="留空仅记录在会话中"
                 />
+                {bindings.length > 0 && (
+                  <datalist id="cron-binding-keys">
+                    {bindings.map((b) => (
+                      <option key={b.bindingKey} value={b.bindingKey}>
+                        {b.chatName ? `${b.channel}: ${b.chatName}` : b.bindingKey}
+                      </option>
+                    ))}
+                  </datalist>
+                )}
               </div>
             </div>
 
@@ -415,13 +436,21 @@ export function SettingsSystem({
         )}
 
         {cronJobs.length === 0 ? (
-          <div className="field-hint">暂无定时触发任务。</div>
+          <div className="empty-inline-box">
+            <span>还没有定时任务。可以安排每日代码库巡检、工作日报总结，并自动推送到飞书 / Telegram / 微信。</span>
+            {!cronOpen && (
+              <button type="button" className="btn xs" onClick={() => setCronOpen(true)}>
+                <Plus size={12} />
+                <span>新建第一个任务</span>
+              </button>
+            )}
+          </div>
         ) : (
           <div className="data-table-wrap">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>任务</th>
+                  <th>任务与会话</th>
                   <th>规则</th>
                   <th>下次 / 上次</th>
                   <th>启用</th>
@@ -429,59 +458,76 @@ export function SettingsSystem({
                 </tr>
               </thead>
               <tbody>
-                {cronJobs.map((job) => (
-                  <tr key={job.id}>
-                    <td>
-                      <div style={{ fontWeight: 550 }}>{job.name}</div>
-                      <div className="subtle truncate" style={{ maxWidth: 260 }}>
-                        {job.prompt}
-                      </div>
-                    </td>
-                    <td>
-                      <span className="badge neutral mono">{job.scheduleExpr}</span>
-                    </td>
-                    <td className="subtle tabular" style={{ fontSize: 11 }}>
-                      <div>下次：{job.nextRunAt ? formatDateTime(job.nextRunAt) : '—'}</div>
-                      {job.lastRunAt && (
-                        <div>
-                          上次：{formatDateTime(job.lastRunAt)}{' '}
-                          {job.lastStatus && `(${job.lastStatus})`}
+                {cronJobs.map((job) => {
+                  const sess = sessionMap.get(job.sessionId);
+                  return (
+                    <tr key={job.id}>
+                      <td>
+                        <div className="row-gap" style={{ gap: 6 }}>
+                          <span style={{ fontWeight: 550 }}>{job.name}</span>
+                          {sess && <span className="badge neutral">{sess.title}</span>}
+                          {job.notifyBindingKey && (
+                            <span className="badge neutral mono" title={`通知目标：${job.notifyBindingKey}`}>
+                              {job.notifyBindingKey}
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={job.enabled}
-                        className="switch"
-                        onClick={() => void handleToggleCron(job)}
-                      >
-                        <span className="switch-thumb" />
-                      </button>
-                    </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        className="icon-btn sm"
-                        onClick={() => void handleRunCron(job.id)}
-                        title="立即运行一次"
-                        aria-label="立即运行"
-                      >
-                        <Play size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn sm danger"
-                        onClick={() => void handleDeleteCron(job.id)}
-                        title="删除任务"
-                        aria-label="删除任务"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                        <div className="subtle truncate" style={{ maxWidth: 280 }}>
+                          {job.prompt}
+                        </div>
+                        {job.lastError && (
+                          <div style={{ color: 'var(--crimson)', fontSize: 11, marginTop: 2 }}>
+                            {job.lastError}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <span className="badge neutral mono">{job.scheduleExpr}</span>
+                      </td>
+                      <td className="subtle tabular" style={{ fontSize: 11 }}>
+                        <div>下次：{job.nextRunAt ? formatDateTime(job.nextRunAt) : '—'}</div>
+                        {job.lastRunAt && (
+                          <div>
+                            上次：{formatDateTime(job.lastRunAt)}{' '}
+                            {job.lastStatus && `(${job.lastStatus})`}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={job.enabled}
+                          aria-label={`启用任务 ${job.name}`}
+                          className="switch"
+                          onClick={() => void handleToggleCron(job)}
+                        >
+                          <span className="switch-thumb" />
+                        </button>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          className="icon-btn sm"
+                          onClick={() => void handleRunCron(job.id)}
+                          title="立即运行一次"
+                          aria-label="立即运行"
+                        >
+                          <Play size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn sm danger"
+                          onClick={() => void handleDeleteCron(job.id)}
+                          title="删除任务"
+                          aria-label="删除任务"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -524,7 +570,13 @@ export function SettingsSystem({
         </div>
 
         {outbox.length === 0 ? (
-          <div className="field-hint">当前筛选下没有出站队列记录。</div>
+          <div className="empty-inline-box">
+            <span>
+              {outboxFilter === 'failed'
+                ? '没有投递失败的 IM 出站记录，所有回复送达正常。'
+                : '当前筛选下没有出站队列记录。'}
+            </span>
+          </div>
         ) : (
           <div className="data-table-wrap">
             <table className="data-table">
@@ -537,47 +589,54 @@ export function SettingsSystem({
                 </tr>
               </thead>
               <tbody>
-                {outbox.map((rec) => (
-                  <tr key={rec.id}>
-                    <td>
-                      <ChannelBadge channel={rec.channel} compact />
-                      <div className="mono subtle" style={{ fontSize: 10.5, marginTop: 3 }}>
-                        {rec.targetKey}
-                      </div>
-                    </td>
-                    <td>
-                      <span
-                        className={`badge ${rec.status === 'failed' ? 'err' : rec.status === 'sent' ? 'ok' : 'warn'}`}
-                      >
-                        {rec.status} ({rec.attempts})
-                      </span>
-                    </td>
-                    <td style={{ maxWidth: 320 }}>
-                      {rec.preview && <div className="truncate">{rec.preview}</div>}
-                      {rec.lastError && (
-                        <div style={{ color: 'var(--crimson)', fontSize: 11 }}>{rec.lastError}</div>
-                      )}
-                    </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        className="icon-btn sm"
-                        onClick={() => void handleRetryOutbox(rec.id)}
-                        title="重试投递"
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn sm danger"
-                        onClick={() => void handleDeleteOutbox(rec.id)}
-                        title="删除记录"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {outbox.map((rec) => {
+                  const canRetry = rec.status === 'failed' || rec.status === 'pending';
+                  return (
+                    <tr key={rec.id}>
+                      <td>
+                        <ChannelBadge channel={rec.channel} compact />
+                        <div className="mono subtle" style={{ fontSize: 10.5, marginTop: 3 }}>
+                          {rec.targetKey}
+                        </div>
+                      </td>
+                      <td>
+                        <span
+                          className={`badge ${rec.status === 'failed' ? 'err' : rec.status === 'sent' ? 'ok' : 'warn'}`}
+                        >
+                          {rec.status} ({rec.attempts})
+                        </span>
+                      </td>
+                      <td style={{ maxWidth: 320 }}>
+                        {rec.preview && <div className="truncate">{rec.preview}</div>}
+                        {rec.lastError && (
+                          <div style={{ color: 'var(--crimson)', fontSize: 11 }}>{rec.lastError}</div>
+                        )}
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {canRetry && (
+                          <button
+                            type="button"
+                            className="icon-btn sm"
+                            onClick={() => void handleRetryOutbox(rec.id)}
+                            title="重试投递"
+                            aria-label="重试投递"
+                          >
+                            <RotateCcw size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="icon-btn sm danger"
+                          onClick={() => void handleDeleteOutbox(rec.id)}
+                          title="删除记录"
+                          aria-label="删除记录"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

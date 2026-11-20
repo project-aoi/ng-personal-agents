@@ -49,7 +49,14 @@ export function FolderPicker({
           className="input mono"
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && open) {
+              e.stopPropagation();
+              setOpen(false);
+            }
+          }}
           placeholder={placeholder}
+          aria-label="目录路径"
         />
         <button
           type="button"

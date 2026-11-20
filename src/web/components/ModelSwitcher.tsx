@@ -24,6 +24,7 @@ export interface ModelSwitcherProps {
     backendVariant?: BackendVariant | null;
   }) => Promise<void>;
   onRefreshRunner: (id: RunnerId) => Promise<void>;
+  onError?: (message: string) => void;
 }
 
 export function ModelSwitcher({
@@ -31,6 +32,7 @@ export function ModelSwitcher({
   runners,
   onSwitch,
   onRefreshRunner,
+  onError,
 }: ModelSwitcherProps) {
   const [open, setOpen] = useState(false);
   const [tabRunner, setTabRunner] = useState<RunnerId>(session.runner);
@@ -123,9 +125,27 @@ export function ModelSwitcher({
 
   const apply = async (patch: Parameters<ModelSwitcherProps['onSwitch']>[0]) => {
     if (saving) return;
+    const normalizedPatch = { ...patch };
+    const switchingRunner =
+      normalizedPatch.runner !== undefined && normalizedPatch.runner !== session.runner;
+    if (switchingRunner) {
+      // Never carry a stale model/provider/variant across different CLI runners.
+      if (normalizedPatch.model === undefined) {
+        normalizedPatch.model = null;
+      }
+      if (normalizedPatch.modelProvider === undefined) {
+        normalizedPatch.modelProvider = null;
+      }
+      if (normalizedPatch.runner !== 'traex' && normalizedPatch.backendVariant === undefined) {
+        normalizedPatch.backendVariant = null;
+      }
+    }
+
     setSaving(true);
     try {
-      await onSwitch(patch);
+      await onSwitch(normalizedPatch);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : '更新模型设置失败');
     } finally {
       setSaving(false);
     }
@@ -136,10 +156,14 @@ export function ModelSwitcher({
     setRefreshing(true);
     try {
       await onRefreshRunner(tabRunner);
+    } catch (err) {
+      onError?.(err instanceof Error ? err.message : '刷新模型列表失败');
     } finally {
       setRefreshing(false);
     }
   };
+
+  const isSameRunner = tabRunner === session.runner;
 
   return (
     <div className="popover-anchor" ref={wrapRef}>
@@ -228,7 +252,7 @@ export function ModelSwitcher({
           <div className="mp-models-list">
             <button
               type="button"
-              className={`mp-model-item${session.runner === tabRunner && !session.model ? ' selected' : ''}`}
+              className={`mp-model-item${isSameRunner && !session.model ? ' selected' : ''}`}
               onClick={() =>
                 void apply({
                   runner: tabRunner,
@@ -241,7 +265,7 @@ export function ModelSwitcher({
             >
               <div className="mp-model-top">
                 <span className="mp-model-name">跟随 CLI 默认模型</span>
-                {session.runner === tabRunner && !session.model && (
+                {isSameRunner && !session.model && (
                   <Check size={13} style={{ color: 'var(--emerald)' }} />
                 )}
               </div>
@@ -249,7 +273,7 @@ export function ModelSwitcher({
 
             {filteredModels.map((m) => {
               const isSelected =
-                session.runner === tabRunner &&
+                isSameRunner &&
                 session.model === m.id &&
                 (!m.modelProvider || !session.modelProvider || session.modelProvider === m.modelProvider);
 
@@ -263,6 +287,7 @@ export function ModelSwitcher({
                       runner: tabRunner,
                       model: m.id,
                       modelProvider: m.modelProvider ?? null,
+                      backendVariant: tabRunner === 'traex' ? (session.backendVariant ?? null) : null,
                       effort:
                         session.effort &&
                         m.supportedEfforts &&
@@ -302,9 +327,15 @@ export function ModelSwitcher({
               value={customModel}
               onChange={(e) => setCustomModel(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter' && customModel.trim()) {
                   e.preventDefault();
-                  void apply({ runner: tabRunner, model: customModel.trim() });
+                  void apply({
+                    runner: tabRunner,
+                    model: customModel.trim(),
+                    modelProvider: null,
+                    backendVariant: tabRunner === 'traex' ? (session.backendVariant ?? null) : null,
+                  });
                   setCustomModel('');
                 }
               }}
@@ -315,7 +346,12 @@ export function ModelSwitcher({
               disabled={!customModel.trim() || saving}
               onClick={() => {
                 if (!customModel.trim()) return;
-                void apply({ runner: tabRunner, model: customModel.trim() });
+                void apply({
+                  runner: tabRunner,
+                  model: customModel.trim(),
+                  modelProvider: null,
+                  backendVariant: tabRunner === 'traex' ? (session.backendVariant ?? null) : null,
+                });
                 setCustomModel('');
               }}
             >
@@ -330,7 +366,7 @@ export function ModelSwitcher({
               <div className="pill-group">
                 <button
                   type="button"
-                  className={`pill-btn${!session.effort ? ' active' : ''}`}
+                  className={`pill-btn${isSameRunner && !session.effort ? ' active' : ''}`}
                   onClick={() => void apply({ runner: tabRunner, effort: null })}
                 >
                   默认
@@ -339,7 +375,7 @@ export function ModelSwitcher({
                   <button
                     key={ef}
                     type="button"
-                    className={`pill-btn mono${session.effort === ef ? ' active' : ''}`}
+                    className={`pill-btn mono${isSameRunner && session.effort === ef ? ' active' : ''}`}
                     onClick={() => void apply({ runner: tabRunner, effort: ef })}
                   >
                     {ef}
@@ -358,7 +394,7 @@ export function ModelSwitcher({
                   <select
                     className="select"
                     style={{ height: 30, fontSize: 'var(--fs-xs)' }}
-                    value={session.modelProvider ?? ''}
+                    value={isSameRunner ? (session.modelProvider ?? '') : ''}
                     onChange={(e) =>
                       void apply({
                         runner: 'traex',
@@ -383,7 +419,7 @@ export function ModelSwitcher({
                       <button
                         key={v.id}
                         type="button"
-                        className={`pill-btn${(session.backendVariant ?? 'standard') === v.id ? ' active' : ''}`}
+                        className={`pill-btn${isSameRunner && (session.backendVariant ?? 'standard') === v.id ? ' active' : ''}`}
                         onClick={() =>
                           void apply({ runner: 'traex', backendVariant: v.id })
                         }

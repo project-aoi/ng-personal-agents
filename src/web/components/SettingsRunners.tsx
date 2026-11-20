@@ -16,13 +16,14 @@ import {
   type RunnerInfoDto,
   type SystemPreferencesDto,
 } from '../../shared/protocol';
+import type { SystemPreferencesPatch } from '../api/client';
 import { formatRelativeTime, runnerLabel } from '../utils/format';
 
 export interface SettingsRunnersProps {
   runners: RunnerInfoDto[];
   preferences: SystemPreferencesDto | null;
   onRefreshRunner: (id: RunnerId) => Promise<void>;
-  onSavePreferences: (patch: Partial<SystemPreferencesDto>) => Promise<SystemPreferencesDto>;
+  onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
@@ -75,8 +76,8 @@ export function SettingsRunners({
     try {
       await onSavePreferences({
         defaultRunner,
-        defaultModel: defaultModel.trim() || undefined,
-        defaultEffort: defaultEffort || undefined,
+        defaultModel: defaultModel.trim() || null,
+        defaultEffort: defaultEffort || null,
       });
       onToast('默认引擎与模型配置已保存', 'ok');
     } catch (err) {
@@ -142,6 +143,9 @@ export function SettingsRunners({
               onChange={(e) => setDefaultModel(e.target.value)}
             >
               <option value="">跟随 CLI 默认</option>
+              {defaultModel && !selectedModels.some((m) => m.id === defaultModel) && (
+                <option value={defaultModel}>{defaultModel} (自定义)</option>
+              )}
               {selectedModels.map((m) => (
                 <option key={`${m.modelProvider ?? ''}:${m.id}`} value={m.id}>
                   {m.label}

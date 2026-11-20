@@ -1,32 +1,100 @@
 // Editorial Chat Stage: compact header w/ inline ModelSwitcher & cwd editor,
-// anchor-preserved scrollable timeline, live turn stream, queued messages tray, Composer & Lightbox.
+// anchor-preserved scrollable timeline, live turn stream, inline slash-command output,
+// queued messages tray, Composer & Lightbox.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArchiveRestore,
   ArrowDown,
   ArrowLeft,
   BookOpen,
+  Check,
   Clock,
+  Copy,
   Eraser,
   Folder,
   Loader2,
   PanelLeftOpen,
+  Plus,
+  Settings,
+  Terminal,
   X,
 } from 'lucide-react';
 import type { BackendVariant, RunnerId, RunnerInfoDto, SessionDto } from '../../shared/protocol';
-import type { SessionHistoryState } from '../state/reducer';
-import { shortenPath } from '../utils/format';
+import { parseSlashCommand } from '../../shared/slash';
+import type { CommandOutputState, SessionHistoryState } from '../state/reducer';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { formatClock, runnerLabel, shortenPath } from '../utils/format';
 import { Composer } from './Composer';
 import { FolderPicker } from './FolderPicker';
-import { ChannelBadge } from './Icons';
+import { BrandMark, ChannelBadge } from './Icons';
 import { LiveTurnView, MessageTurn } from './MessageTurn';
 import { ModelSwitcher } from './ModelSwitcher';
+import { StreamingMarkdown } from './StreamingMarkdown';
 
 const STARTER_PROMPTS = [
   '看看当前仓库的 git status 和最近提交',
   '帮我排查一个报错并给出最小修复方案',
+  '梳理这个目录的整体架构和核心入口文件',
   '检索我之前讨论过的相关记录',
 ];
+
+function CommandOutputCard({
+  output,
+  sessionId,
+  onDismiss,
+}: {
+  output: CommandOutputState;
+  sessionId: string;
+  onDismiss: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <div className="cmd-reply-card" role="status" aria-live="polite">
+      <div className="cmd-reply-head">
+        <div className="row-gap" style={{ gap: 6 }}>
+          <Terminal size={13} className="subtle" />
+          <code className="mono" style={{ fontSize: 'var(--fs-xs)', fontWeight: 600 }}>
+            {output.command}
+          </code>
+          <span className="subtle tabular" style={{ fontSize: 11 }}>
+            {formatClock(output.createdAt)}
+          </span>
+        </div>
+        <div className="row-gap" style={{ gap: 2 }}>
+          <button
+            type="button"
+            className="icon-btn sm"
+            onClick={() => {
+              void copyTextToClipboard(output.reply).then((ok) => {
+                if (!ok) return;
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              });
+            }}
+            title="复制命令输出"
+            aria-label="复制命令输出"
+          >
+            {copied ? <Check size={12} style={{ color: 'var(--emerald)' }} /> : <Copy size={12} />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn sm"
+            onClick={onDismiss}
+            title="收起"
+            aria-label="收起命令输出"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+      <div className="cmd-reply-body">
+        <StreamingMarkdown content={output.reply} sessionId={sessionId} />
+      </div>
+    </div>
+  );
+}
 
 export interface ChatStageProps {
   session: SessionDto | null;
@@ -37,6 +105,16 @@ export interface ChatStageProps {
   onExpandSidebar: () => void;
   onMobileBack: () => void;
   onNewSession: () => void;
+  onOpenSettings: () => void;
+  onCreateQuickSession: (input: {
+    title?: string;
+    cwd?: string;
+    runner?: RunnerId;
+    model?: string;
+    modelProvider?: string;
+    effort?: string;
+    backendVariant?: BackendVariant;
+  }) => Promise<SessionDto>;
   onOpenTranscript: (sessionId: string) => void;
   onHydrate: (sessionId: string) => Promise<void>;
   onLoadEarlier: (sessionId: string) => Promise<boolean>;
@@ -50,6 +128,7 @@ export interface ChatStageProps {
       modelProvider?: string | null;
       effort?: string | null;
       backendVariant?: BackendVariant | null;
+      archived?: boolean;
     },
   ) => Promise<SessionDto>;
   onClearSession: (id: string) => Promise<SessionDto>;
@@ -59,7 +138,8 @@ export interface ChatStageProps {
     id: string,
     body: { content: string; attachmentIds?: string[]; mode?: 'auto' | 'steer' | 'queue' },
   ) => Promise<void>;
-  onInterrupt: (id: string) => Promise<void>;
+  onClearCommandOutput: (sessionId: string) => void;
+  onInterrupt: (id: string) => Promise<boolean>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
@@ -72,6 +152,8 @@ export function ChatStage({
   onExpandSidebar,
   onMobileBack,
   onNewSession,
+  onOpenSettings,
+  onCreateQuickSession,
   onOpenTranscript,
   onHydrate,
   onLoadEarlier,
@@ -80,11 +162,13 @@ export function ChatStage({
   onRefreshRunner,
   onDraftChange,
   onSendMessage,
+  onClearCommandOutput,
   onInterrupt,
   onToast,
 }: ChatStageProps) {
   const [loadingInitial, setLoadingInitial] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [sendingStarter, setSendingStarter] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [cwdPopoverOpen, setCwdPopoverOpen] = useState(false);
@@ -99,20 +183,25 @@ export function ChatStage({
   const prependAnchorRef = useRef<number | null>(null);
   const cwdRef = useRef<HTMLDivElement>(null);
   const clearRef = useRef<HTMLDivElement>(null);
+  const titleDoneRef = useRef(false);
 
   const sessionId = session?.id ?? null;
 
   // Hydrate messages + ActiveTurnSnapshot on session selection
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId) {
+      setLoadingInitial(false);
+      return;
+    }
     setEditingTitle(false);
     setCwdPopoverOpen(false);
     setClearConfirmOpen(false);
+    setSendingStarter(false);
     atBottomRef.current = true;
     setShowScrollPill(false);
 
     let cancelled = false;
-    if (!history?.loaded) setLoadingInitial(true);
+    setLoadingInitial(!history?.loaded);
     onHydrate(sessionId)
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -129,7 +218,7 @@ export function ChatStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-  // Close popovers on outside click
+  // Close popovers on outside click OR Escape
   useEffect(() => {
     if (!cwdPopoverOpen && !clearConfirmOpen) return;
     const onDown = (e: PointerEvent) => {
@@ -140,8 +229,18 @@ export function ChatStage({
         setClearConfirmOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCwdPopoverOpen(false);
+        setClearConfirmOpen(false);
+      }
+    };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [cwdPopoverOpen, clearConfirmOpen]);
 
   // Close lightbox on Escape
@@ -157,10 +256,11 @@ export function ChatStage({
   const messages = history?.messages ?? [];
   const activeTurn = history?.activeTurn ?? null;
   const queuedMessages = history?.queuedMessages ?? [];
+  const commandOutput = history?.commandOutput ?? null;
   const hasMore = history?.hasMore ?? false;
 
   // Tail change fingerprint for smooth anchor-based auto-scroll
-  const tailKey = `${sessionId ?? ''}:${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${activeTurn?.partialText.length ?? 0}:${activeTurn?.thinkingText.length ?? 0}:${activeTurn?.tools.length ?? 0}:${queuedMessages.length}`;
+  const tailKey = `${sessionId ?? ''}:${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${activeTurn?.turnId ?? ''}:${activeTurn?.partialText.length ?? 0}:${activeTurn?.thinkingText.length ?? 0}:${activeTurn?.tools.length ?? 0}:${queuedMessages.length}:${commandOutput?.id ?? ''}`;
 
   useLayoutEffect(() => {
     const el = scrollerRef.current;
@@ -176,10 +276,10 @@ export function ChatStage({
     if (atBottomRef.current) {
       el.scrollTop = el.scrollHeight;
       setShowScrollPill(false);
-    } else if (messages.length > 0 || activeTurn) {
+    } else if (messages.length > 0 || activeTurn || commandOutput) {
       setShowScrollPill(true);
     }
-  }, [tailKey, messages.length, activeTurn]);
+  }, [tailKey, messages.length, activeTurn, commandOutput]);
 
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
@@ -219,9 +319,18 @@ export function ChatStage({
   }, []);
 
   if (!session) {
+    const readyCount = runners.filter((r) => r.health.available).length;
     return (
       <div className="chat-stage">
         <header className="chat-header">
+          <button
+            type="button"
+            className="icon-btn sm mobile-only"
+            onClick={onMobileBack}
+            aria-label="返回会话列表"
+          >
+            <ArrowLeft size={17} />
+          </button>
           {sidebarCollapsed && (
             <button
               type="button"
@@ -234,19 +343,37 @@ export function ChatStage({
             </button>
           )}
           <span className="subtle" style={{ fontSize: 'var(--fs-sm)' }}>
-            未选择会话
+            个人 Agent 工作台
           </span>
         </header>
         <div className="empty-stage">
           <div className="empty-card">
+            <BrandMark />
             <h1 className="empty-title">24 小时个人 Agent 工作台</h1>
             <p className="empty-sub">
               直接驱动本机 Claude、Codex、AGY 与 TraeX，无缝同步 Web 与飞书 / Telegram / QQ /
               微信对话，所有记录以 Markdown 归档沉淀。
             </p>
-            <button type="button" className="btn primary" onClick={onNewSession}>
-              新建一个会话
-            </button>
+            <div className="row-gap" style={{ justifyContent: 'center', marginTop: 4 }}>
+              <button type="button" className="btn primary" onClick={onNewSession}>
+                <Plus size={15} />
+                <span>新建一个会话</span>
+              </button>
+              <button type="button" className="btn" onClick={onOpenSettings}>
+                <Settings size={14} />
+                <span>配置引擎与 IM</span>
+              </button>
+            </div>
+            <div className="empty-hints">
+              {readyCount > 0 ? (
+                <span className="badge ok">{readyCount} 个本机 CLI 已就绪</span>
+              ) : (
+                <span className="badge neutral">可在设置页检测本机 CLI 引擎</span>
+              )}
+              <span className="subtle" style={{ fontSize: 'var(--fs-xs)' }}>
+                按 <kbd className="kbd-pill">⌘K</kbd> 快速切换会话
+              </span>
+            </div>
           </div>
         </div>
         <div />
@@ -259,6 +386,8 @@ export function ChatStage({
   const isRunning = session.isRunning || activeTurn !== null;
 
   const commitTitle = async () => {
+    if (titleDoneRef.current) return;
+    titleDoneRef.current = true;
     const trimmed = titleDraft.trim();
     setEditingTitle(false);
     if (trimmed && trimmed !== session.title) {
@@ -268,6 +397,11 @@ export function ChatStage({
         onToast(err instanceof Error ? err.message : '重命名失败', 'err');
       }
     }
+  };
+
+  const cancelTitle = () => {
+    titleDoneRef.current = true;
+    setEditingTitle(false);
   };
 
   const commitCwd = async () => {
@@ -298,6 +432,50 @@ export function ChatStage({
       setClearing(false);
     }
   };
+
+  const handleSendFromComposer = async (opts: {
+    content: string;
+    attachmentIds: string[];
+    mode: 'auto' | 'steer' | 'queue';
+  }) => {
+    atBottomRef.current = true;
+
+    // Handle `/new [title]` directly in WebUI so advertised command works seamlessly
+    if (opts.attachmentIds.length === 0) {
+      const parsed = parseSlashCommand(opts.content);
+      if (parsed?.name === 'new') {
+        const created = await onCreateQuickSession({
+          title: parsed.rawArgs || undefined,
+          cwd: session.cwd,
+          runner: session.runner,
+          model: session.model,
+          modelProvider: session.modelProvider,
+          effort: session.effort,
+          backendVariant: session.backendVariant,
+        });
+        onToast(`已新建并切换到会话「${created.title}」`, 'ok');
+        return;
+      }
+    }
+
+    await onSendMessage(session.id, opts);
+  };
+
+  const handleStarterClick = async (prompt: string) => {
+    if (sendingStarter) return;
+    setSendingStarter(true);
+    atBottomRef.current = true;
+    try {
+      await onSendMessage(session.id, { content: prompt, mode: 'auto' });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '发送失败', 'err');
+    } finally {
+      setSendingStarter(false);
+    }
+  };
+
+  const isEmptyTimeline =
+    messages.length === 0 && !activeTurn && queuedMessages.length === 0 && !commandOutput;
 
   return (
     <div className="chat-stage">
@@ -332,10 +510,17 @@ export function ChatStage({
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void commitTitle();
-                  if (e.key === 'Escape') setEditingTitle(false);
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitTitle();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelTitle();
+                  }
                 }}
                 onBlur={() => void commitTitle()}
+                aria-label="编辑会话标题"
                 autoFocus
               />
             ) : (
@@ -344,6 +529,7 @@ export function ChatStage({
                 className="chat-title"
                 title="点击编辑会话标题"
                 onClick={() => {
+                  titleDoneRef.current = false;
                   setTitleDraft(session.title);
                   setEditingTitle(true);
                 }}
@@ -360,6 +546,7 @@ export function ChatStage({
                 type="button"
                 className="cwd-pill"
                 title={`工作目录：${session.cwd}（点击修改）`}
+                aria-expanded={cwdPopoverOpen}
                 onClick={() => {
                   setCwdDraft(session.cwd);
                   setCwdPopoverOpen((v) => !v);
@@ -371,8 +558,7 @@ export function ChatStage({
 
               {cwdPopoverOpen && (
                 <div
-                  className="model-popover"
-                  style={{ left: 0, right: 'auto', width: 'min(420px, calc(100vw - 24px))' }}
+                  className="model-popover cwd-popover"
                   role="dialog"
                   aria-label="修改工作目录"
                 >
@@ -423,6 +609,7 @@ export function ChatStage({
               onToast('模型设置已更新，下轮生效', 'ok');
             }}
             onRefreshRunner={onRefreshRunner}
+            onError={(msg) => onToast(msg, 'err')}
           />
 
           <button
@@ -442,6 +629,7 @@ export function ChatStage({
               onClick={() => setClearConfirmOpen((v) => !v)}
               title="清空上下文 (/clear)"
               aria-label="清空上下文"
+              aria-expanded={clearConfirmOpen}
             >
               <Eraser size={15} />
             </button>
@@ -480,6 +668,26 @@ export function ChatStage({
 
       {/* Unified Anchor-Preserved Timeline */}
       <div className="timeline-wrap">
+        {session.archived && (
+          <div className="archived-banner">
+            <span>此会话已归档，你仍可查阅历史或继续对话。</span>
+            <button
+              type="button"
+              className="btn xs"
+              onClick={() => {
+                void onUpdateSession(session.id, { archived: false })
+                  .then(() => onToast('已恢复到活跃会话列表', 'ok'))
+                  .catch((err: unknown) =>
+                    onToast(err instanceof Error ? err.message : '恢复失败', 'err'),
+                  );
+              }}
+            >
+              <ArchiveRestore size={12} />
+              <span>恢复会话</span>
+            </button>
+          </div>
+        )}
+
         <div
           ref={scrollerRef}
           className="timeline-scroll"
@@ -487,16 +695,23 @@ export function ChatStage({
           role="log"
           aria-label="对话记录"
         >
-          {loadingInitial && messages.length === 0 ? (
+          {loadingInitial && isEmptyTimeline ? (
             <div className="empty-stage">
               <div className="row-gap subtle" style={{ fontSize: 'var(--fs-sm)' }}>
                 <Loader2 size={16} className="spin" />
                 <span>载入会话记录…</span>
               </div>
             </div>
-          ) : messages.length === 0 && !activeTurn && queuedMessages.length === 0 ? (
+          ) : isEmptyTimeline ? (
             <div className="empty-stage">
               <div className="empty-card">
+                <div className="row-gap" style={{ justifyContent: 'center', gap: 6 }}>
+                  <span className="badge runner">
+                    {runnerLabel(session.runner)}
+                    {session.model ? ` · ${session.model}` : ''}
+                  </span>
+                  {session.effort && <span className="badge neutral mono">{session.effort}</span>}
+                </div>
                 <h2 className="empty-title">{session.title}</h2>
                 <p className="empty-sub">
                   工作目录 <code className="mono">{shortenPath(session.cwd)}</code>
@@ -507,14 +722,15 @@ export function ChatStage({
                       key={p}
                       type="button"
                       className="prompt-chip"
-                      onClick={() => {
-                        atBottomRef.current = true;
-                        void onSendMessage(session.id, { content: p, mode: 'auto' });
-                      }}
+                      disabled={sendingStarter}
+                      onClick={() => void handleStarterClick(p)}
                     >
                       {p}
                     </button>
                   ))}
+                </div>
+                <div className="subtle" style={{ fontSize: 'var(--fs-xs)', marginTop: 4 }}>
+                  支持粘贴/拖拽图片与文件，输入 <code className="mono">/help</code> 查看快捷命令
                 </div>
               </div>
             </div>
@@ -539,7 +755,19 @@ export function ChatStage({
               ))}
 
               {activeTurn && (
-                <LiveTurnView turn={activeTurn} onImageClick={handleImageClick} />
+                <LiveTurnView
+                  key={activeTurn.turnId}
+                  turn={activeTurn}
+                  onImageClick={handleImageClick}
+                />
+              )}
+
+              {commandOutput && (
+                <CommandOutputCard
+                  output={commandOutput}
+                  sessionId={session.id}
+                  onDismiss={() => onClearCommandOutput(session.id)}
+                />
               )}
 
               {queuedMessages.length > 0 && (
@@ -569,16 +797,13 @@ export function ChatStage({
       <Composer
         sessionId={session.id}
         draft={draft}
-        onDraftChange={(text) => onDraftChange(session.id, text)}
+        onDraftChange={onDraftChange}
         isRunning={isRunning}
         canSteer={canSteer}
-        onSend={async (opts) => {
-          atBottomRef.current = true;
-          await onSendMessage(session.id, opts);
-        }}
+        onSend={handleSendFromComposer}
         onInterrupt={async () => {
-          await onInterrupt(session.id);
-          onToast('已发送中断信号', 'info');
+          const interrupted = await onInterrupt(session.id);
+          onToast(interrupted ? '已发送中断信号' : '当前没有正在运行的轮次', 'info');
         }}
         onError={(msg) => onToast(msg, 'err')}
       />

@@ -1,14 +1,16 @@
 // Pure immutable WebUI state & SSE reducer (zero DOM imports — fast Node Vitest coverage).
 // Guarantees:
-// 1. ActiveTurnSnapshot hydration + eventSeq overlap dedup (no duplicate streaming deltas).
+// 1. ActiveTurnSnapshot hydration + eventSeq overlap dedup + in-flight SSE replay (zero dropped tokens).
 // 2. Atomic turn_completed handover (replaces activeTurn with final MessageDto in 1 step, zero flicker).
-// 3. Sorted session order (`pinned DESC, updatedAt DESC`) and live isRunning sync.
-// 4. Queued messages stay separated cleanly until promoted to running/steered/done.
+// 3. Server epoch restart resets watermarks & lastEventSeq cleanly (zero frozen sessions / resync loops).
+// 4. Sorted session order (`pinned DESC, updatedAt DESC`), archived/active partitioning, and live isRunning sync.
+// 5. Queued messages stay separated cleanly until promoted to running/steered/done.
 
 import type {
   ActiveTurnSnapshot,
   AllowlistEntryDto,
   ChannelStatusDto,
+  LiveEvent,
   MessageDto,
   PairingRequestDto,
   RunnerInfoDto,
@@ -19,6 +21,15 @@ import type {
   ToolTraceStep,
 } from '../../shared/protocol';
 
+const RECENT_LIVE_EVENTS_LIMIT = 160;
+
+export interface CommandOutputState {
+  id: string;
+  command: string;
+  reply: string;
+  createdAt: number;
+}
+
 export interface SessionHistoryState {
   loaded: boolean;
   messages: MessageDto[];
@@ -27,6 +38,8 @@ export interface SessionHistoryState {
   queuedMessages: MessageDto[];
   /** Watermark EventBus seq from REST hydration; SSE streaming events <= this seq are skipped. */
   hydratedEventSeq: number;
+  /** Ephemeral inline reply from Web slash commands like `/help` or `/status`. */
+  commandOutput?: CommandOutputState | null;
 }
 
 export interface WechatQrState {
@@ -50,9 +63,12 @@ export interface AppState {
   serverEpoch: string | null;
   lastEventSeq: number;
   resyncNeeded: boolean;
+  sessionsLoaded: boolean;
   sessions: Record<string, SessionDto>;
   sessionOrder: string[];
   histories: Record<string, SessionHistoryState>;
+  /** Bounded ring of recent session-scoped SSE envelopes to replay over in-flight REST hydrations. */
+  recentLiveEvents: SequencedLiveEvent[];
   runners: RunnerInfoDto[];
   channels: ChannelStatusDto[];
   pairing: {
@@ -75,9 +91,11 @@ export function createInitialState(): AppState {
     serverEpoch: null,
     lastEventSeq: 0,
     resyncNeeded: false,
+    sessionsLoaded: false,
     sessions: {},
     sessionOrder: [],
     histories: {},
+    recentLiveEvents: [],
     runners: [],
     channels: [],
     pairing: { pending: [], allowlist: [] },
@@ -150,19 +168,68 @@ function emptyHistory(): SessionHistoryState {
     activeTurn: null,
     queuedMessages: [],
     hydratedEventSeq: 0,
+    commandOutput: null,
   };
+}
+
+function isAlertTurnStatus(status?: string): boolean {
+  return /^(?:interrupting|recovering|retrying|compacting)/i.test((status ?? '').trim());
+}
+
+function getReplayableSessionId(event: LiveEvent): string | null {
+  switch (event.type) {
+    case 'message_created':
+    case 'message_updated':
+    case 'turn_started':
+    case 'turn_delta':
+    case 'turn_tool':
+    case 'turn_status':
+    case 'turn_completed':
+      return event.sessionId;
+    default:
+      return null;
+  }
+}
+
+function appendRecentLiveEvent(
+  recent: SequencedLiveEvent[],
+  envelope: SequencedLiveEvent,
+): SequencedLiveEvent[] {
+  if (!getReplayableSessionId(envelope.event)) return recent;
+  if (recent.some((e) => e.seq === envelope.seq)) return recent;
+  const next = [...recent, envelope];
+  return next.length > RECENT_LIVE_EVENTS_LIMIT
+    ? next.slice(next.length - RECENT_LIVE_EVENTS_LIMIT)
+    : next;
+}
+
+function resetHistoriesForEpoch(
+  histories: Record<string, SessionHistoryState>,
+  runningSet?: Set<string>,
+): Record<string, SessionHistoryState> {
+  const next: Record<string, SessionHistoryState> = {};
+  for (const [sid, hist] of Object.entries(histories)) {
+    next[sid] = {
+      ...hist,
+      loaded: false,
+      hydratedEventSeq: 0,
+      activeTurn: runningSet && runningSet.has(sid) ? hist.activeTurn : null,
+    };
+  }
+  return next;
 }
 
 export type AppAction =
   | { type: 'AUTH_SET'; authRequired: boolean; authenticated: boolean }
   | { type: 'CONNECTION_SET'; state: AppState['connectionState'] }
   | { type: 'RESYNC_CLEARED' }
-  | { type: 'SESSIONS_LOADED'; sessions: SessionDto[] }
+  | { type: 'SESSIONS_LOADED'; sessions: SessionDto[]; archived?: boolean }
   | { type: 'SESSION_UPSERT'; session: SessionDto }
   | { type: 'SESSION_REMOVED'; sessionId: string }
   | { type: 'HISTORY_HYDRATED'; sessionId: string; data: SessionHistoryResponse }
   | { type: 'HISTORY_PREPENDED'; sessionId: string; messages: MessageDto[]; hasMore: boolean }
   | { type: 'MESSAGE_UPSERT'; sessionId: string; message: MessageDto }
+  | { type: 'COMMAND_OUTPUT_SET'; sessionId: string; output: CommandOutputState | null }
   | { type: 'RUNNERS_SET'; runners: RunnerInfoDto[] }
   | { type: 'RUNNER_UPDATED'; runner: RunnerInfoDto }
   | { type: 'CHANNELS_SET'; channels: ChannelStatusDto[] }
@@ -194,9 +261,15 @@ function applyMessageToHistory(
   };
 }
 
-export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): AppState {
+export function applyLiveEvent(
+  state: AppState,
+  envelope: SequencedLiveEvent,
+  opts: { record?: boolean } = {},
+): AppState {
   const { seq, event } = envelope;
   const nextSeq = Math.max(state.lastEventSeq, seq);
+  const recentLiveEvents =
+    opts.record === false ? state.recentLiveEvents : appendRecentLiveEvent(state.recentLiveEvents, envelope);
 
   switch (event.type) {
     case 'hello': {
@@ -207,24 +280,40 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       for (const [id, sess] of Object.entries(state.sessions)) {
         const isRunning = runningSet.has(id);
         nextSessions[id] =
-          sess.isRunning === isRunning ? sess : { ...sess, isRunning };
+          sess.isRunning === isRunning
+            ? sess
+            : {
+                ...sess,
+                isRunning,
+                activeTurnId: isRunning ? sess.activeTurnId : undefined,
+              };
       }
       return {
         ...state,
-        lastEventSeq: Math.max(nextSeq, event.latestSeq),
+        // On daemon restart (new epoch), reset seq counter & cached hydration watermarks
+        // so new low-numbered events aren't dropped and reconnects don't loop `resync_required`.
+        lastEventSeq: epochChanged ? event.latestSeq : Math.max(nextSeq, event.latestSeq),
         serverEpoch: event.serverEpoch,
         authRequired: event.authRequired,
         channels: event.channels.length > 0 ? event.channels : state.channels,
         sessions: nextSessions,
+        histories: epochChanged
+          ? resetHistoriesForEpoch(state.histories, runningSet)
+          : state.histories,
+        recentLiveEvents: epochChanged ? [] : recentLiveEvents,
         resyncNeeded: state.resyncNeeded || epochChanged,
       };
     }
 
     case 'resync_required': {
+      const epochChanged =
+        state.serverEpoch !== null && state.serverEpoch !== event.serverEpoch;
       return {
         ...state,
         serverEpoch: event.serverEpoch,
-        lastEventSeq: Math.max(nextSeq, event.latestSeq),
+        lastEventSeq: epochChanged ? event.latestSeq : Math.max(nextSeq, event.latestSeq),
+        histories: epochChanged ? resetHistoriesForEpoch(state.histories) : state.histories,
+        recentLiveEvents: epochChanged ? [] : recentLiveEvents,
         resyncNeeded: true,
       };
     }
@@ -234,6 +323,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         sessions,
         sessionOrder: sortSessionIds(sessions),
       };
@@ -249,6 +339,9 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents: recentLiveEvents.filter(
+          (e) => getReplayableSessionId(e.event) !== event.sessionId,
+        ),
         sessions,
         sessionOrder: sortSessionIds(sessions),
         histories,
@@ -259,6 +352,9 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
     case 'message_created':
     case 'message_updated': {
       const history = state.histories[event.sessionId] ?? emptyHistory();
+      if (history.loaded && seq <= history.hydratedEventSeq) {
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
+      }
       const updatedHistory = applyMessageToHistory(history, event.message);
       const existingSession = state.sessions[event.sessionId];
       let sessions = state.sessions;
@@ -278,6 +374,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         sessions,
         sessionOrder,
         histories: { ...state.histories, [event.sessionId]: updatedHistory },
@@ -286,6 +383,9 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
 
     case 'turn_started': {
       const history = state.histories[event.sessionId] ?? emptyHistory();
+      if (seq <= history.hydratedEventSeq) {
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
+      }
       const existingSession = state.sessions[event.sessionId];
       const sessions = existingSession
         ? {
@@ -298,19 +398,17 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
           }
         : state.sessions;
 
-      if (seq <= history.hydratedEventSeq) {
-        return { ...state, lastEventSeq: nextSeq, sessions };
-      }
-
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         sessions,
         histories: {
           ...state.histories,
           [event.sessionId]: {
             ...history,
             activeTurn: event.turn,
+            commandOutput: null,
           },
         },
       };
@@ -319,7 +417,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
     case 'turn_delta': {
       const history = state.histories[event.sessionId];
       if (!history || seq <= history.hydratedEventSeq) {
-        return { ...state, lastEventSeq: nextSeq };
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
       }
       const sess = state.sessions[event.sessionId];
       const baseTurn: ActiveTurnSnapshot =
@@ -341,8 +439,17 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
               eventSeq: seq,
             };
 
+      const nextStatus = isAlertTurnStatus(baseTurn.status)
+        ? baseTurn.status
+        : event.textDelta
+          ? 'Writing…'
+          : event.thinkingDelta
+            ? 'Thinking…'
+            : baseTurn.status;
+
       const updatedTurn: ActiveTurnSnapshot = {
         ...baseTurn,
+        status: nextStatus,
         partialText: event.textDelta
           ? baseTurn.partialText + event.textDelta
           : baseTurn.partialText,
@@ -355,6 +462,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         histories: {
           ...state.histories,
           [event.sessionId]: {
@@ -368,7 +476,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
     case 'turn_tool': {
       const history = state.histories[event.sessionId];
       if (!history || seq <= history.hydratedEventSeq) {
-        return { ...state, lastEventSeq: nextSeq };
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
       }
       const sess = state.sessions[event.sessionId];
       const baseTurn: ActiveTurnSnapshot =
@@ -390,15 +498,24 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
               eventSeq: seq,
             };
 
+      const isStartingTool =
+        event.step.endedAt === undefined && event.step.durationMs === undefined;
+      const nextStatus =
+        isStartingTool && !isAlertTurnStatus(baseTurn.status)
+          ? `Running ${event.step.toolName}…`
+          : baseTurn.status;
+
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         histories: {
           ...state.histories,
           [event.sessionId]: {
             ...history,
             activeTurn: {
               ...baseTurn,
+              status: nextStatus,
               tools: upsertToolStep(baseTurn.tools, event.step),
               eventSeq: seq,
             },
@@ -410,14 +527,15 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
     case 'turn_status': {
       const history = state.histories[event.sessionId];
       if (!history || seq <= history.hydratedEventSeq || !history.activeTurn) {
-        return { ...state, lastEventSeq: nextSeq };
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
       }
       if (history.activeTurn.turnId !== event.turnId) {
-        return { ...state, lastEventSeq: nextSeq };
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
       }
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         histories: {
           ...state.histories,
           [event.sessionId]: {
@@ -435,6 +553,9 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
 
     case 'turn_completed': {
       const history = state.histories[event.sessionId] ?? emptyHistory();
+      if (history.loaded && seq <= history.hydratedEventSeq) {
+        return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
+      }
       const shouldClearActive =
         !history.activeTurn || history.activeTurn.turnId === event.turnId;
 
@@ -471,6 +592,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         sessions,
         sessionOrder,
         histories: {
@@ -486,13 +608,14 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
         idx >= 0
           ? state.channels.map((c, i) => (i === idx ? event.status : c))
           : [...state.channels, event.status];
-      return { ...state, lastEventSeq: nextSeq, channels };
+      return { ...state, lastEventSeq: nextSeq, recentLiveEvents, channels };
     }
 
     case 'wechat_qr': {
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         wechatQr: {
           state: event.state,
           qrDataUrl: event.qrDataUrl,
@@ -506,6 +629,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         pairing: { pending: event.pending, allowlist: event.allowlist },
       };
     }
@@ -514,6 +638,7 @@ export function applyLiveEvent(state: AppState, envelope: SequencedLiveEvent): A
       return {
         ...state,
         lastEventSeq: nextSeq,
+        recentLiveEvents,
         outboxCounts: { pending: event.pending, failed: event.failed },
       };
     }
@@ -538,11 +663,19 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 
     case 'SESSIONS_LOADED': {
       const sessions: Record<string, SessionDto> = {};
+      if (action.archived !== undefined) {
+        for (const [id, existing] of Object.entries(state.sessions)) {
+          if (existing.archived !== action.archived) {
+            sessions[id] = existing;
+          }
+        }
+      }
       for (const s of action.sessions) {
         sessions[s.id] = s;
       }
       return {
         ...state,
+        sessionsLoaded: true,
         sessions,
         sessionOrder: sortSessionIds(sessions),
       };
@@ -570,6 +703,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         sessionOrder: sortSessionIds(sessions),
         histories,
         drafts,
+        recentLiveEvents: state.recentLiveEvents.filter(
+          (e) => getReplayableSessionId(e.event) !== action.sessionId,
+        ),
       };
     }
 
@@ -577,7 +713,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       const { data, sessionId } = action;
       const sessions = { ...state.sessions, [sessionId]: data.session };
       const watermark = Math.max(data.eventSeq, data.activeTurn?.eventSeq ?? 0);
-      return {
+      const prevCommandOutput = state.histories[sessionId]?.commandOutput ?? null;
+
+      let nextState: AppState = {
         ...state,
         sessions,
         sessionOrder: sortSessionIds(sessions),
@@ -591,9 +729,19 @@ export function appReducer(state: AppState, action: AppAction): AppState {
             activeTurn: data.activeTurn,
             queuedMessages: data.queuedMessages,
             hydratedEventSeq: watermark,
+            commandOutput: prevCommandOutput,
           },
         },
       };
+
+      // Replay any SSE events for this session that arrived while GET /messages was in flight.
+      const pendingEvents = state.recentLiveEvents
+        .filter((ev) => getReplayableSessionId(ev.event) === sessionId && ev.seq > watermark)
+        .sort((a, b) => a.seq - b.seq);
+      for (const ev of pendingEvents) {
+        nextState = applyLiveEvent(nextState, ev, { record: false });
+      }
+      return nextState;
     }
 
     case 'HISTORY_PREPENDED': {
@@ -618,6 +766,20 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         histories: {
           ...state.histories,
           [action.sessionId]: applyMessageToHistory(current, action.message),
+        },
+      };
+    }
+
+    case 'COMMAND_OUTPUT_SET': {
+      const current = state.histories[action.sessionId] ?? emptyHistory();
+      return {
+        ...state,
+        histories: {
+          ...state.histories,
+          [action.sessionId]: {
+            ...current,
+            commandOutput: action.output,
+          },
         },
       };
     }

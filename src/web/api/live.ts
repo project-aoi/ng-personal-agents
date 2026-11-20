@@ -2,12 +2,16 @@
 // jittered exponential backoff, visibilitychange instant wake, and auth-expiry awareness.
 
 import type { SequencedLiveEvent } from '../../shared/protocol';
+import { buildLiveStreamUrl } from '../utils/format';
+
+export { buildLiveStreamUrl };
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 export interface LiveStreamOptions {
   enabled: boolean;
   getLastSeq: () => number;
+  getServerEpoch?: () => string | null;
   onEvent: (envelope: SequencedLiveEvent) => void;
   onStateChange: (state: ConnectionState) => void;
   onAuthError?: () => void;
@@ -41,7 +45,8 @@ export function connectLiveStream(opts: LiveStreamOptions): () => void {
     opts.onStateChange(everOpened ? 'reconnecting' : 'connecting');
 
     const since = opts.getLastSeq();
-    const url = since > 0 ? `/api/events?since=${encodeURIComponent(String(since))}` : '/api/events';
+    const epoch = opts.getServerEpoch?.() ?? null;
+    const url = buildLiveStreamUrl(since, epoch);
     const source = new EventSource(url, { withCredentials: true });
     es = source;
 

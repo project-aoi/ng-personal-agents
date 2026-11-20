@@ -2,7 +2,7 @@
 // Clean History API routing across 3 surfaces (Chat / Transcripts / Settings),
 // AuthGate, Cmd/Ctrl+K quick switcher, responsive desktop + mobile layout, and ToastHost.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Loader2, MessageSquare, Search, Settings, X } from 'lucide-react';
 import type { SessionDto } from '../shared/protocol';
 import { AuthGate } from './components/AuthGate';
@@ -88,10 +88,12 @@ function QuickSwitcherModal({
   onSelect: (id: string) => void;
 }) {
   const [q, setQ] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
 
   useEffect(() => {
     if (!open) return;
     setQ('');
+    setActiveIdx(0);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -113,6 +115,10 @@ function QuickSwitcherModal({
       .slice(0, 12);
   }, [sessions, q]);
 
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [q, hits.length]);
+
   if (!open) return null;
 
   return (
@@ -123,7 +129,13 @@ function QuickSwitcherModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-card" role="dialog" aria-modal="true" style={{ maxWidth: 460, gap: 10 }}>
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="快速切换会话"
+        style={{ maxWidth: 460, gap: 10 }}
+      >
         <div style={{ position: 'relative' }}>
           <Search
             size={14}
@@ -133,25 +145,39 @@ function QuickSwitcherModal({
           <input
             className="input"
             style={{ paddingLeft: 32 }}
-            placeholder="快速跳转会话（输入标题或路径）…"
+            placeholder="快速跳转会话（输入标题、目录或内容）…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && hits[0]) {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown' && hits.length > 0) {
                 e.preventDefault();
-                onSelect(hits[0].id);
+                setActiveIdx((i) => (i + 1) % hits.length);
+              } else if (e.key === 'ArrowUp' && hits.length > 0) {
+                e.preventDefault();
+                setActiveIdx((i) => (i - 1 + hits.length) % hits.length);
+              } else if (e.key === 'Enter' && hits[activeIdx]) {
+                e.preventDefault();
+                onSelect(hits[activeIdx]!.id);
                 onClose();
               }
             }}
             autoFocus
           />
         </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 300, overflowY: 'auto' }}>
-          {hits.map((s) => (
+        <div
+          role="listbox"
+          aria-label="匹配的会话"
+          style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 300, overflowY: 'auto' }}
+        >
+          {hits.map((s, idx) => (
             <button
               key={s.id}
               type="button"
-              className="mp-model-item"
+              role="option"
+              aria-selected={idx === activeIdx}
+              className={`mp-model-item${idx === activeIdx ? ' selected' : ''}`}
+              onMouseEnter={() => setActiveIdx(idx)}
               onClick={() => {
                 onSelect(s.id);
                 onClose();
@@ -169,6 +195,10 @@ function QuickSwitcherModal({
               没有匹配的会话
             </div>
           )}
+        </div>
+        <div className="row-between subtle" style={{ fontSize: 11, paddingTop: 2 }}>
+          <span>↑↓ 选择 · Enter 跳转</span>
+          <span>Esc 关闭</span>
         </div>
       </div>
     </div>
@@ -188,6 +218,7 @@ function AppShell({
   const [quickOpen, setQuickOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [themePref, setThemePref] = useState<ThemePreference>(readThemePreference);
+  const missingProbeRef = useRef<string | null>(null);
 
   // Apply & watch system theme
   useEffect(() => {
@@ -203,8 +234,9 @@ function AppShell({
   // Global Cmd/Ctrl+K shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setNewModalOpen(false);
         setQuickOpen((v) => !v);
       }
     };
@@ -217,7 +249,11 @@ function AppShell({
     [state.sessionOrder, state.sessions],
   );
 
-  // On desktop, auto-select first active session when on bare `/`
+  const activeSessions = useMemo(
+    () => orderedSessions.filter((s) => !s.archived),
+    [orderedSessions],
+  );
+
   const activeSession = useMemo(() => {
     if (route.sessionId && state.sessions[route.sessionId]) {
       return state.sessions[route.sessionId] ?? null;
@@ -225,15 +261,36 @@ function AppShell({
     return null;
   }, [route.sessionId, state.sessions]);
 
+  // If a direct URL points to an archived session not yet loaded in memory, hydrate it once;
+  // if deleted (404), return cleanly to `/`.
   useEffect(() => {
-    if (route.surface !== 'chat' || route.sessionId || orderedSessions.length === 0) return;
+    if (
+      !state.sessionsLoaded ||
+      route.surface !== 'chat' ||
+      !route.sessionId ||
+      state.sessions[route.sessionId]
+    ) {
+      missingProbeRef.current = null;
+      return;
+    }
+    if (missingProbeRef.current === route.sessionId) return;
+    missingProbeRef.current = route.sessionId;
+    const targetId = route.sessionId;
+    actions.hydrateSession(targetId).catch(() => {
+      navigate({ ...route, sessionId: null }, true);
+    });
+  }, [state.sessionsLoaded, route, state.sessions, actions, navigate]);
+
+  // On desktop, auto-select first active session when on bare `/`
+  useEffect(() => {
+    if (route.surface !== 'chat' || route.sessionId || activeSessions.length === 0) return;
     if (typeof window !== 'undefined' && window.matchMedia('(min-width: 861px)').matches) {
-      const firstActive = orderedSessions.find((s) => !s.archived) ?? orderedSessions[0];
+      const firstActive = activeSessions[0];
       if (firstActive) {
         navigate({ ...route, sessionId: firstActive.id }, true);
       }
     }
-  }, [route, orderedSessions, navigate]);
+  }, [route, activeSessions, navigate]);
 
   const handleToggleArchived = useCallback(() => {
     const next = !showArchived;
@@ -294,7 +351,14 @@ function AppShell({
               settingsTab: route.settingsTab,
             })
           }
-          onNewSession={() => setNewModalOpen(true)}
+          onNewSession={() => {
+            setQuickOpen(false);
+            setNewModalOpen(true);
+          }}
+          onOpenQuickSwitcher={() => {
+            setNewModalOpen(false);
+            setQuickOpen(true);
+          }}
           onCollapse={() => setSidebarCollapsed(true)}
           onPinSession={async (sess) => {
             await actions.updateSession(sess.id, { pinned: !sess.pinned });
@@ -334,7 +398,28 @@ function AppShell({
                 settingsTab: route.settingsTab,
               })
             }
-            onNewSession={() => setNewModalOpen(true)}
+            onNewSession={() => {
+              setQuickOpen(false);
+              setNewModalOpen(true);
+            }}
+            onOpenSettings={() =>
+              navigate({
+                surface: 'settings',
+                sessionId: null,
+                transcriptSessionId: null,
+                settingsTab: 'runners',
+              })
+            }
+            onCreateQuickSession={async (body) => {
+              const created = await actions.createSession(body);
+              navigate({
+                surface: 'chat',
+                sessionId: created.id,
+                transcriptSessionId: null,
+                settingsTab: route.settingsTab,
+              });
+              return created;
+            }}
             onOpenTranscript={(sid) =>
               navigate({
                 surface: 'transcripts',
@@ -352,6 +437,7 @@ function AppShell({
             onSendMessage={async (id, body) => {
               await actions.sendMessage(id, body);
             }}
+            onClearCommandOutput={actions.clearCommandOutput}
             onInterrupt={actions.interruptSession}
             onToast={actions.pushToast}
           />
@@ -370,6 +456,10 @@ function AppShell({
                 settingsTab: route.settingsTab,
               })
             }
+            onStartNewChat={() => {
+              setQuickOpen(false);
+              setNewModalOpen(true);
+            }}
             onToast={actions.pushToast}
           />
         )}
@@ -384,7 +474,7 @@ function AppShell({
             onExpandSidebar={() => setSidebarCollapsed(false)}
             runners={state.runners}
             channels={state.channels}
-            sessions={orderedSessions}
+            sessions={activeSessions}
             pairing={state.pairing}
             outboxFailed={state.outboxCounts.failed}
             wechatQr={state.wechatQr}
@@ -473,7 +563,7 @@ function AppShell({
       {/* Cmd/Ctrl+K Quick Session Switcher */}
       <QuickSwitcherModal
         open={quickOpen}
-        sessions={orderedSessions}
+        sessions={activeSessions}
         onClose={() => setQuickOpen(false)}
         onSelect={(id) =>
           navigate({
@@ -490,11 +580,11 @@ function AppShell({
         <div className="toast-host" aria-live="polite">
           {state.toasts.map((t) => (
             <div key={t.id} className={`toast ${t.tone}`}>
-              <span>{t.text}</span>
+              <span className="toast-text">{t.text}</span>
               <button
                 type="button"
                 className="icon-btn sm"
-                style={{ width: 20, height: 20 }}
+                style={{ width: 20, height: 20, flexShrink: 0 }}
                 onClick={() => actions.dismissToast(t.id)}
                 aria-label="关闭通知"
               >

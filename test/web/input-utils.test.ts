@@ -15,7 +15,7 @@ import {
   markCompositionStart,
   resolveComposerKeyAction,
 } from '../../src/web/utils/ime';
-import { matchSlashHints } from '../../src/web/utils/slash-hints';
+import { isExactSlashCommandInput, matchSlashHints } from '../../src/web/utils/slash-hints';
 
 describe('CJK IME composition guard', () => {
   it('blocks Enter during active composition, keyCode 229, and within 80ms post-compositionend', () => {
@@ -91,6 +91,13 @@ describe('slash-command autocomplete hints & path collision guard', () => {
 
     const filtered = matchSlashHints('/mo');
     expect(filtered.map((h) => h.name)).toEqual(['model']);
+    expect(isExactSlashCommandInput('/mo', filtered)).toBe(false);
+    expect(isExactSlashCommandInput('/model', filtered)).toBe(true);
+    expect(isExactSlashCommandInput('/help', bare)).toBe(true);
+
+    // IM-only commands must not be suggested in WebUI composer autocomplete
+    expect(matchSlashHints('/bind')).toEqual([]);
+    expect(matchSlashHints('/mention')).toEqual([]);
   });
 
   it('never pops up for Unix file paths or after space/arguments', () => {

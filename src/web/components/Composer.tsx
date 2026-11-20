@@ -26,16 +26,23 @@ import { api } from '../api/client';
 import { formatBytes } from '../utils/format';
 import {
   createImeTracker,
+  isImeComposingKey,
   markCompositionEnd,
   markCompositionStart,
   resolveComposerKeyAction,
 } from '../utils/ime';
-import { matchSlashHints, type SlashCommandHint } from '../utils/slash-hints';
+import {
+  isExactSlashCommandInput,
+  matchSlashHints,
+  type SlashCommandHint,
+} from '../utils/slash-hints';
+
+const MAX_CLIENT_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 export interface ComposerProps {
   sessionId: string;
   draft: string;
-  onDraftChange: (text: string) => void;
+  onDraftChange: (sessionId: string, text: string) => void;
   isRunning: boolean;
   canSteer: boolean;
   onSend: (opts: {
@@ -63,15 +70,20 @@ export function Composer({
   const [interrupting, setInterrupting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imeRef = useRef(createImeTracker());
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
-  // Reset pending attachments when switching sessions
+  // Reset session-local UI state when switching sessions
   useEffect(() => {
     setAttachments([]);
     setSlashIdx(0);
+    setSlashDismissed(false);
+    setDragOver(false);
   }, [sessionId]);
 
   // Auto-grow textarea cleanly
@@ -82,19 +94,29 @@ export function Composer({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 44), 180)}px`;
   }, [draft]);
 
-  const slashHints = useMemo<SlashCommandHint[]>(() => matchSlashHints(draft), [draft]);
+  const rawSlashHints = useMemo<SlashCommandHint[]>(() => matchSlashHints(draft), [draft]);
+  const slashHints = slashDismissed ? [] : rawSlashHints;
 
   useEffect(() => {
     setSlashIdx(0);
-  }, [slashHints.length, draft]);
+    setSlashDismissed(false);
+  }, [rawSlashHints.length, draft]);
 
   const handleUploadFiles = useCallback(
     async (fileList: File[]) => {
       if (fileList.length === 0 || uploading) return;
+      const oversized = fileList.find((f) => f.size > MAX_CLIENT_ATTACHMENT_BYTES);
+      if (oversized) {
+        onError(`文件「${oversized.name}」超过 50MB 限制`);
+        return;
+      }
+      const targetSessionId = sessionId;
       setUploading(true);
       try {
-        const res = await api.uploadAttachments(sessionId, fileList);
-        setAttachments((prev) => [...prev, ...res.attachments]);
+        const res = await api.uploadAttachments(targetSessionId, fileList);
+        if (sessionIdRef.current === targetSessionId) {
+          setAttachments((prev) => [...prev, ...res.attachments]);
+        }
       } catch (err) {
         onError(err instanceof Error ? err.message : '附件上传失败');
       } finally {
@@ -109,37 +131,53 @@ export function Composer({
       const content = draft.trim();
       if ((!content && attachments.length === 0) || sending || uploading) return;
 
+      const targetSessionId = sessionId;
       const attIds = attachments.map((a) => a.id);
       const prevDraft = draft;
       const prevAtts = attachments;
 
       setSending(true);
-      onDraftChange('');
+      onDraftChange(targetSessionId, '');
       setAttachments([]);
 
       try {
         await onSend({ content, attachmentIds: attIds, mode });
       } catch (err) {
-        onDraftChange(prevDraft);
-        setAttachments(prevAtts);
+        onDraftChange(targetSessionId, prevDraft);
+        if (sessionIdRef.current === targetSessionId) {
+          setAttachments(prevAtts);
+        }
         onError(err instanceof Error ? err.message : '消息发送失败');
       } finally {
         setSending(false);
-        textareaRef.current?.focus();
+        if (sessionIdRef.current === targetSessionId) {
+          textareaRef.current?.focus();
+        }
       }
     },
-    [draft, attachments, sending, uploading, onDraftChange, onSend, onError],
+    [sessionId, draft, attachments, sending, uploading, onDraftChange, onSend, onError],
   );
 
   const applySlashHint = (hint: SlashCommandHint) => {
     const needsArg = hint.usage.includes(' ');
-    onDraftChange(needsArg ? `/${hint.name} ` : `/${hint.name}`);
+    onDraftChange(sessionId, needsArg ? `/${hint.name} ` : `/${hint.name}`);
+    setSlashDismissed(false);
     textareaRef.current?.focus();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const keyLike = {
+      key: e.key,
+      keyCode: e.keyCode,
+      shiftKey: e.shiftKey,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      altKey: e.altKey,
+      isComposing: e.nativeEvent.isComposing,
+    };
+
     // Slash popover navigation
-    if (slashHints.length > 0) {
+    if (slashHints.length > 0 && !isImeComposingKey(keyLike, imeRef.current)) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSlashIdx((i) => (i + 1) % slashHints.length);
@@ -160,24 +198,29 @@ export function Composer({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        onDraftChange('');
+        setSlashDismissed(true);
         return;
+      }
+      // On Enter for a partial prefix (e.g. `/` or `/mo`), complete the selected command instead
+      // of sending an incomplete slash token to the LLM. Exact commands (e.g. `/help`) execute directly.
+      if (
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !isExactSlashCommandInput(draft, slashHints)
+      ) {
+        const picked = slashHints[slashIdx];
+        if (picked) {
+          e.preventDefault();
+          applySlashHint(picked);
+          return;
+        }
       }
     }
 
-    const action = resolveComposerKeyAction(
-      {
-        key: e.key,
-        keyCode: e.keyCode,
-        shiftKey: e.shiftKey,
-        ctrlKey: e.ctrlKey,
-        metaKey: e.metaKey,
-        altKey: e.altKey,
-        isComposing: e.nativeEvent.isComposing,
-      },
-      imeRef.current,
-      { isRunning, canSteer },
-    );
+    const action = resolveComposerKeyAction(keyLike, imeRef.current, { isRunning, canSteer });
 
     if (action === 'steer') {
       e.preventDefault();
@@ -240,6 +283,7 @@ export function Composer({
                 role="option"
                 aria-selected={idx === slashIdx}
                 className={`slash-item${idx === slashIdx ? ' active' : ''}`}
+                onMouseEnter={() => setSlashIdx(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   applySlashHint(hint);
@@ -256,9 +300,13 @@ export function Composer({
           className={`composer-card${dragOver ? ' dragover' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
-            setDragOver(true);
+            if (!dragOver) setDragOver(true);
           }}
-          onDragLeave={() => setDragOver(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOver(false);
+            }
+          }}
           onDrop={handleDrop}
         >
           {isRunning && (
@@ -315,7 +363,7 @@ export function Composer({
             className="composer-textarea"
             rows={1}
             value={draft}
-            onChange={(e) => onDraftChange(e.target.value)}
+            onChange={(e) => onDraftChange(sessionId, e.target.value)}
             onKeyDown={handleKeyDown}
             onCompositionStart={() => markCompositionStart(imeRef.current)}
             onCompositionEnd={() => markCompositionEnd(imeRef.current)}
