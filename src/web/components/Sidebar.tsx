@@ -51,6 +51,7 @@ export interface SidebarProps {
   onToggleArchived: () => void;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  onOpenQuickSwitcher: () => void;
   onCollapse: () => void;
   onPinSession: (session: SessionDto) => Promise<void>;
   onRenameSession: (id: string, title: string) => Promise<void>;
@@ -80,6 +81,7 @@ function SessionRow({
   const [renameVal, setRenameVal] = useState(session.title);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const renameDoneRef = useRef(false);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -89,8 +91,18 @@ function SessionRow({
         setConfirmDelete(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        setConfirmDelete(false);
+      }
+    };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [menuOpen]);
 
   const uniqueChannels = useMemo(() => {
@@ -102,11 +114,18 @@ function SessionRow({
   }, [session.linkedChannels]);
 
   const submitRename = async () => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
     const trimmed = renameVal.trim();
     setRenaming(false);
     if (trimmed && trimmed !== session.title) {
       await onRename(trimmed);
     }
+  };
+
+  const cancelRename = () => {
+    renameDoneRef.current = true;
+    setRenaming(false);
   };
 
   return (
@@ -119,10 +138,17 @@ function SessionRow({
             value={renameVal}
             onChange={(e) => setRenameVal(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void submitRename();
-              if (e.key === 'Escape') setRenaming(false);
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void submitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelRename();
+              }
             }}
             onBlur={() => void submitRename()}
+            aria-label="重命名会话"
             autoFocus
           />
         </div>
@@ -189,6 +215,7 @@ function SessionRow({
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false);
+                  renameDoneRef.current = false;
                   setRenameVal(session.title);
                   setRenaming(true);
                 }}
@@ -270,6 +297,7 @@ export function Sidebar({
   onToggleArchived,
   onSelectSession,
   onNewSession,
+  onOpenQuickSwitcher,
   onCollapse,
   onPinSession,
   onRenameSession,
@@ -383,10 +411,15 @@ export function Sidebar({
           className="sb-search"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && search) {
+              setSearch('');
+            }
+          }}
           placeholder="搜索会话标题、目录…"
           aria-label="搜索会话"
         />
-        {search && (
+        {search ? (
           <button
             type="button"
             className="icon-btn sm sb-search-clear"
@@ -394,6 +427,16 @@ export function Sidebar({
             aria-label="清除搜索"
           >
             <X size={12} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="sb-kbd-btn desktop-only"
+            onClick={onOpenQuickSwitcher}
+            title="快速切换会话 (⌘K / Ctrl+K)"
+            aria-label="打开快速切换面板"
+          >
+            ⌘K
           </button>
         )}
       </div>
@@ -415,15 +458,31 @@ export function Sidebar({
       {/* Session List */}
       <div className="sb-list">
         {filtered.length === 0 ? (
-          <div
-            className="subtle"
-            style={{ padding: '28px 14px', textAlign: 'center', fontSize: 'var(--fs-xs)' }}
-          >
-            {search || channelFilter !== 'all'
-              ? '没有匹配的会话'
-              : showArchived
-                ? '暂无已归档会话'
-                : '点击上方「新建会话」开始对话'}
+          <div className="sb-empty">
+            <div>
+              {search || channelFilter !== 'all'
+                ? '没有匹配的会话'
+                : showArchived
+                  ? '暂无已归档会话'
+                  : '还没有会话'}
+            </div>
+            {(search || channelFilter !== 'all') ? (
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => {
+                  setSearch('');
+                  setChannelFilter('all');
+                }}
+              >
+                清除筛选条件
+              </button>
+            ) : !showArchived ? (
+              <button type="button" className="btn xs" onClick={onNewSession}>
+                <Plus size={12} />
+                <span>新建第一个会话</span>
+              </button>
+            ) : null}
           </div>
         ) : (
           <>

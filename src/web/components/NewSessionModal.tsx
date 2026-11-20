@@ -1,6 +1,6 @@
 // Clean New Session modal: optional title, interactive FolderPicker, runner, model & effort.
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Loader2, X } from 'lucide-react';
 import {
   RUNNER_IDS,
@@ -46,9 +46,14 @@ export function NewSessionModal({
   const [backendVariant, setBackendVariant] = useState<BackendVariant>('standard');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
+  // Initialize form ONLY when transitioning from closed -> open (never wipe user input if SSE refreshes runners/preferences mid-edit).
   useEffect(() => {
-    if (!open) return;
+    const opening = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!opening) return;
+
     setTitle('');
     setCwd(preferences?.defaultCwd ?? '');
     const initRunner =
@@ -201,7 +206,15 @@ export function NewSessionModal({
               const nextModel = e.target.value;
               setModel(nextModel);
               const found = models.find((m) => m.id === nextModel);
-              if (found?.modelProvider) setModelProvider(found.modelProvider);
+              setModelProvider(found?.modelProvider ?? '');
+              if (
+                effort &&
+                found?.supportedEfforts &&
+                found.supportedEfforts.length > 0 &&
+                !found.supportedEfforts.includes(effort)
+              ) {
+                setEffort('');
+              }
             }}
           >
             <option value="">跟随 CLI 默认模型</option>

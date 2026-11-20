@@ -16,7 +16,12 @@ import type {
   SessionDto,
   SystemPreferencesDto,
 } from '../../shared/protocol';
-import { api, setUnauthorizedHandler, type SendMessageResponse } from '../api/client';
+import {
+  api,
+  setUnauthorizedHandler,
+  type SendMessageResponse,
+  type SystemPreferencesPatch,
+} from '../api/client';
 import { connectLiveStream } from '../api/live';
 import { makeClientId } from '../utils/format';
 import {
@@ -56,13 +61,14 @@ export interface StoreActions {
     id: string,
     body: { content: string; attachmentIds?: string[]; mode?: 'auto' | 'steer' | 'queue' },
   ) => Promise<SendMessageResponse>;
-  interruptSession: (id: string) => Promise<void>;
+  clearCommandOutput: (sessionId: string) => void;
+  interruptSession: (id: string) => Promise<boolean>;
   refreshRunner: (id: RunnerId) => Promise<void>;
   loadRunners: () => Promise<void>;
   loadChannels: () => Promise<void>;
   loadPairing: () => Promise<void>;
   setWechatQr: (qr: WechatQrState) => void;
-  updatePreferences: (patch: Partial<SystemPreferencesDto>) => Promise<SystemPreferencesDto>;
+  updatePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
   setDraft: (sessionId: string, text: string) => void;
 }
 
@@ -84,6 +90,9 @@ export function StoreProvider({
   const lastSeqRef = useRef(0);
   lastSeqRef.current = state.lastEventSeq;
 
+  const serverEpochRef = useRef<string | null>(null);
+  serverEpochRef.current = state.serverEpoch;
+
   const activeSessionRef = useRef(activeSessionId);
   activeSessionRef.current = activeSessionId;
 
@@ -93,9 +102,10 @@ export function StoreProvider({
   const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info') => {
     const id = makeClientId();
     dispatch({ type: 'TOAST_PUSH', toast: { id, tone, text } });
+    const duration = tone === 'err' || text.includes('\n') || text.length > 60 ? 6000 : 4200;
     setTimeout(() => {
       dispatch({ type: 'TOAST_DISMISS', id });
-    }, 4200);
+    }, duration);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -118,7 +128,11 @@ export function StoreProvider({
   const loadSessions = useCallback(
     async (opts?: { q?: string; channel?: string; archived?: boolean }) => {
       const res = await api.listSessions(opts);
-      dispatch({ type: 'SESSIONS_LOADED', sessions: res.sessions });
+      dispatch({
+        type: 'SESSIONS_LOADED',
+        sessions: res.sessions,
+        archived: opts?.archived,
+      });
     },
     [],
   );
@@ -144,11 +158,12 @@ export function StoreProvider({
   }, []);
 
   const loadBootstrap = useCallback(async () => {
-    const [sessionsRes, statusRes] = await Promise.all([
+    const [sessionsRes, statusRes, pairingRes] = await Promise.all([
       api.listSessions({ archived: false }),
       api.getSystemStatus(),
+      api.getImPairing().catch(() => null),
     ]);
-    dispatch({ type: 'SESSIONS_LOADED', sessions: sessionsRes.sessions });
+    dispatch({ type: 'SESSIONS_LOADED', sessions: sessionsRes.sessions, archived: false });
     dispatch({ type: 'RUNNERS_SET', runners: statusRes.runners });
     dispatch({ type: 'CHANNELS_SET', channels: statusRes.channels });
     dispatch({ type: 'PREFERENCES_SET', preferences: statusRes.preferences });
@@ -157,6 +172,13 @@ export function StoreProvider({
       pending: statusRes.outboxPending,
       failed: statusRes.outboxFailed,
     });
+    if (pairingRes) {
+      dispatch({
+        type: 'PAIRING_SET',
+        pending: pairingRes.pending,
+        allowlist: pairingRes.allowlist,
+      });
+    }
   }, []);
 
   const login = useCallback(
@@ -201,6 +223,7 @@ export function StoreProvider({
     return connectLiveStream({
       enabled: canConnect,
       getLastSeq: () => lastSeqRef.current,
+      getServerEpoch: () => serverEpochRef.current,
       onEvent: (envelope) => {
         dispatch({ type: 'LIVE_EVENT', envelope });
       },
@@ -251,6 +274,7 @@ export function StoreProvider({
     async (id: string) => {
       const res = await api.clearSession(id);
       dispatch({ type: 'SESSION_UPSERT', session: res.session });
+      dispatch({ type: 'COMMAND_OUTPUT_SET', sessionId: id, output: null });
       await hydrateSession(id);
       return res.session;
     },
@@ -271,6 +295,10 @@ export function StoreProvider({
     return res.messages.length > 0;
   }, []);
 
+  const clearCommandOutput = useCallback((sessionId: string) => {
+    dispatch({ type: 'COMMAND_OUTPUT_SET', sessionId, output: null });
+  }, []);
+
   const sendMessage = useCallback(
     async (
       id: string,
@@ -283,9 +311,28 @@ export function StoreProvider({
       }
       if (res.action === 'command') {
         if (res.commandReply) {
-          pushToast(res.commandReply, 'info');
+          if (!res.message) {
+            dispatch({
+              type: 'COMMAND_OUTPUT_SET',
+              sessionId: id,
+              output: {
+                id: makeClientId(),
+                command: body.content.trim(),
+                reply: res.commandReply,
+                createdAt: Date.now(),
+              },
+            });
+            if (!res.commandReply.includes('\n')) {
+              pushToast(res.commandReply, 'info');
+            }
+          } else {
+            dispatch({ type: 'COMMAND_OUTPUT_SET', sessionId: id, output: null });
+            pushToast(res.commandReply, 'ok');
+          }
         }
         await hydrateSession(id).catch(() => undefined);
+      } else {
+        dispatch({ type: 'COMMAND_OUTPUT_SET', sessionId: id, output: null });
       }
       return res;
     },
@@ -293,7 +340,8 @@ export function StoreProvider({
   );
 
   const interruptSession = useCallback(async (id: string) => {
-    await api.interruptSession(id);
+    const res = await api.interruptSession(id);
+    return res.interrupted;
   }, []);
 
   const refreshRunner = useCallback(async (id: RunnerId) => {
@@ -305,7 +353,7 @@ export function StoreProvider({
     dispatch({ type: 'WECHAT_QR_SET', qr });
   }, []);
 
-  const updatePreferences = useCallback(async (patch: Partial<SystemPreferencesDto>) => {
+  const updatePreferences = useCallback(async (patch: SystemPreferencesPatch) => {
     const res = await api.updateSystemPreferences(patch);
     dispatch({ type: 'PREFERENCES_SET', preferences: res.preferences });
     return res.preferences;
@@ -331,6 +379,7 @@ export function StoreProvider({
       hydrateSession,
       loadEarlierMessages,
       sendMessage,
+      clearCommandOutput,
       interruptSession,
       refreshRunner,
       loadRunners,
@@ -355,6 +404,7 @@ export function StoreProvider({
       hydrateSession,
       loadEarlierMessages,
       sendMessage,
+      clearCommandOutput,
       interruptSession,
       refreshRunner,
       loadRunners,

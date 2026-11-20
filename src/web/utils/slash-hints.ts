@@ -13,15 +13,11 @@ export interface SlashCommandHint {
 const SLASH_HINTS: readonly SlashCommandHint[] = [
   { name: 'clear', usage: '/clear', description: '清空当前会话上下文并重新开始', webPrimary: true },
   { name: 'stop', usage: '/stop', description: '立即中断正在执行的轮次', webPrimary: true },
-  { name: 'model', usage: '/model <模型名>', description: '查看或切换当前模型', webPrimary: true },
-  { name: 'effort', usage: '/effort <low|medium|high|xhigh>', description: '调整推理强度', webPrimary: true },
-  { name: 'new', usage: '/new [标题]', description: '新建一个独立会话', webPrimary: true },
+  { name: 'model', usage: '/model [runner] <模型名>', description: '查看或切换当前引擎/模型', webPrimary: true },
+  { name: 'effort', usage: '/effort <low|medium|high|xhigh|default>', description: '调整推理强度', webPrimary: true },
+  { name: 'new', usage: '/new [标题]', description: '新建并切换到一个独立会话', webPrimary: true },
   { name: 'status', usage: '/status', description: '查看当前会话与 Runner 状态', webPrimary: true },
   { name: 'help', usage: '/help', description: '查看所有可用命令', webPrimary: true },
-  { name: 'sessions', usage: '/sessions', description: '列出最近会话', webPrimary: false },
-  { name: 'bind', usage: '/bind <sessionId>', description: '绑定 IM 渠道到指定会话', webPrimary: false },
-  { name: 'unbind', usage: '/unbind', description: '解除当前 IM 渠道绑定', webPrimary: false },
-  { name: 'mention', usage: '/mention <on|off>', description: '开关群聊 @提及 触发要求', webPrimary: false },
 ];
 
 const UNIX_PATH_PREFIXES = new Set([
@@ -70,4 +66,19 @@ export function matchSlashHints(input: string): SlashCommandHint[] {
       KNOWN_SLASH_COMMANDS.includes(h.name) &&
       (h.name.startsWith(lower) || h.description.toLowerCase().includes(lower)),
   );
+}
+
+/**
+ * True when the user has already typed a complete known slash command (e.g. `/help`, `/model`)
+ * rather than a partial prefix (e.g. `/` or `/mo`), so Enter executes instead of autocompleting.
+ */
+export function isExactSlashCommandInput(
+  input: string,
+  hints: readonly SlashCommandHint[],
+): boolean {
+  const trimmed = input.trim().toLowerCase();
+  if (!trimmed.startsWith('/')) return false;
+  const cmd = trimmed.slice(1);
+  if (!cmd) return false;
+  return hints.some((h) => h.name === cmd);
 }

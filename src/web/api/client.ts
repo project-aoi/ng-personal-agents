@@ -64,6 +64,14 @@ export interface OutboxListResponse {
   counts: { pending: number; failed: number };
 }
 
+export interface SystemPreferencesPatch {
+  defaultCwd?: string;
+  defaultRunner?: RunnerId;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  maxConcurrentTurns?: number;
+}
+
 type UnauthorizedHandler = () => void;
 let onUnauthorizedHandler: UnauthorizedHandler | null = null;
 
@@ -417,7 +425,7 @@ export const api = {
 
   getSystemStatus: () => request<SystemStatusDto>('/api/system/status'),
 
-  updateSystemPreferences: (patch: Partial<SystemPreferencesDto>) =>
+  updateSystemPreferences: (patch: SystemPreferencesPatch) =>
     request<{ preferences: SystemPreferencesDto }>('/api/system/preferences', {
       method: 'PUT',
       body: JSON.stringify(patch),

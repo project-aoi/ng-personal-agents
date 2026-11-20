@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isSafeImageUrl,
   isSafeLinkHref,
+  resolveMarkdownImageUrl,
   splitMarkdownBlocks,
 } from '../../src/web/utils/markdown-blocks';
 
@@ -69,7 +70,49 @@ describe('splitMarkdownBlocks (O(tail) streaming memoization)', () => {
     expect(isSafeLinkHref('https://example.com')).toBe(true);
     expect(isSafeLinkHref('mailto:owner@example.com')).toBe(true);
     expect(isSafeLinkHref('/transcripts/sess_1')).toBe(true);
+    expect(isSafeLinkHref('//evil.com/phish')).toBe(false);
     expect(isSafeLinkHref('javascript:alert(1)')).toBe(false);
     expect(isSafeLinkHref('vbscript:msgbox(1)')).toBe(false);
+    expect(isSafeImageUrl('/api/attachments/sess_1/../../etc/passwd')).toBe(false);
+  });
+
+  it('safely rewrites daemon attachment & relative date image paths while blocking traversal and arbitrary files', () => {
+    expect(
+      resolveMarkdownImageUrl(
+        '/home/desktop/.ng-personal-agents/attachments/sess_1/2026-11-20/att_1-plot.png',
+      ),
+    ).toBe('/api/attachments/sess_1/2026-11-20/att_1-plot.png');
+
+    expect(
+      resolveMarkdownImageUrl(
+        'file:///home/desktop/.ng-personal-agents/attachments/sess_1/2026-11-20/att_2-photo.webp',
+      ),
+    ).toBe('/api/attachments/sess_1/2026-11-20/att_2-photo.webp');
+
+    expect(
+      resolveMarkdownImageUrl('./2026-11-20/att_3-screen.jpg', { sessionId: 'sess_1' }),
+    ).toBe('/api/attachments/sess_1/2026-11-20/att_3-screen.jpg');
+
+    expect(
+      resolveMarkdownImageUrl('chart.png', {
+        sessionId: 'sess_1',
+        attachments: [
+          {
+            name: 'chart.png',
+            path: '/data/attachments/sess_1/2026-11-20/att_4-chart.png',
+            url: '/api/attachments/sess_1/2026-11-20/att_4-chart.png',
+            isImage: true,
+          },
+        ],
+      }),
+    ).toBe('/api/attachments/sess_1/2026-11-20/att_4-chart.png');
+
+    // Fail-closed on traversal, SVG, dangerous schemes, and arbitrary local paths
+    expect(resolveMarkdownImageUrl('../secret.png', { sessionId: 'sess_1' })).toBeNull();
+    expect(resolveMarkdownImageUrl('/etc/passwd', { sessionId: 'sess_1' })).toBeNull();
+    expect(
+      resolveMarkdownImageUrl('2026-11-20/xss.svg', { sessionId: 'sess_1' }),
+    ).toBeNull();
+    expect(resolveMarkdownImageUrl('javascript:alert(1)')).toBeNull();
   });
 });

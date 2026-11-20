@@ -678,6 +678,40 @@ kbd {
   transform: translateY(-50%);
 }
 
+.sb-kbd-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--bg);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.sb-kbd-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.sb-empty {
+  padding: 28px 14px;
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
 .sb-filters {
   display: flex;
   gap: 4px;
@@ -814,8 +848,9 @@ kbd {
 }
 
 .sb-item:hover .sb-item-menu-btn,
+.sb-item:focus-within .sb-item-menu-btn,
 .sb-item.active .sb-item-menu-btn,
-.sb-item-menu-btn[aria-expanded='true'] {
+.sb-item-menu-btn:has([aria-expanded='true']) {
   opacity: 1;
 }
 
@@ -1631,6 +1666,16 @@ kbd {
   background: var(--surface);
   border-color: var(--border);
   color: var(--text);
+}
+
+.md-copy-btn[data-copied='1'] {
+  color: var(--emerald);
+  border-color: color-mix(in srgb, var(--emerald) 35%, var(--border));
+  background: var(--emerald-soft);
+}
+
+.md-copy-btn[data-copied='0'] {
+  color: var(--crimson);
 }
 
 .md-prose pre {
@@ -2462,6 +2507,113 @@ kbd {
   pointer-events: none;
 }
 
+.cwd-popover {
+  left: 0;
+  right: auto;
+  width: min(420px, calc(100vw - 24px));
+}
+
+.archived-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--fs-xs);
+}
+
+.cmd-reply-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.cmd-reply-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+}
+
+.cmd-reply-body {
+  padding: 10px 13px;
+  font-size: var(--fs-sm);
+}
+
+.cmd-reply-body .md-prose {
+  font-size: var(--fs-sm);
+}
+
+.kbd-pill {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.empty-hints {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.empty-inline-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px dashed var(--border);
+  background: var(--bg);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.tr-frontmatter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 9px 12px;
+  margin-bottom: 18px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  font-size: var(--fs-xs);
+}
+
+.details-toggle {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.details-toggle summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.details-toggle summary:hover {
+  color: var(--text);
+}
+
 .toast {
   pointer-events: auto;
   display: flex;
@@ -2474,7 +2626,15 @@ kbd {
   background: var(--surface);
   color: var(--text);
   font-size: var(--fs-xs);
+  line-height: 1.48;
   box-shadow: var(--shadow-2);
+}
+
+.toast-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-width: 0;
+  flex: 1;
 }
 
 .toast.ok {
@@ -2620,6 +2780,16 @@ kbd {
 
   .model-trigger {
     max-width: 165px;
+  }
+
+  .model-popover,
+  .cwd-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: calc(var(--header-h) + 6px);
+    width: auto;
+    max-height: calc(100dvh - var(--header-h) - 24px);
   }
 
   .toast-host {

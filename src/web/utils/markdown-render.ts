@@ -17,7 +17,11 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 import { Marked, Renderer, type Tokens } from 'marked';
-import { isSafeImageUrl, isSafeLinkHref } from './markdown-blocks';
+import {
+  isSafeLinkHref,
+  resolveMarkdownImageUrl,
+  type MarkdownImageContext,
+} from './markdown-blocks';
 
 hljs.registerLanguage('typescript', typescript);
 hljs.registerLanguage('ts', typescript);
@@ -56,6 +60,7 @@ function escapeHtml(text: string): string {
 }
 
 const renderer = new Renderer();
+let activeImageCtx: MarkdownImageContext | undefined;
 
 renderer.code = function ({ text, lang }: Tokens.Code): string {
   const cleanLang = (lang ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
@@ -70,7 +75,7 @@ renderer.code = function ({ text, lang }: Tokens.Code): string {
     highlighted = escapeHtml(text);
   }
   const langLabel = escapeHtml(cleanLang || 'text');
-  return `<div class="md-code-wrap"><div class="md-code-bar"><span class="md-code-lang">${langLabel}</span><button type="button" class="md-copy-btn" data-copy-code="1">复制</button></div><pre><code class="hljs${cleanLang ? ` language-${langLabel}` : ''}">${highlighted}</code></pre></div>`;
+  return `<div class="md-code-wrap"><div class="md-code-bar"><span class="md-code-lang">${langLabel}</span><button type="button" class="md-copy-btn" data-copy-code="1" aria-label="复制代码">复制</button></div><pre><code class="hljs${cleanLang ? ` language-${langLabel}` : ''}">${highlighted}</code></pre></div>`;
 };
 
 renderer.link = function ({ href, title, tokens }: Tokens.Link): string {
@@ -86,10 +91,11 @@ renderer.link = function ({ href, title, tokens }: Tokens.Link): string {
 };
 
 renderer.image = function ({ href, title, text }: Tokens.Image): string {
-  if (!href || !isSafeImageUrl(href)) {
+  const resolved = href ? resolveMarkdownImageUrl(href, activeImageCtx) : null;
+  if (!resolved) {
     return `<span class="subtle">[图片: ${escapeHtml(text || href || '')}]</span>`;
   }
-  const safeSrc = escapeHtml(href);
+  const safeSrc = escapeHtml(resolved);
   const safeAlt = escapeHtml(text || '');
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
   return `<img src="${safeSrc}" alt="${safeAlt}"${titleAttr} loading="lazy" data-lightbox-img="1" />`;
@@ -127,10 +133,15 @@ const markedInstance = new Marked({
 });
 
 const PURIFY_CONFIG = {
-  ADD_ATTR: ['target', 'rel', 'data-copy-code', 'data-lightbox-img', 'loading'],
+  ADD_ATTR: ['target', 'rel', 'data-copy-code', 'data-lightbox-img', 'loading', 'aria-label'],
 };
 
-export function renderMarkdownBlockHtml(block: string): string {
-  const rawHtml = markedInstance.parse(block, { async: false });
-  return DOMPurify.sanitize(rawHtml, PURIFY_CONFIG);
+export function renderMarkdownBlockHtml(block: string, imageCtx?: MarkdownImageContext): string {
+  activeImageCtx = imageCtx;
+  try {
+    const rawHtml = markedInstance.parse(block, { async: false });
+    return DOMPurify.sanitize(rawHtml, PURIFY_CONFIG);
+  } finally {
+    activeImageCtx = undefined;
+  }
 }

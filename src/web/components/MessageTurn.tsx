@@ -4,11 +4,13 @@
 import { memo, useState } from 'react';
 import { AlertTriangle, Check, Copy, FileText } from 'lucide-react';
 import type { ActiveTurnSnapshot, AttachmentMeta, MessageDto } from '../../shared/protocol';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   formatBytes,
   formatClock,
   formatDurationMs,
   formatTokenCount,
+  formatTurnStatus,
   runnerLabel,
 } from '../utils/format';
 import { ChannelBadge } from './Icons';
@@ -68,7 +70,8 @@ export const MessageTurn = memo(function MessageTurn({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    void navigator.clipboard?.writeText(message.content).then(() => {
+    void copyTextToClipboard(message.content).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
@@ -96,6 +99,7 @@ export const MessageTurn = memo(function MessageTurn({
           {message.senderName && <span>{message.senderName}</span>}
           {message.status === 'steered' && <span className="badge warn">已插话引导</span>}
           {message.status === 'queued' && <span className="badge warn">排队等待</span>}
+          {message.status === 'interrupted' && <span className="badge neutral">已中断</span>}
           <span className="tabular">{formatClock(message.createdAt)}</span>
         </div>
         {message.content.trim().length > 0 && (
@@ -110,6 +114,13 @@ export const MessageTurn = memo(function MessageTurn({
   const trace = message.trace;
   const usage = trace?.usage;
   const totalTokens = usage ? usage.inputTokens + usage.outputTokens : 0;
+  const trimmedContent = message.content.trim();
+  // Avoid duplicating `Error: <msg>` prose when the exact same message is shown in `.turn-error-box`.
+  const isDuplicateErrorProse =
+    message.status === 'error' &&
+    Boolean(trace?.error) &&
+    (trimmedContent === trace?.error?.trim() || trimmedContent === `Error: ${trace?.error?.trim()}`);
+  const showProse = trimmedContent.length > 0 && !isDuplicateErrorProse;
 
   return (
     <article className="turn-ai">
@@ -125,22 +136,25 @@ export const MessageTurn = memo(function MessageTurn({
           )}
           <span className="subtle tabular">{formatClock(message.createdAt)}</span>
           {message.status === 'interrupted' && <span className="badge warn">已中断</span>}
+          {message.status === 'error' && <span className="badge err">执行出错</span>}
         </div>
-        <div className="turn-ai-actions">
-          <button
-            type="button"
-            className="icon-btn sm"
-            onClick={handleCopy}
-            title="复制 Markdown 原文"
-            aria-label="复制 Markdown 原文"
-          >
-            {copied ? (
-              <Check size={13} style={{ color: 'var(--emerald)' }} />
-            ) : (
-              <Copy size={13} />
-            )}
-          </button>
-        </div>
+        {trimmedContent.length > 0 && (
+          <div className="turn-ai-actions">
+            <button
+              type="button"
+              className="icon-btn sm"
+              onClick={handleCopy}
+              title={copied ? '已复制' : '复制 Markdown 原文'}
+              aria-label="复制 Markdown 原文"
+            >
+              {copied ? (
+                <Check size={13} style={{ color: 'var(--emerald)' }} />
+              ) : (
+                <Copy size={13} />
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {trace && (
@@ -148,12 +162,17 @@ export const MessageTurn = memo(function MessageTurn({
           thinkingText={trace.thinkingText}
           tools={trace.tools}
           isLive={false}
-          hasProse={message.content.trim().length > 0}
+          hasProse={showProse}
         />
       )}
 
-      {message.content.trim().length > 0 && (
-        <StreamingMarkdown content={message.content} onImageClick={onImageClick} />
+      {showProse && (
+        <StreamingMarkdown
+          content={message.content}
+          sessionId={message.sessionId}
+          attachments={message.attachments}
+          onImageClick={onImageClick}
+        />
       )}
 
       <AttachmentsList attachments={message.attachments} onImageClick={onImageClick} />
@@ -195,6 +214,7 @@ export function LiveTurnView({
 }) {
   const hasProse = turn.partialText.trim().length > 0;
   const hasTrace = turn.thinkingText.trim().length > 0 || turn.tools.length > 0;
+  const formattedStatus = formatTurnStatus(turn.status);
 
   return (
     <article className="turn-ai" aria-live="polite">
@@ -207,8 +227,10 @@ export function LiveTurnView({
           {turn.sourceChannel !== 'web' && (
             <ChannelBadge channel={turn.sourceChannel} compact />
           )}
-          {turn.status && turn.status !== 'running' && (
-            <span className="badge warn">{turn.status}</span>
+          {formattedStatus.isAlert ? (
+            <span className="badge warn">{formattedStatus.text}</span>
+          ) : (
+            <span className="subtle">{formattedStatus.text}</span>
           )}
         </div>
       </div>
@@ -221,7 +243,11 @@ export function LiveTurnView({
       />
 
       {hasProse ? (
-        <StreamingMarkdown content={turn.partialText} onImageClick={onImageClick} />
+        <StreamingMarkdown
+          content={turn.partialText}
+          sessionId={turn.sessionId}
+          onImageClick={onImageClick}
+        />
       ) : !hasTrace ? (
         <div className="live-thinking-pulse">
           <span className="typing-dots" aria-hidden="true">
@@ -229,13 +255,7 @@ export function LiveTurnView({
             <span />
             <span />
           </span>
-          <span>
-            {turn.status === 'interrupting'
-              ? '正在中断当前执行…'
-              : turn.status && turn.status !== 'running'
-                ? turn.status
-                : '正在等待模型响应…'}
-          </span>
+          <span>{formattedStatus.text}</span>
         </div>
       ) : null}
     </article>

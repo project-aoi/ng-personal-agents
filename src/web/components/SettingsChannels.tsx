@@ -2,7 +2,7 @@
 // Unified cards for Feishu, Telegram, QQ, WeChat (with inline QR modal reacting to SSE wechat_qr),
 // pairing approval / code generation / allowlist revoke, and bound session routing table.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   KeyRound,
@@ -26,6 +26,15 @@ import {
 } from '../../shared/protocol';
 import { api, type BindingRecordDto } from '../api/client';
 import type { WechatQrState } from '../state/reducer';
+import {
+  buildChannelConfigPayload,
+  defaultChannelForm,
+  FEISHU_DOMAIN_CN,
+  FEISHU_DOMAIN_LARK,
+  formatSecretPlaceholder,
+  hydrateChannelForm,
+  type ChannelFormState,
+} from '../utils/channel-config';
 import { channelLabel, formatDateTime, formatRelativeTime } from '../utils/format';
 import { ChannelBadge, ChannelStateBadge } from './Icons';
 
@@ -40,51 +49,6 @@ export interface SettingsChannelsProps {
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
-interface ChannelFormState {
-  loaded: boolean;
-  enabled: boolean;
-  // Feishu
-  appId: string;
-  appSecret: string;
-  apiDomain: string;
-  streamingCard: boolean;
-  replyThreadingMode: string;
-  // Telegram
-  botToken: string;
-  proxyUrl: string;
-  liveStream: boolean;
-  // WeChat
-  ilinkBotId: string;
-  baseUrl: string;
-  cdnBaseUrl: string;
-}
-
-function defaultForm(): ChannelFormState {
-  return {
-    loaded: false,
-    enabled: false,
-    appId: '',
-    appSecret: '',
-    apiDomain: 'feishu',
-    streamingCard: true,
-    replyThreadingMode: 'auto',
-    botToken: '',
-    proxyUrl: '',
-    liveStream: true,
-    ilinkBotId: '',
-    baseUrl: '',
-    cdnBaseUrl: '',
-  };
-}
-
-function asStr(v: unknown, fallback = ''): string {
-  return typeof v === 'string' ? v : fallback;
-}
-
-function asBool(v: unknown, fallback: boolean): boolean {
-  return typeof v === 'boolean' ? v : fallback;
-}
-
 export function SettingsChannels({
   channels,
   sessions,
@@ -96,16 +60,17 @@ export function SettingsChannels({
   onToast,
 }: SettingsChannelsProps) {
   const [forms, setForms] = useState<Record<ChannelId, ChannelFormState>>({
-    feishu: defaultForm(),
-    telegram: defaultForm(),
-    qq: defaultForm(),
-    wechat: defaultForm(),
+    feishu: defaultChannelForm(),
+    telegram: defaultChannelForm(),
+    qq: defaultChannelForm(),
+    wechat: defaultChannelForm(),
   });
   const [savingCh, setSavingCh] = useState<ChannelId | null>(null);
   const [testingCh, setTestingCh] = useState<ChannelId | null>(null);
   const [testNotes, setTestNotes] = useState<Partial<Record<ChannelId, { ok: boolean; detail: string }>>>({});
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [qrStarting, setQrStarting] = useState(false);
+  const prevQrStateRef = useRef(wechatQr.state);
 
   // Pairing controls
   const [manualCode, setManualCode] = useState('');
@@ -140,22 +105,7 @@ export function SettingsChannels({
       const next = { ...prev };
       for (const [ch, detail] of entries) {
         if (!detail) continue;
-        const cfg = detail.config ?? {};
-        next[ch] = {
-          loaded: true,
-          enabled: detail.channel.enabled,
-          appId: asStr(cfg['appId']),
-          appSecret: '', // Keep blank so untouched secrets stay preserved
-          apiDomain: asStr(cfg['apiDomain'], 'feishu'),
-          streamingCard: asBool(cfg['streamingCard'], true),
-          replyThreadingMode: asStr(cfg['replyThreadingMode'], 'auto'),
-          botToken: '', // Keep blank so untouched secrets stay preserved
-          proxyUrl: asStr(cfg['proxyUrl']),
-          liveStream: asBool(cfg['liveStream'], true),
-          ilinkBotId: asStr(cfg['ilinkBotId']),
-          baseUrl: asStr(cfg['baseUrl']),
-          cdnBaseUrl: asStr(cfg['cdnBaseUrl']),
-        };
+        next[ch] = hydrateChannelForm(detail.channel, detail.config ?? {});
       }
       return next;
     });
@@ -185,14 +135,27 @@ export function SettingsChannels({
     }
   }, [sessions, newBind.sessionId]);
 
-  // Reload WeChat config once QR login confirms
+  // Reload WeChat config ONLY when transitioning into `confirmed` (never spam toast on remount)
   useEffect(() => {
-    if (wechatQr.state === 'confirmed') {
+    const prev = prevQrStateRef.current;
+    prevQrStateRef.current = wechatQr.state;
+    if (prev !== 'confirmed' && wechatQr.state === 'confirmed') {
       void onRefreshChannels();
       void loadChannelDetails();
+      void onRefreshPairing();
       onToast('微信扫码登录成功', 'ok');
     }
-  }, [wechatQr.state, onRefreshChannels, loadChannelDetails, onToast]);
+  }, [wechatQr.state, onRefreshChannels, loadChannelDetails, onRefreshPairing, onToast]);
+
+  // Close WeChat QR modal on Escape
+  useEffect(() => {
+    if (!qrModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setQrModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [qrModalOpen]);
 
   const patchForm = (ch: ChannelId, patch: Partial<ChannelFormState>) => {
     setForms((prev) => ({ ...prev, [ch]: { ...prev[ch], ...patch } }));
@@ -203,30 +166,10 @@ export function SettingsChannels({
     const f = forms[ch];
     setSavingCh(ch);
     try {
-      const payload: Record<string, unknown> = { enabled: f.enabled };
-      if (ch === 'feishu') {
-        payload['appId'] = f.appId.trim();
-        if (f.appSecret.trim()) payload['appSecret'] = f.appSecret.trim();
-        payload['apiDomain'] = f.apiDomain;
-        payload['streamingCard'] = f.streamingCard;
-        payload['replyThreadingMode'] = f.replyThreadingMode;
-      } else if (ch === 'telegram') {
-        if (f.botToken.trim()) payload['botToken'] = f.botToken.trim();
-        payload['proxyUrl'] = f.proxyUrl.trim();
-        payload['liveStream'] = f.liveStream;
-      } else if (ch === 'qq') {
-        payload['appId'] = f.appId.trim();
-        if (f.appSecret.trim()) payload['appSecret'] = f.appSecret.trim();
-      } else if (ch === 'wechat') {
-        if (f.botToken.trim()) payload['botToken'] = f.botToken.trim();
-        if (f.ilinkBotId.trim()) payload['ilinkBotId'] = f.ilinkBotId.trim();
-        if (f.baseUrl.trim()) payload['baseUrl'] = f.baseUrl.trim();
-        if (f.cdnBaseUrl.trim()) payload['cdnBaseUrl'] = f.cdnBaseUrl.trim();
-      }
-
+      const payload = buildChannelConfigPayload(ch, f);
       await api.updateImChannel(ch, payload);
       patchForm(ch, { appSecret: '', botToken: '' });
-      await onRefreshChannels();
+      await Promise.all([onRefreshChannels(), loadChannelDetails()]);
       onToast(`${channelLabel(ch)} 配置已保存`, 'ok');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存渠道配置失败', 'err');
@@ -361,9 +304,16 @@ export function SettingsChannels({
           const isSaving = savingCh === ch;
           const isTesting = testingCh === ch;
           const note = testNotes[ch];
-          const secretPlaceholder = status?.hasCredentials
-            ? '已配置（留空保持不变）'
-            : '请输入凭据';
+          const isAppSecretChannel = ch === 'feishu' || ch === 'qq';
+          const secretPlaceholder = formatSecretPlaceholder(
+            isAppSecretChannel ? f.hasAppSecret : f.hasBotToken,
+            isAppSecretChannel ? f.appSecretMasked : f.botTokenMasked,
+            status?.hasCredentials,
+          );
+          const isCustomFeishuDomain =
+            ch === 'feishu' &&
+            f.apiDomain !== FEISHU_DOMAIN_CN &&
+            f.apiDomain !== FEISHU_DOMAIN_LARK;
 
           return (
             <section key={ch} className="card">
@@ -427,8 +377,11 @@ export function SettingsChannels({
                         value={f.apiDomain}
                         onChange={(e) => patchForm('feishu', { apiDomain: e.target.value })}
                       >
-                        <option value="feishu">飞书（feishu.cn）</option>
-                        <option value="lark">Lark（larksuite.com）</option>
+                        <option value={FEISHU_DOMAIN_CN}>飞书（open.feishu.cn）</option>
+                        <option value={FEISHU_DOMAIN_LARK}>Lark（open.larksuite.com）</option>
+                        {isCustomFeishuDomain && (
+                          <option value={f.apiDomain}>{f.apiDomain}（自定义）</option>
+                        )}
                       </select>
                     </div>
                     <div className="field">
@@ -436,7 +389,11 @@ export function SettingsChannels({
                       <select
                         className="select"
                         value={f.replyThreadingMode}
-                        onChange={(e) => patchForm('feishu', { replyThreadingMode: e.target.value })}
+                        onChange={(e) =>
+                          patchForm('feishu', {
+                            replyThreadingMode: e.target.value === 'agent' ? 'agent' : 'auto',
+                          })
+                        }
                       >
                         <option value="auto">自动（群聊话题）</option>
                         <option value="agent">按话题拆分会话</option>
@@ -449,8 +406,22 @@ export function SettingsChannels({
                       type="button"
                       role="switch"
                       aria-checked={f.streamingCard}
+                      aria-label="CardKit 流式卡片输出"
                       className="switch"
                       onClick={() => patchForm('feishu', { streamingCard: !f.streamingCard })}
+                    >
+                      <span className="switch-thumb" />
+                    </button>
+                  </div>
+                  <div className="row-between">
+                    <span className="field-label">任务进度卡片（工具轨迹 + 停止按钮）</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={f.progressCard}
+                      aria-label="任务进度卡片"
+                      className="switch"
+                      onClick={() => patchForm('feishu', { progressCard: !f.progressCard })}
                     >
                       <span className="switch-thumb" />
                     </button>
@@ -485,6 +456,7 @@ export function SettingsChannels({
                       type="button"
                       role="switch"
                       aria-checked={f.liveStream}
+                      aria-label="实时流式编辑消息"
                       className="switch"
                       onClick={() => patchForm('telegram', { liveStream: !f.liveStream })}
                     >
@@ -554,6 +526,29 @@ export function SettingsChannels({
                       />
                     </div>
                   </div>
+                  <details className="details-toggle">
+                    <summary>高级端点配置（Base URL / CDN）</summary>
+                    <div className="grid-2" style={{ gap: 10, marginTop: 8 }}>
+                      <div className="field">
+                        <label className="field-label">API Base URL</label>
+                        <input
+                          className="input mono"
+                          value={f.baseUrl}
+                          onChange={(e) => patchForm('wechat', { baseUrl: e.target.value })}
+                          placeholder="https://ilinkai.weixin.qq.com"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">CDN Base URL（可选）</label>
+                        <input
+                          className="input mono"
+                          value={f.cdnBaseUrl}
+                          onChange={(e) => patchForm('wechat', { cdnBaseUrl: e.target.value })}
+                          placeholder="留空使用默认 CDN"
+                        />
+                      </div>
+                    </div>
+                  </details>
                 </div>
               )}
 
@@ -604,7 +599,7 @@ export function SettingsChannels({
             <div>
               <h2 className="card-title">访问安全 · 配对与白名单</h2>
               <p className="card-sub">
-                Telegram 与 QQ 默认拒绝陌生会话，须经配对码批准后才可触发本机 CLI 执行。
+                Telegram、QQ 与微信默认拒绝陌生会话，须经配对码批准后才可触发本机 CLI 执行。
               </p>
             </div>
           </div>
@@ -624,6 +619,14 @@ export function SettingsChannels({
             >
               <KeyRound size={11} />
               <span>生成 QQ 配对码</span>
+            </button>
+            <button
+              type="button"
+              className="btn xs"
+              onClick={() => void handleGenerateCode('wechat')}
+            >
+              <KeyRound size={11} />
+              <span>生成微信配对码</span>
             </button>
           </div>
         </div>
@@ -662,7 +665,15 @@ export function SettingsChannels({
             style={{ maxWidth: 220 }}
             value={manualCode}
             onChange={(e) => setManualCode(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter' && manualCode.trim()) {
+                e.preventDefault();
+                void handleApproveCode(manualCode);
+              }
+            }}
             placeholder="输入 6 位配对码批准…"
+            aria-label="配对码"
           />
           <button
             type="button"
@@ -726,7 +737,7 @@ export function SettingsChannels({
         <div className="field">
           <span className="field-label">已授权白名单（{pairing.allowlist.length}）</span>
           {pairing.allowlist.length === 0 ? (
-            <span className="field-hint">暂无已授权的 Telegram / QQ 会话。</span>
+            <span className="field-hint">暂无已授权的 Telegram / QQ / 微信会话。</span>
           ) : (
             <div className="data-table-wrap">
               <table className="data-table">
@@ -835,7 +846,7 @@ export function SettingsChannels({
                   className="input mono"
                   value={newBind.chatId}
                   onChange={(e) => setNewBind((b) => ({ ...b, chatId: e.target.value }))}
-                  placeholder="oc_xxx / chat_id"
+                  placeholder="oc_xxx / c2c:xxx / chat_id"
                 />
               </div>
               <div className="field">
@@ -844,7 +855,9 @@ export function SettingsChannels({
                   className="select"
                   value={newBind.sessionId}
                   onChange={(e) => setNewBind((b) => ({ ...b, sessionId: e.target.value }))}
+                  disabled={sessions.length === 0}
                 >
+                  {sessions.length === 0 && <option value="">请先新建会话</option>}
                   {sessions.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.title}
@@ -894,8 +907,10 @@ export function SettingsChannels({
         )}
 
         {bindings.length === 0 ? (
-          <div className="field-hint">
-            暂无 IM 路由记录。在飞书 / Telegram / QQ / 微信向 Bot 发消息后，路由会自动出现在这里。
+          <div className="empty-inline-box">
+            <span>
+              暂无 IM 路由记录。在飞书 / Telegram / QQ / 微信向 Bot 发消息后，路由会自动出现在这里，也可以点击上方「新增绑定」手动关联。
+            </span>
           </div>
         ) : (
           <div className="data-table-wrap">
@@ -912,103 +927,113 @@ export function SettingsChannels({
                 </tr>
               </thead>
               <tbody>
-                {bindings.map((b) => (
-                  <tr key={b.bindingKey}>
-                    <td>
-                      <div className="row-gap" style={{ gap: 6 }}>
-                        <ChannelBadge channel={b.channel} compact />
-                        <span style={{ fontWeight: 550 }}>{b.chatName || b.chatId}</span>
-                      </div>
-                      <div className="mono subtle" style={{ fontSize: 10.5, marginTop: 2 }}>
-                        {b.chatType} · {b.bindingKey}
-                      </div>
-                    </td>
-                    <td>
-                      <select
-                        className="select"
-                        style={{ height: 28, fontSize: 'var(--fs-xs)', minWidth: 140 }}
-                        value={b.sessionId}
-                        onChange={(e) =>
-                          void handleUpdateBinding(b.bindingKey, { sessionId: e.target.value })
-                        }
-                      >
-                        {sessions.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.title}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={b.requireMention}
-                        className="switch"
-                        onClick={() =>
-                          void handleUpdateBinding(b.bindingKey, {
-                            requireMention: !b.requireMention,
-                          })
-                        }
-                      >
-                        <span className="switch-thumb" />
-                      </button>
-                    </td>
-                    <td>
-                      <select
-                        className="select"
-                        style={{ height: 28, fontSize: 'var(--fs-xs)', width: 92 }}
-                        value={b.conversationMode}
-                        onChange={(e) =>
-                          void handleUpdateBinding(b.bindingKey, {
-                            conversationMode: e.target.value as 'chat' | 'thread',
-                          })
-                        }
-                      >
-                        <option value="chat">单会话</option>
-                        <option value="thread">按话题</option>
-                      </select>
-                    </td>
-                    <td>
-                      <select
-                        className="select"
-                        style={{ height: 28, fontSize: 'var(--fs-xs)', width: 92 }}
-                        value={b.replyPolicy}
-                        onChange={(e) =>
-                          void handleUpdateBinding(b.bindingKey, {
-                            replyPolicy: e.target.value as 'origin' | 'mirror',
-                          })
-                        }
-                      >
-                        <option value="origin">仅来源</option>
-                        <option value="mirror">全镜像</option>
-                      </select>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={b.enabled}
-                        className="switch"
-                        onClick={() =>
-                          void handleUpdateBinding(b.bindingKey, { enabled: !b.enabled })
-                        }
-                      >
-                        <span className="switch-thumb" />
-                      </button>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button
-                        type="button"
-                        className="icon-btn sm danger"
-                        onClick={() => void handleDeleteBinding(b.bindingKey)}
-                        aria-label="删除绑定"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {bindings.map((b) => {
+                  const hasSessionOption = sessions.some((s) => s.id === b.sessionId);
+                  return (
+                    <tr key={b.bindingKey}>
+                      <td>
+                        <div className="row-gap" style={{ gap: 6 }}>
+                          <ChannelBadge channel={b.channel} compact />
+                          <span style={{ fontWeight: 550 }}>{b.chatName || b.chatId}</span>
+                        </div>
+                        <div className="mono subtle" style={{ fontSize: 10.5, marginTop: 2 }}>
+                          {b.chatType} · {b.bindingKey}
+                        </div>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ height: 28, fontSize: 'var(--fs-xs)', minWidth: 140 }}
+                          value={b.sessionId}
+                          onChange={(e) =>
+                            void handleUpdateBinding(b.bindingKey, { sessionId: e.target.value })
+                          }
+                        >
+                          {!hasSessionOption && (
+                            <option value={b.sessionId}>
+                              {b.sessionTitle || b.sessionId} (已归档)
+                            </option>
+                          )}
+                          {sessions.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.title}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={b.requireMention}
+                          aria-label="需要 @提及"
+                          className="switch"
+                          onClick={() =>
+                            void handleUpdateBinding(b.bindingKey, {
+                              requireMention: !b.requireMention,
+                            })
+                          }
+                        >
+                          <span className="switch-thumb" />
+                        </button>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ height: 28, fontSize: 'var(--fs-xs)', width: 92 }}
+                          value={b.conversationMode}
+                          onChange={(e) =>
+                            void handleUpdateBinding(b.bindingKey, {
+                              conversationMode: e.target.value as 'chat' | 'thread',
+                            })
+                          }
+                        >
+                          <option value="chat">单会话</option>
+                          <option value="thread">按话题</option>
+                        </select>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          style={{ height: 28, fontSize: 'var(--fs-xs)', width: 92 }}
+                          value={b.replyPolicy}
+                          onChange={(e) =>
+                            void handleUpdateBinding(b.bindingKey, {
+                              replyPolicy: e.target.value as 'origin' | 'mirror',
+                            })
+                          }
+                        >
+                          <option value="origin">仅来源</option>
+                          <option value="mirror">全镜像</option>
+                        </select>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={b.enabled}
+                          aria-label="启用绑定"
+                          className="switch"
+                          onClick={() =>
+                            void handleUpdateBinding(b.bindingKey, { enabled: !b.enabled })
+                          }
+                        >
+                          <span className="switch-thumb" />
+                        </button>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="icon-btn sm danger"
+                          onClick={() => void handleDeleteBinding(b.bindingKey)}
+                          aria-label="删除绑定"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

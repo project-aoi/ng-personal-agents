@@ -1,7 +1,7 @@
 // Surface 2 — Transcripts Explorer (/transcripts):
 // Split-pane full-text search across Markdown transcripts, rendered/raw viewer, copy absPath, jump to session.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -10,14 +10,17 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Folder,
   Loader2,
   PanelLeftOpen,
+  Plus,
   Search,
   X,
 } from 'lucide-react';
 import type { MessageSource, TranscriptDetailDto, TranscriptEntryDto } from '../../shared/protocol';
 import { api } from '../api/client';
-import { formatBytes, formatDateTime } from '../utils/format';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { formatBytes, formatDateTime, parseTranscriptFrontmatter, shortenPath } from '../utils/format';
 import { ChannelBadge } from './Icons';
 import { StreamingMarkdown } from './StreamingMarkdown';
 
@@ -26,6 +29,7 @@ export interface TranscriptsViewProps {
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
   onJumpToSession: (sessionId: string) => void;
+  onStartNewChat?: () => void;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
 }
 
@@ -34,6 +38,7 @@ export function TranscriptsView({
   sidebarCollapsed,
   onExpandSidebar,
   onJumpToSession,
+  onStartNewChat,
   onToast,
 }: TranscriptsViewProps) {
   const [query, setQuery] = useState('');
@@ -46,26 +51,46 @@ export function TranscriptsView({
   const [viewMode, setViewMode] = useState<'rendered' | 'raw'>('rendered');
   const [copiedPath, setCopiedPath] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  const listReqIdRef = useRef(0);
 
   useEffect(() => {
     if (initialSessionId) setSelectedId(initialSessionId);
   }, [initialSessionId]);
 
+  // Close lightbox on Escape
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightbox(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightbox]);
+
   const fetchList = useCallback(
     async (q: string) => {
+      const reqId = ++listReqIdRef.current;
       setLoadingList(true);
       try {
         const res = await api.listTranscripts(q.trim() || undefined);
+        if (reqId !== listReqIdRef.current) return;
         setEntries(res.entries);
         setTranscriptsDir(res.transcriptsDir);
+        const isDesktop =
+          typeof window !== 'undefined' && window.matchMedia('(min-width: 861px)').matches;
         setSelectedId((prev) => {
           if (prev && res.entries.some((e) => e.sessionId === prev)) return prev;
-          return prev ?? res.entries[0]?.sessionId ?? null;
+          if (!isDesktop) return prev;
+          return res.entries[0]?.sessionId ?? prev ?? null;
         });
       } catch (err) {
-        onToast(err instanceof Error ? err.message : '读取归档列表失败', 'err');
+        if (reqId === listReqIdRef.current) {
+          onToast(err instanceof Error ? err.message : '读取归档列表失败', 'err');
+        }
       } finally {
-        setLoadingList(false);
+        if (reqId === listReqIdRef.current) {
+          setLoadingList(false);
+        }
       }
     },
     [onToast],
@@ -104,9 +129,18 @@ export function TranscriptsView({
     };
   }, [selectedId, onToast]);
 
+  const parsedDetail = useMemo(
+    () => (detail ? parseTranscriptFrontmatter(detail.content) : null),
+    [detail],
+  );
+
   const copyAbsPath = () => {
     if (!detail) return;
-    void navigator.clipboard?.writeText(detail.absPath).then(() => {
+    void copyTextToClipboard(detail.absPath).then((ok) => {
+      if (!ok) {
+        onToast('复制路径失败', 'err');
+        return;
+      }
       setCopiedPath(true);
       onToast('已复制文件路径', 'ok');
       setTimeout(() => setCopiedPath(false), 1600);
@@ -126,6 +160,7 @@ export function TranscriptsView({
                   className="icon-btn sm desktop-only"
                   onClick={onExpandSidebar}
                   title="展开侧边栏"
+                  aria-label="展开侧边栏"
                 >
                   <PanelLeftOpen size={15} />
                 </button>
@@ -154,6 +189,10 @@ export function TranscriptsView({
               placeholder="全文检索 Markdown 对话归档…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && query) setQuery('');
+              }}
+              aria-label="全文检索对话归档"
             />
             {query && (
               <button
@@ -176,11 +215,21 @@ export function TranscriptsView({
               <span>检索归档中…</span>
             </div>
           ) : entries.length === 0 ? (
-            <div
-              className="subtle"
-              style={{ padding: '32px 14px', textAlign: 'center', fontSize: 'var(--fs-xs)' }}
-            >
-              {query ? '没有匹配的归档内容' : '还没有对话归档，完成首轮对话后会自动生成。'}
+            <div className="sb-empty">
+              <FileText size={20} className="subtle" />
+              <div>
+                {query ? '没有匹配的归档内容' : '还没有对话归档，完成首轮对话后会自动生成 Markdown。'}
+              </div>
+              {query ? (
+                <button type="button" className="btn xs ghost" onClick={() => setQuery('')}>
+                  清空搜索词
+                </button>
+              ) : onStartNewChat ? (
+                <button type="button" className="btn xs" onClick={onStartNewChat}>
+                  <Plus size={12} />
+                  <span>新建会话</span>
+                </button>
+              ) : null}
             </div>
           ) : (
             entries.map((entry) => (
@@ -296,10 +345,37 @@ export function TranscriptsView({
                 ) : viewMode === 'raw' ? (
                   <pre className="tr-raw-pre">{detail.content}</pre>
                 ) : (
-                  <StreamingMarkdown
-                    content={detail.content}
-                    onImageClick={(src, alt) => setLightbox({ src, alt })}
-                  />
+                  <>
+                    {parsedDetail && Object.keys(parsedDetail.meta).length > 0 && (
+                      <div className="tr-frontmatter">
+                        {parsedDetail.meta['cwd'] && (
+                          <span className="row-gap" style={{ gap: 5 }} title={parsedDetail.meta['cwd']}>
+                            <Folder size={12} className="subtle" />
+                            <code className="mono">{shortenPath(parsedDetail.meta['cwd'])}</code>
+                          </span>
+                        )}
+                        {parsedDetail.meta['session_id'] && (
+                          <span className="mono subtle">ID: {parsedDetail.meta['session_id']}</span>
+                        )}
+                        {parsedDetail.meta['created_at'] && (
+                          <span className="subtle tabular">
+                            创建于 {formatDateTime(Date.parse(parsedDetail.meta['created_at']) || detail.updatedAt)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {parsedDetail && parsedDetail.body.trim().length > 0 ? (
+                      <StreamingMarkdown
+                        content={parsedDetail.body}
+                        sessionId={detail.sessionId}
+                        onImageClick={(src, alt) => setLightbox({ src, alt })}
+                      />
+                    ) : (
+                      <div className="empty-inline-box">
+                        <span>该会话尚未产生可归档的完整对话内容。</span>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -308,16 +384,33 @@ export function TranscriptsView({
           <div className="empty-stage">
             <div className="empty-card">
               <FileText size={28} className="subtle" />
-              <div className="empty-sub">
-                {loadingDetail ? '载入中…' : '从左侧选择一份会话归档查看完整 Markdown 记录'}
+              <div className="empty-title" style={{ fontSize: 'var(--fs-lg)' }}>
+                {loadingDetail ? '载入归档内容…' : 'Markdown 对话归档'}
               </div>
+              <div className="empty-sub">
+                {entries.length === 0
+                  ? '所有 Web 与 IM 会话的完整问答都会以纯文本 Markdown 自动沉淀在本地，方便随时全文搜索与复盘。'
+                  : '从左侧选择一份会话归档查看完整 Markdown 记录，也可使用上方搜索框按关键词检索。'}
+              </div>
+              {entries.length === 0 && onStartNewChat && (
+                <button type="button" className="btn primary" onClick={onStartNewChat}>
+                  <Plus size={14} />
+                  <span>新建会话并开始记录</span>
+                </button>
+              )}
             </div>
           </div>
         )}
       </section>
 
       {lightbox && (
-        <div className="lightbox" role="dialog" aria-modal="true" onClick={() => setLightbox(null)}>
+        <div
+          className="lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
+          onClick={() => setLightbox(null)}
+        >
           <button
             type="button"
             className="icon-btn lightbox-close"

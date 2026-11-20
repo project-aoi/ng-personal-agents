@@ -131,3 +131,94 @@ export function makeClientId(): string {
   }
   return `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
+
+export function buildLiveStreamUrl(since: number, epoch?: string | null): string {
+  if (!Number.isFinite(since) || since <= 0) {
+    return '/api/events';
+  }
+  const params = new URLSearchParams();
+  params.set('since', String(Math.floor(since)));
+  if (epoch) {
+    params.set('epoch', epoch);
+  }
+  return `/api/events?${params.toString()}`;
+}
+
+export interface FormattedTurnStatus {
+  text: string;
+  isAlert: boolean;
+}
+
+/**
+ * Normalize server `ActiveTurnSnapshot.status` values into concise Chinese labels
+ * and distinguish routine phases (Thinking/Writing/Running) from alert states (Interrupting/Recovering).
+ */
+export function formatTurnStatus(status?: string): FormattedTurnStatus {
+  const raw = (status ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'running') {
+    return { text: '正在等待模型响应…', isAlert: false };
+  }
+  if (/^interrupting/i.test(raw)) {
+    return { text: '正在中断当前执行…', isAlert: true };
+  }
+  if (/^recovering/i.test(raw)) {
+    return { text: raw.replace(/^recovering/i, '正在自动恢复'), isAlert: true };
+  }
+  if (/^retrying/i.test(raw)) {
+    return { text: '正在重试…', isAlert: true };
+  }
+  if (/^compacting/i.test(raw)) {
+    return { text: '正在压缩上下文…', isAlert: true };
+  }
+  if (/^starting/i.test(raw)) {
+    return { text: '正在启动执行…', isAlert: false };
+  }
+  if (/^thinking/i.test(raw)) {
+    return { text: '正在思考…', isAlert: false };
+  }
+  if (/^writing/i.test(raw)) {
+    return { text: '正在输出回复…', isAlert: false };
+  }
+  const runningToolMatch = /^running\s+(.+?)[…. ]*$/i.exec(raw);
+  if (runningToolMatch && runningToolMatch[1]) {
+    return { text: `正在调用 ${runningToolMatch[1]}…`, isAlert: false };
+  }
+  return { text: raw, isAlert: false };
+}
+
+/**
+ * Extract optional leading YAML frontmatter (`---\nkey: val\n---`) from a transcript Markdown file
+ * so rendered views can display structured metadata instead of raw `key: value` lines.
+ */
+export function parseTranscriptFrontmatter(content: string): {
+  meta: Record<string, string>;
+  body: string;
+} {
+  const normalized = content.replace(/\r\n?/g, '\n');
+  const match = /^---\n([\s\S]*?)\n---(?:\n+|$)/.exec(normalized);
+  if (!match || !match[1]) {
+    return { meta: {}, body: content };
+  }
+
+  const meta: Record<string, string> = {};
+  for (const line of match[1].split('\n')) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = line.slice(0, colonIdx).trim();
+    let val = line.slice(colonIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1).replace(/\\"/g, '"');
+    }
+    if (key && val) {
+      meta[key] = val;
+    }
+  }
+
+  return {
+    meta,
+    body: normalized.slice(match[0].length),
+  };
+}
