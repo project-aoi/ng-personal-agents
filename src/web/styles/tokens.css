@@ -1,0 +1,164 @@
+/* Warm Editorial Paper & Ink Design Tokens
+   Color is intentionally restrained: warm paper & charcoal neutrals carry the reading experience;
+   subtle semantic hues mark live execution, errors, and channel provenance. */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* Neutrals — warm editorial paper & ink */
+  --bg: #f6f5f2;
+  --surface: #ffffff;
+  --surface-2: #efede8;
+  --surface-3: #e6e3dc;
+  --surface-hover: #eae7e0;
+  --border: #e2dfd8;
+  --border-subtle: #ece9e2;
+  --border-strong: #cbc6bc;
+
+  --text: #1f1e1c;
+  --text-2: #5a564f;
+  --text-3: #8a857c;
+  --ink: #1f1e1c;
+  --on-ink: #f8f7f4;
+
+  --scrim: rgb(25 24 22 / 0.34);
+  --shadow-1: 0 1px 2px rgb(28 27 25 / 0.05), 0 1px 1px rgb(28 27 25 / 0.03);
+  --shadow-2: 0 10px 28px -10px rgb(28 27 25 / 0.16), 0 2px 6px rgb(28 27 25 / 0.05);
+  --shadow-3: 0 22px 54px -16px rgb(28 27 25 / 0.28), 0 4px 12px rgb(28 27 25 / 0.08);
+
+  /* Semantic signals */
+  --emerald: #1f8452;
+  --emerald-soft: color-mix(in srgb, var(--emerald) 11%, transparent);
+  --amber: #ad6f07;
+  --amber-soft: color-mix(in srgb, var(--amber) 12%, transparent);
+  --crimson: #c5362d;
+  --crimson-soft: color-mix(in srgb, var(--crimson) 10%, transparent);
+  --accent: #2c5da9;
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --focus: #2c5da9;
+
+  /* Channel tones */
+  --ch-web: #5a564f;
+  --ch-web-bg: #ebe9e3;
+  --ch-feishu: #2558a8;
+  --ch-feishu-bg: #e8f0fc;
+  --ch-telegram: #1572a1;
+  --ch-telegram-bg: #e6f4fb;
+  --ch-qq: #6d43a6;
+  --ch-qq-bg: #f1eafb;
+  --ch-wechat: #1e7a48;
+  --ch-wechat-bg: #e6f6ec;
+  --ch-cron: #9a6309;
+  --ch-cron-bg: #fbf2e1;
+
+  /* Code & syntax (warm paper code block) */
+  --code-bg: #f1efe9;
+  --code-header: #e8e5dd;
+  --code-inline-bg: #ece9e1;
+  --syn-kw: #9b2c5a;
+  --syn-str: #236e42;
+  --syn-num: #9e5908;
+  --syn-fn: #24539c;
+  --syn-type: #69419c;
+  --syn-comment: #858077;
+  --syn-attr: #1f6d82;
+  --syn-del: #b52d26;
+  --syn-add: #1d7344;
+
+  /* Typography */
+  --font-sans:
+    'Inter', system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC',
+    'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+  --font-serif:
+    'Newsreader', 'Source Serif 4', 'Songti SC', 'Noto Serif CJK SC', Georgia, serif;
+  --font-mono:
+    'JetBrains Mono', 'SF Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+
+  --fs-2xs: 0.6875rem;
+  --fs-xs: 0.75rem;
+  --fs-sm: 0.8125rem;
+  --fs-md: 0.9375rem;
+  --fs-lg: 1.0625rem;
+  --fs-xl: 1.25rem;
+  --fs-2xl: 1.5rem;
+
+  --lh-tight: 1.35;
+  --lh-body: 1.68;
+
+  /* Spacing & Shape */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+  --r-pill: 999px;
+
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --t-fast: 120ms;
+  --t-med: 190ms;
+
+  --sidebar-w: 276px;
+  --header-h: 54px;
+  --reading-w: 760px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #161615;
+  --surface: #1e1e1c;
+  --surface-2: #262523;
+  --surface-3: #302f2b;
+  --surface-hover: #2b2a27;
+  --border: #302f2b;
+  --border-subtle: #272623;
+  --border-strong: #46443e;
+
+  --text: #ebe9e4;
+  --text-2: #b0aca4;
+  --text-3: #7f7b73;
+  --ink: #ebe9e4;
+  --on-ink: #161615;
+
+  --scrim: rgb(0 0 0 / 0.56);
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.45);
+  --shadow-2: 0 12px 32px -10px rgb(0 0 0 / 0.65), 0 2px 8px rgb(0 0 0 / 0.35);
+  --shadow-3: 0 24px 60px -16px rgb(0 0 0 / 0.8);
+
+  --emerald: #4ec285;
+  --emerald-soft: color-mix(in srgb, var(--emerald) 15%, transparent);
+  --amber: #e2b44a;
+  --amber-soft: color-mix(in srgb, var(--amber) 16%, transparent);
+  --crimson: #f06a5f;
+  --crimson-soft: color-mix(in srgb, var(--crimson) 15%, transparent);
+  --accent: #7da7f0;
+  --accent-soft: color-mix(in srgb, var(--accent) 15%, transparent);
+  --focus: #8ab2ff;
+
+  --ch-web: #b5b1a8;
+  --ch-web-bg: #2b2a27;
+  --ch-feishu: #8bb4f8;
+  --ch-feishu-bg: #1f2b3f;
+  --ch-telegram: #6cc5ed;
+  --ch-telegram-bg: #192f3b;
+  --ch-qq: #bfa0f5;
+  --ch-qq-bg: #2c233d;
+  --ch-wechat: #69cb91;
+  --ch-wechat-bg: #1a3124;
+  --ch-cron: #e5b75a;
+  --ch-cron-bg: #342a18;
+
+  --code-bg: #1a1a18;
+  --code-header: #232220;
+  --code-inline-bg: #292825;
+  --syn-kw: #e582a9;
+  --syn-str: #7dcc97;
+  --syn-num: #e5b567;
+  --syn-fn: #7fb2f5;
+  --syn-type: #bfa0f5;
+  --syn-comment: #7b776f;
+  --syn-attr: #6ac4d4;
+  --syn-del: #f0766c;
+  --syn-add: #73cc8f;
+}
