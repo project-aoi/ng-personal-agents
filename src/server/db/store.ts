@@ -954,6 +954,47 @@ export class AppStore {
     return Number(res.changes);
   }
 
+  cancelQueuedMessages(sessionId: string): MessageRow[] {
+    return this.withTransaction(() => {
+      const queued = this.listQueuedMessages(sessionId);
+      if (queued.length === 0) return [];
+      this.db
+        .prepare(
+          `UPDATE messages SET status = 'interrupted'
+           WHERE session_id = ? AND role = 'user' AND status = 'queued'`,
+        )
+        .run(sessionId);
+      return queued.map((row) => ({ ...row, status: 'interrupted' as const }));
+    });
+  }
+
+  cancelQueuedMessage(
+    sessionId: string,
+    messageId: string,
+  ):
+    | { status: 'cancelled'; row: MessageRow }
+    | { status: 'not_found' }
+    | { status: 'not_queued'; row: MessageRow } {
+    return this.withTransaction(() => {
+      const raw = this.db
+        .prepare('SELECT * FROM messages WHERE id = ? AND session_id = ?')
+        .get(messageId, sessionId);
+      if (!raw) return { status: 'not_found' as const };
+      const existing = toPlainObject<MessageRow>(raw);
+      if (existing.status !== 'queued') {
+        return { status: 'not_queued' as const, row: existing };
+      }
+      this.db
+        .prepare(`UPDATE messages SET status = 'interrupted' WHERE id = ? AND status = 'queued'`)
+        .run(messageId);
+      const updated = this.getMessageById(messageId) ?? {
+        ...existing,
+        status: 'interrupted' as const,
+      };
+      return { status: 'cancelled' as const, row: updated };
+    });
+  }
+
   /**
    * Full-text search across messages using FTS5 trigram for >=3-char tokens and escaped LIKE
    * fallback for <3-char tokens (e.g. 2-char CJK terms like "飞书").

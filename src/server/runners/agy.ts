@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import type {
+  AttachmentMeta,
   RunnerCapabilities,
   RunnerHealthDto,
   RunnerModelDto,
@@ -20,6 +21,7 @@ import type {
 } from './types.js';
 import {
   AsyncQueue,
+  attachProcessExitGuard,
   createCachedCatalog,
   createNdjsonSplitter,
   dedupeDirectories,
@@ -35,7 +37,7 @@ import {
 } from './process.js';
 
 const AGY_CAPABILITIES: RunnerCapabilities = {
-  midTurnSteer: false,
+  midTurnSteer: true,
   toolStreaming: 'fine',
   thinkingStreaming: true,
   usage: 'exact',
@@ -206,6 +208,34 @@ function parseAgyUsage(resultObj: Record<string, unknown>): TurnUsage | undefine
   };
 }
 
+function mergeAgyUsage(
+  prev: TurnUsage | undefined,
+  next: TurnUsage | undefined,
+): TurnUsage | undefined {
+  if (!next) return prev;
+  if (!prev) return { ...next };
+  return {
+    inputTokens: prev.inputTokens + next.inputTokens,
+    outputTokens: prev.outputTokens + next.outputTokens,
+    cacheReadTokens: prev.cacheReadTokens + next.cacheReadTokens,
+    cacheCreationTokens: prev.cacheCreationTokens + next.cacheCreationTokens,
+    ...(prev.thinkingTokens !== undefined || next.thinkingTokens !== undefined
+      ? { thinkingTokens: (prev.thinkingTokens ?? 0) + (next.thinkingTokens ?? 0) }
+      : {}),
+    ...(prev.costUsd !== undefined || next.costUsd !== undefined
+      ? { costUsd: (prev.costUsd ?? 0) + (next.costUsd ?? 0) }
+      : {}),
+    ...(prev.durationMs !== undefined || next.durationMs !== undefined
+      ? { durationMs: (prev.durationMs ?? 0) + (next.durationMs ?? 0) }
+      : {}),
+  };
+}
+
+interface PendingAgySteer {
+  prompt: string;
+  attachments?: AttachmentMeta[];
+}
+
 interface SingleAttemptOutcome {
   finalText: string;
   conversationId?: string;
@@ -213,6 +243,7 @@ interface SingleAttemptOutcome {
   gotActivity: boolean;
   stalled: boolean;
   aborted: boolean;
+  steeredAbort: boolean;
   exitCode: number | null;
   resultStatus?: string;
   finishedReason?: string;
@@ -228,6 +259,11 @@ class AgySessionHandle implements RunnerHandle {
 
   private activeProcess: ChildProcessWithoutNullStreams | null = null;
   private aborted = false;
+  private abortPromise: Promise<void> | null = null;
+  private activeTurnRunning = false;
+  private steeredAbort = false;
+  private pendingSteers: PendingAgySteer[] = [];
+  private steerTerminatePromise: Promise<void> | null = null;
   /** Re-inject static Turn-1 hint if a previous turn experienced a silent conversation reset. */
   private needsHintOnNextTurn = false;
 
@@ -258,14 +294,56 @@ class AgySessionHandle implements RunnerHandle {
     );
   }
 
-  async abort(): Promise<void> {
-    this.aborted = true;
+  async steer(
+    prompt: string,
+    attachments?: AttachmentMeta[],
+  ): Promise<{ accepted: boolean; reason?: string }> {
     const proc = this.activeProcess;
-    if (!proc) return;
-    await terminateProcessTree(proc, {
-      firstSignal: 'SIGINT',
-      sigkillAfterMs: 3_000,
-    });
+    if (!this.activeTurnRunning || !proc || proc.exitCode !== null || proc.killed || this.aborted) {
+      return {
+        accepted: false,
+        reason: 'Antigravity CLI has no active turn to steer',
+      };
+    }
+
+    this.pendingSteers.push({ prompt, attachments });
+    this.steeredAbort = true;
+
+    if (!this.steerTerminatePromise) {
+      const term = terminateProcessTree(proc, {
+        firstSignal: 'SIGINT',
+        sigtermAfterMs: 1_500,
+        sigkillAfterMs: 1_500,
+      }).finally(() => {
+        if (this.steerTerminatePromise === term) {
+          this.steerTerminatePromise = null;
+        }
+      });
+      this.steerTerminatePromise = term;
+    }
+
+    await this.steerTerminatePromise;
+    return { accepted: true };
+  }
+
+  abort(): Promise<void> {
+    this.aborted = true;
+    this.pendingSteers.length = 0;
+    const proc = this.activeProcess;
+    if (!proc) return Promise.resolve();
+    if (!this.abortPromise) {
+      const p = terminateProcessTree(proc, {
+        firstSignal: 'SIGINT',
+        sigtermAfterMs: 1_500,
+        sigkillAfterMs: 1_500,
+      }).finally(() => {
+        if (this.abortPromise === p) {
+          this.abortPromise = null;
+        }
+      });
+      this.abortPromise = p;
+    }
+    return this.abortPromise;
   }
 
   async dispose(): Promise<void> {
@@ -335,6 +413,15 @@ class AgySessionHandle implements RunnerHandle {
 
     const startedTools = new Set<string>();
     const endedTools = new Set<string>();
+
+    const flushOpenTools = (): void => {
+      for (const toolUseId of startedTools) {
+        if (!endedTools.has(toolUseId)) {
+          endedTools.add(toolUseId);
+          queue.push({ type: 'tool_end', toolUseId });
+        }
+      }
+    };
 
     const recordConversationId = (cid: string | undefined, model?: string): void => {
       if (!cid) return;
@@ -490,6 +577,8 @@ class AgySessionHandle implements RunnerHandle {
         resultStatus = asString(res.status);
         finishedReason = asString(res.finished_reason);
 
+        flushOpenTools();
+
         const usage = parseAgyUsage(res);
         if (usage) {
           turnUsage = usage;
@@ -524,14 +613,21 @@ class AgySessionHandle implements RunnerHandle {
       stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-16 * 1024);
     });
 
-    proc.once('error', (err) => {
-      spawnErrorMessage = err.message;
-      queue.close();
+    const disposeExitGuard = attachProcessExitGuard(proc, {
+      graceMs: 400,
+      onFinalize: (code, sig) => {
+        splitter.flush();
+        flushOpenTools();
+        exitCode = code;
+        exitSignal = sig;
+        queue.close();
+      },
     });
-    proc.once('close', (code, sig) => {
-      splitter.flush();
-      exitCode = code;
-      exitSignal = sig;
+
+    proc.once('error', (err) => {
+      disposeExitGuard();
+      spawnErrorMessage = err.message;
+      flushOpenTools();
       queue.close();
     });
 
@@ -563,7 +659,8 @@ class AgySessionHandle implements RunnerHandle {
           }
           void terminateProcessTree(proc, {
             firstSignal: 'SIGINT',
-            sigkillAfterMs: 1_000,
+            sigtermAfterMs: 1_500,
+            sigkillAfterMs: 1_500,
           });
         }
       }, checkIntervalMs);
@@ -577,24 +674,28 @@ class AgySessionHandle implements RunnerHandle {
         yield next.value;
       }
     } finally {
+      disposeExitGuard();
       if (stallWatchdog) clearInterval(stallWatchdog);
       signal.removeEventListener('abort', onSignalAbort);
       if (this.activeProcess === proc) {
         if (proc.exitCode === null && !proc.killed) {
           await terminateProcessTree(proc, {
             firstSignal: 'SIGINT',
-            sigkillAfterMs: 2_000,
+            sigtermAfterMs: 1_500,
+            sigkillAfterMs: 1_500,
           });
         }
         this.activeProcess = null;
       }
     }
 
+    const wasUserAborted = this.aborted || signal.aborted;
+    const wasSteeredAbort = !wasUserAborted && this.steeredAbort;
     const wasAborted =
-      this.aborted ||
-      signal.aborted ||
-      finishedReason === 'interrupted' ||
-      (!stalled && (exitSignal === 'SIGINT' || exitSignal === 'SIGTERM'));
+      wasUserAborted ||
+      (!wasSteeredAbort &&
+        (finishedReason === 'interrupted' ||
+          (!stalled && (exitSignal === 'SIGINT' || exitSignal === 'SIGTERM'))));
 
     const finalText = (accumulatedText || resultResponseText).trim();
     const errorParts = [spawnErrorMessage, explicitErrorText, stderrTail.trim()].filter(
@@ -608,6 +709,7 @@ class AgySessionHandle implements RunnerHandle {
       gotActivity,
       stalled,
       aborted: wasAborted,
+      steeredAbort: wasSteeredAbort,
       exitCode: spawnErrorMessage ? (exitCode ?? 1) : exitCode,
       resultStatus,
       finishedReason,
@@ -621,6 +723,10 @@ class AgySessionHandle implements RunnerHandle {
   ): AsyncGenerator<StreamEvent, TurnResult, void> {
     this._fingerprint = { runner: 'agy', cwd: input.cwd };
     this.aborted = signal.aborted;
+    this.abortPromise = null;
+    this.pendingSteers = [];
+    this.steeredAbort = false;
+    this.steerTerminatePromise = null;
 
     if (signal.aborted) {
       return {
@@ -639,118 +745,219 @@ class AgySessionHandle implements RunnerHandle {
       Boolean(input.systemPrompt?.trim()) &&
       (!input.providerSessionId || this.needsHintOnNextTurn);
 
-    const effectivePrompt = shouldInjectHint
+    let currentEffectivePrompt = shouldInjectHint
       ? `<system-context>\n${input.systemPrompt!.trim()}\n</system-context>\n\n${promptWithAttachments}`
       : promptWithAttachments;
 
-    let outcome: SingleAttemptOutcome | undefined;
-    const maxAttempts = 2;
+    let currentProviderSessionId = input.providerSessionId;
+    let cumulativeFinalText = '';
+    let cumulativeUsage: TurnUsage | undefined;
+    let latestOutcome: SingleAttemptOutcome | undefined;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      outcome = yield* this.runSingleAttempt(effectivePrompt, input, signal);
-      const canRetryStartupStall =
-        outcome.stalled &&
-        !outcome.gotActivity &&
-        !outcome.conversationId &&
-        !outcome.aborted &&
-        attempt < maxAttempts;
+    this.activeTurnRunning = true;
 
-      if (canRetryStartupStall) {
+    try {
+      const maxSteerRounds = 16;
+
+      for (let steerRound = 0; steerRound <= maxSteerRounds; steerRound++) {
+        this.steeredAbort = false;
+        const roundInput: TurnInput =
+          currentProviderSessionId === input.providerSessionId
+            ? input
+            : { ...input, providerSessionId: currentProviderSessionId };
+
+        let outcome: SingleAttemptOutcome | undefined;
+        const maxStartupAttempts = 2;
+
+        for (let attempt = 1; attempt <= maxStartupAttempts; attempt++) {
+          let needsSepForThisAttempt = cumulativeFinalText.length > 0;
+          const gen = this.runSingleAttempt(currentEffectivePrompt, roundInput, signal);
+
+          while (true) {
+            const step = await gen.next();
+            if (step.done) {
+              outcome = step.value;
+              break;
+            }
+            const ev = step.value;
+            if (ev.type === 'text_delta' && ev.text) {
+              let chunk = ev.text;
+              if (
+                needsSepForThisAttempt &&
+                !cumulativeFinalText.endsWith('\n\n') &&
+                !chunk.startsWith('\n')
+              ) {
+                chunk = `\n\n${chunk}`;
+              }
+              needsSepForThisAttempt = false;
+              cumulativeFinalText += chunk;
+              yield { ...ev, text: chunk };
+            } else if (ev.type === 'usage') {
+              const { type: _t, ...usageObj } = ev;
+              cumulativeUsage = mergeAgyUsage(cumulativeUsage, usageObj);
+              if (cumulativeUsage) {
+                yield { type: 'usage', ...cumulativeUsage };
+              }
+            } else {
+              yield ev;
+            }
+          }
+
+          if (outcome.conversationId) {
+            currentProviderSessionId = outcome.conversationId;
+          }
+
+          // If `runSingleAttempt` exited via Soft-Steer or pending steers arrived, exit retry loop immediately.
+          if (outcome.steeredAbort || this.pendingSteers.length > 0) {
+            break;
+          }
+
+          const canRetryStartupStall =
+            outcome.stalled &&
+            !outcome.gotActivity &&
+            !outcome.conversationId &&
+            !outcome.aborted &&
+            attempt < maxStartupAttempts;
+
+          if (canRetryStartupStall) {
+            yield {
+              type: 'status',
+              phase: 'retrying',
+              message: 'Antigravity CLI stalled during startup, retrying...',
+              willRetry: true,
+            };
+            continue;
+          }
+          break;
+        }
+
+        latestOutcome = outcome!;
+
+        // Handle Soft-Steer continuation if user steered and did not cancel the turn.
+        if (
+          !this.aborted &&
+          !signal.aborted &&
+          (latestOutcome.steeredAbort || this.pendingSteers.length > 0) &&
+          steerRound < maxSteerRounds
+        ) {
+          const steers = this.pendingSteers.splice(0, this.pendingSteers.length);
+          if (steers.length > 0) {
+            const steeredPrompt = steers
+              .map((s) => formatAttachmentsForPrompt(s.prompt, s.attachments))
+              .join('\n\n');
+            yield {
+              type: 'status',
+              phase: 'info',
+              message: 'Applying steering instruction…',
+            };
+            if (currentProviderSessionId) {
+              currentEffectivePrompt = `[Previous turn was interrupted by a steering update from the user. Follow this updated instruction]:\n\n${steeredPrompt}`;
+            } else {
+              const combined = `${promptWithAttachments}\n\n[Steering update from user]:\n${steeredPrompt}`;
+              currentEffectivePrompt = shouldInjectHint
+                ? `<system-context>\n${input.systemPrompt!.trim()}\n</system-context>\n\n${combined}`
+                : combined;
+            }
+            continue;
+          }
+        }
+
+        break;
+      }
+
+      const finalOutcome = latestOutcome!;
+      const resolvedSessionId = currentProviderSessionId ?? finalOutcome.conversationId ?? input.providerSessionId;
+      const finalText = (cumulativeFinalText || finalOutcome.finalText).trim();
+      const finalUsage = cumulativeUsage ?? finalOutcome.usage;
+      const sessionReset = Boolean(
+        input.providerSessionId &&
+          resolvedSessionId &&
+          resolvedSessionId !== input.providerSessionId,
+      );
+
+      if (sessionReset) {
+        this.needsHintOnNextTurn = true;
         yield {
           type: 'status',
-          phase: 'retrying',
-          message: 'Antigravity CLI stalled during startup, retrying...',
-          willRetry: true,
+          phase: 'session_reset',
+          message: `Antigravity conversation ${input.providerSessionId} was not found; started new conversation ${resolvedSessionId}`,
         };
-        continue;
       }
-      break;
-    }
 
-    const finalOutcome = outcome!;
-    const resolvedSessionId = finalOutcome.conversationId ?? input.providerSessionId;
-    const sessionReset = Boolean(
-      input.providerSessionId &&
-        finalOutcome.conversationId &&
-        finalOutcome.conversationId !== input.providerSessionId,
-    );
+      if (finalOutcome.aborted || this.aborted || signal.aborted) {
+        return {
+          finalText,
+          providerSessionId: resolvedSessionId,
+          ...(sessionReset ? { sessionReset: true } : {}),
+          usage: finalUsage,
+          aborted: true,
+        };
+      }
 
-    if (sessionReset) {
-      this.needsHintOnNextTurn = true;
-      yield {
-        type: 'status',
-        phase: 'session_reset',
-        message: `Antigravity conversation ${input.providerSessionId} was not found; started new conversation ${finalOutcome.conversationId}`,
-      };
-    }
+      const hasResultError =
+        finalOutcome.resultStatus === 'ERROR' ||
+        (finalOutcome.finishedReason !== undefined &&
+          finalOutcome.finishedReason !== 'interrupted');
+      const hasNonZeroExit = finalOutcome.exitCode !== null && finalOutcome.exitCode !== 0;
 
-    if (finalOutcome.aborted) {
+      if (finalOutcome.stalled) {
+        const error: NonNullable<TurnResult['error']> = {
+          message: `Antigravity CLI stalled for ${Math.round(this.stallTimeoutMs / 1000)}s with no activity`,
+          code: 'timeout',
+          recoverable: false,
+        };
+        yield { type: 'error', ...error };
+        return {
+          finalText,
+          providerSessionId: resolvedSessionId,
+          ...(sessionReset ? { sessionReset: true } : {}),
+          usage: finalUsage,
+          aborted: false,
+          error,
+        };
+      }
+
+      if (hasResultError || hasNonZeroExit) {
+        const detail =
+          finalOutcome.errorText ||
+          (finalOutcome.finishedReason === 'print_timeout'
+            ? `Antigravity CLI reached print timeout (${this.printTimeout})`
+            : `Antigravity CLI exited with code ${finalOutcome.exitCode ?? 'unknown'}`);
+        const classified = classifyAgyError(detail, finalOutcome.finishedReason);
+        const error: NonNullable<TurnResult['error']> = {
+          message: detail,
+          code: classified.code,
+          recoverable: classified.recoverable,
+        };
+        yield { type: 'error', ...error };
+        return {
+          finalText,
+          providerSessionId: resolvedSessionId,
+          ...(sessionReset ? { sessionReset: true } : {}),
+          usage: finalUsage,
+          aborted: false,
+          error,
+        };
+      }
+
+      if (shouldInjectHint && !sessionReset) {
+        this.needsHintOnNextTurn = false;
+      }
+
       return {
-        finalText: finalOutcome.finalText,
+        finalText,
         providerSessionId: resolvedSessionId,
         ...(sessionReset ? { sessionReset: true } : {}),
-        usage: finalOutcome.usage,
-        aborted: true,
-      };
-    }
-
-    const hasResultError =
-      finalOutcome.resultStatus === 'ERROR' ||
-      (finalOutcome.finishedReason !== undefined &&
-        finalOutcome.finishedReason !== 'interrupted');
-    const hasNonZeroExit = finalOutcome.exitCode !== null && finalOutcome.exitCode !== 0;
-
-    if (finalOutcome.stalled) {
-      const error: NonNullable<TurnResult['error']> = {
-        message: `Antigravity CLI stalled for ${Math.round(this.stallTimeoutMs / 1000)}s with no activity`,
-        code: 'timeout',
-        recoverable: false,
-      };
-      yield { type: 'error', ...error };
-      return {
-        finalText: finalOutcome.finalText,
-        providerSessionId: resolvedSessionId,
-        ...(sessionReset ? { sessionReset: true } : {}),
-        usage: finalOutcome.usage,
+        usage: finalUsage,
         aborted: false,
-        error,
       };
+    } finally {
+      this.activeTurnRunning = false;
+      this.steeredAbort = false;
+      this.pendingSteers = [];
+      this.steerTerminatePromise = null;
+      this.abortPromise = null;
     }
-
-    if (hasResultError || hasNonZeroExit) {
-      const detail =
-        finalOutcome.errorText ||
-        (finalOutcome.finishedReason === 'print_timeout'
-          ? `Antigravity CLI reached print timeout (${this.printTimeout})`
-          : `Antigravity CLI exited with code ${finalOutcome.exitCode ?? 'unknown'}`);
-      const classified = classifyAgyError(detail, finalOutcome.finishedReason);
-      const error: NonNullable<TurnResult['error']> = {
-        message: detail,
-        code: classified.code,
-        recoverable: classified.recoverable,
-      };
-      yield { type: 'error', ...error };
-      return {
-        finalText: finalOutcome.finalText,
-        providerSessionId: resolvedSessionId,
-        ...(sessionReset ? { sessionReset: true } : {}),
-        usage: finalOutcome.usage,
-        aborted: false,
-        error,
-      };
-    }
-
-    if (shouldInjectHint && !sessionReset) {
-      this.needsHintOnNextTurn = false;
-    }
-
-    return {
-      finalText: finalOutcome.finalText,
-      providerSessionId: resolvedSessionId,
-      ...(sessionReset ? { sessionReset: true } : {}),
-      usage: finalOutcome.usage,
-      aborted: false,
-    };
   }
 }
 

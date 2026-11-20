@@ -20,6 +20,7 @@ import {
   type SystemStatusDto,
 } from '../shared/protocol.js';
 import { parseSlashCommand } from '../shared/slash.js';
+import { AgentsMdManager } from './agents-md/manager.js';
 import type { DaemonConfig } from './config.js';
 import { AppStore, mapMessageRow } from './db/store.js';
 import type { EventBus } from './events/bus.js';
@@ -47,6 +48,7 @@ export interface AppDeps {
   auth: AuthManager;
   bus: EventBus;
   transcripts: TranscriptManager;
+  agentsMd?: AgentsMdManager;
   coordinator: TurnCoordinator;
   cron: CronScheduler;
   runnerRegistry: RunnerRegistryLike;
@@ -285,6 +287,7 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
 export function createHttpApp(deps: AppDeps): Hono {
   const app = new Hono();
   const loginLimiter = new LoginRateLimiter();
+  const agentsMd = deps.agentsMd ?? new AgentsMdManager(deps.config.agentsMdPath);
 
   const publicApiPaths = new Set([
     '/api/health',
@@ -772,7 +775,7 @@ export function createHttpApp(deps: AppDeps): Hono {
     // Handle lightweight Web slash commands cleanly.
     const parsedCmd = parseSlashCommand(content);
     if (parsedCmd && attachments.length === 0) {
-      const cmdResult = await executeWebSlashCommand(deps, session.id, parsedCmd);
+      const cmdResult = await executeWebSlashCommand(deps, agentsMd, session.id, parsedCmd);
       if (cmdResult) {
         return c.json(cmdResult);
       }
@@ -797,12 +800,43 @@ export function createHttpApp(deps: AppDeps): Hono {
     }
   });
 
+  app.delete('/api/sessions/:id/messages/:messageId', (c) => {
+    const id = c.req.param('id');
+    const messageId = c.req.param('messageId');
+    const existing = deps.store.getSessionRow(id);
+    if (!existing) return c.json({ error: 'Session not found' }, 404);
+    const res = deps.coordinator.cancelQueuedMessage(id, messageId);
+    if (!res.ok) {
+      if (res.reason === 'not_found') {
+        return c.json({ error: 'Message not found' }, 404);
+      }
+      return c.json({ error: 'Only queued messages can be cancelled' }, 409);
+    }
+    return c.json({ ok: true, message: res.message });
+  });
+
   app.post('/api/sessions/:id/interrupt', async (c) => {
     const id = c.req.param('id');
     const existing = deps.store.getSessionRow(id);
     if (!existing) return c.json({ error: 'Session not found' }, 404);
-    const interrupted = await deps.coordinator.interruptSession(id);
-    return c.json({ ok: true, interrupted });
+    const body = (await c.req.json().catch(() => ({}))) as { cancelQueued?: unknown } | null;
+    const cancelQueued = typeof body?.cancelQueued === 'boolean' ? body.cancelQueued : true;
+    const result = await deps.coordinator.interruptSession(id, {
+      cancelQueued,
+      waitForSettleMs: 1_200,
+    });
+    const freshRow = deps.store.getSessionRow(id) ?? existing;
+    const activeTurn = deps.coordinator.getActiveTurnSnapshot(id);
+    const session = deps.store.toSessionDto(freshRow, {
+      activeTurnId: activeTurn?.turnId,
+    });
+    return c.json({
+      ok: true,
+      interrupted: result.interrupted,
+      cancelledQueuedCount: result.cancelledQueuedCount,
+      session,
+      activeTurn,
+    });
   });
 
   app.post('/api/sessions/:id/attachments', async (c) => {
@@ -978,6 +1012,29 @@ export function createHttpApp(deps: AppDeps): Hono {
       return c.json({ transcript: detail });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : 'Invalid transcript path' }, 403);
+    }
+  });
+
+  // ===================== 6b. Global AGENTS.md =====================
+
+  app.get('/api/agents-md', (c) => {
+    return c.json({ agentsMd: agentsMd.read() });
+  });
+
+  app.put('/api/agents-md', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { content?: unknown } | null;
+    if (!body || typeof body.content !== 'string') {
+      return c.json({ error: 'content string is required' }, 400);
+    }
+    try {
+      const updated = agentsMd.write(body.content);
+      deps.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
+      return c.json({ agentsMd: updated });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to save AGENTS.md' },
+        400,
+      );
     }
   });
 
@@ -1392,6 +1449,7 @@ export function createHttpApp(deps: AppDeps): Hono {
       port: deps.config.port,
       dataDir: deps.config.dataDir,
       transcriptsDir: deps.config.transcriptsDir,
+      agentsMdPath: deps.config.agentsMdPath,
       authRequired: deps.auth.isAuthRequired(),
       authenticated: deps.auth.isRequestAuthenticated(c.req.raw.headers),
       activeTurns: deps.coordinator.getActiveTurnCount(),
@@ -1531,6 +1589,7 @@ const WEB_RESET_TOKENS = new Set([
 
 async function executeWebSlashCommand(
   deps: AppDeps,
+  agentsMd: AgentsMdManager,
   sessionId: string,
   cmd: ReturnType<typeof parseSlashCommand> & {},
 ): Promise<{ action: 'command'; commandReply: string; message?: ReturnType<typeof mapMessageRow> } | null> {
@@ -1545,7 +1604,7 @@ async function executeWebSlashCommand(
         commandReply: [
           'Available commands:',
           '- `/help` — Show available commands',
-          '- `/stop` — Interrupt the active turn in this session',
+          '- `/stop` — Interrupt the active turn and cancel queued messages',
           '- `/clear` — Reset native agent context (keeps Markdown transcript)',
           '- `/status` — Show session runner, model, cwd, and running state',
           '- `/where` — Show workspace & linked IM channel bindings',
@@ -1553,16 +1612,28 @@ async function executeWebSlashCommand(
           '- `/sessions` — List recent non-archived sessions',
           '- `/model [list|reset|<runner> [model]|<model>|effort:<lvl>|variant:<standard|max>]` — Inspect or switch runner/model',
           '- `/effort <low|medium|high|xhigh|max|ultra|default>` — Switch reasoning effort level',
+          '- `/agents [show|add <rule>|clear]` — View or update persistent global AGENTS.md rules',
         ].join('\n'),
       };
     }
     case 'stop': {
-      const interrupted = await deps.coordinator.interruptSession(sessionId);
+      const res = await deps.coordinator.interruptSession(sessionId, {
+        cancelQueued: true,
+        waitForSettleMs: 1_200,
+      });
+      if (!res.interrupted) {
+        return {
+          action: 'command',
+          commandReply: 'No active turn is running in this session.',
+        };
+      }
+      const suffix =
+        res.cancelledQueuedCount > 0
+          ? ` Cancelled ${res.cancelledQueuedCount} queued message(s).`
+          : '';
       return {
         action: 'command',
-        commandReply: interrupted
-          ? 'Interrupted the active turn.'
-          : 'No active turn is running in this session.',
+        commandReply: `Interrupted the active turn.${suffix}`,
       };
     }
     case 'clear': {
@@ -1852,6 +1923,54 @@ async function executeWebSlashCommand(
       return {
         action: 'command',
         commandReply: `Updated to ${shown.runner}${shown.model ? ` / ${shown.model}` : ' (default model)'}${shown.effort ? ` (effort: ${shown.effort})` : ''}${shown.backend_variant ? ` (variant: ${shown.backend_variant})` : ''}.`,
+      };
+    }
+    case 'agents': {
+      const sub = cmd.args[0]?.toLowerCase();
+      if (!sub || sub === 'show') {
+        const doc = agentsMd.read();
+        const preview = doc.content.trim() || '(empty)';
+        return {
+          action: 'command',
+          commandReply: `Global AGENTS.md (${doc.path}):\n\n${preview}`,
+        };
+      }
+      if (sub === 'add') {
+        const rule = cmd.rawArgs.replace(/^add\s+/i, '').trim();
+        if (!rule) {
+          return {
+            action: 'command',
+            commandReply: 'Usage: /agents add <persistent rule or preference>',
+          };
+        }
+        const current = agentsMd.read();
+        const bullet = rule.startsWith('- ') ? rule : `- ${rule}`;
+        const nextContent = current.content.trimEnd()
+          ? `${current.content.trimEnd()}\n${bullet}\n`
+          : `# Global Agent Rules (AGENTS.md)\n\n${bullet}\n`;
+        const updated = agentsMd.write(nextContent);
+        deps.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
+        return {
+          action: 'command',
+          commandReply: `Added rule to AGENTS.md (${updated.sizeBytes} bytes). All runners and future sessions will inherit it.`,
+        };
+      }
+      if (sub === 'clear') {
+        const updated = agentsMd.write('# Global Agent Rules (AGENTS.md)\n\n');
+        deps.bus.publish({ type: 'agents_md_updated', agentsMd: updated });
+        return {
+          action: 'command',
+          commandReply: `Reset global AGENTS.md (${updated.path}).`,
+        };
+      }
+      return {
+        action: 'command',
+        commandReply: [
+          'Usage:',
+          '- `/agents` — View global AGENTS.md',
+          '- `/agents add <rule>` — Append a persistent cross-runner rule',
+          '- `/agents clear` — Reset global AGENTS.md',
+        ].join('\n'),
       };
     }
     default:

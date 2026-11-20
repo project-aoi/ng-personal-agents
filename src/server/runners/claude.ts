@@ -21,6 +21,7 @@ import type {
 } from './types.js';
 import {
   AsyncQueue,
+  attachProcessExitGuard,
   createNdjsonSplitter,
   dedupeDirectories,
   detectCliVersion,
@@ -186,6 +187,11 @@ class ClaudeSessionHandle implements RunnerHandle {
   private stdinChain: Promise<void> = Promise.resolve();
   private stdinEnding = false;
   private aborted = false;
+  private abortPromise: Promise<void> | null = null;
+  private writtenUserMessages = 0;
+  private replayedUserMessages = 0;
+  private sawAnyUserReplay = false;
+  private pendingResultEndCheck = false;
 
   constructor(command: string, onDispose: (handle: RunnerHandle) => void) {
     this.command = command;
@@ -202,6 +208,13 @@ class ClaudeSessionHandle implements RunnerHandle {
       this.activeProcess !== null &&
       this.activeProcess.exitCode === null &&
       !this.activeProcess.killed
+    );
+  }
+
+  private allWrittenMessagesReplayed(): boolean {
+    return (
+      this.replayedUserMessages >= this.writtenUserMessages ||
+      (!this.sawAnyUserReplay && this.writtenUserMessages <= 1)
     );
   }
 
@@ -275,7 +288,7 @@ class ClaudeSessionHandle implements RunnerHandle {
     prompt: string,
     attachments?: AttachmentMeta[],
   ): Promise<{ accepted: boolean; reason?: string }> {
-    if (!this.isAlive() || this.stdinEnding) {
+    if (!this.isAlive() || this.stdinEnding || this.aborted) {
       return {
         accepted: false,
         reason: 'Claude CLI stdin unavailable (no active turn or turn closing)',
@@ -286,20 +299,41 @@ class ClaudeSessionHandle implements RunnerHandle {
       type: 'user',
       message: { role: 'user', content },
     })}\n`;
+    // Reserve slot synchronously so a racing `result` event before the write callback
+    // cannot prematurely close stdin before this steer message is replayed.
+    this.writtenUserMessages += 1;
     const ok = await this.writeStdinLine(line);
-    return ok
-      ? { accepted: true }
-      : { accepted: false, reason: 'Claude CLI stdin closed before write completed' };
+    if (!ok) {
+      this.writtenUserMessages = Math.max(0, this.writtenUserMessages - 1);
+      if (this.pendingResultEndCheck && this.allWrittenMessagesReplayed()) {
+        this.pendingResultEndCheck = false;
+        void this.endStdin();
+      }
+      return {
+        accepted: false,
+        reason: 'Claude CLI stdin closed before write completed',
+      };
+    }
+    return { accepted: true };
   }
 
-  async abort(): Promise<void> {
+  abort(): Promise<void> {
     this.aborted = true;
     const proc = this.activeProcess;
-    if (!proc) return;
-    await terminateProcessTree(proc, {
-      firstSignal: 'SIGINT',
-      sigkillAfterMs: 1_500,
-    });
+    if (!proc) return Promise.resolve();
+    if (!this.abortPromise) {
+      const p = terminateProcessTree(proc, {
+        firstSignal: 'SIGINT',
+        sigtermAfterMs: 1_500,
+        sigkillAfterMs: 2_000,
+      }).finally(() => {
+        if (this.abortPromise === p) {
+          this.abortPromise = null;
+        }
+      });
+      this.abortPromise = p;
+    }
+    return this.abortPromise;
   }
 
   async dispose(): Promise<void> {
@@ -316,8 +350,13 @@ class ClaudeSessionHandle implements RunnerHandle {
   ): AsyncGenerator<StreamEvent, TurnResult, void> {
     this._fingerprint = { runner: 'claude', cwd: input.cwd };
     this.aborted = signal.aborted;
+    this.abortPromise = null;
     this.stdinChain = Promise.resolve();
     this.stdinEnding = false;
+    this.writtenUserMessages = 0;
+    this.replayedUserMessages = 0;
+    this.sawAnyUserReplay = false;
+    this.pendingResultEndCheck = false;
 
     if (signal.aborted) {
       return {
@@ -377,6 +416,7 @@ class ClaudeSessionHandle implements RunnerHandle {
     let accumulatedText = '';
     let needsBlockSeparator = false;
     let sawStreamTextBlock = false;
+    let sawStreamTextInSubTurn = false;
     let turnUsage: TurnUsage | undefined;
     let turnError: TurnResult['error'] | undefined;
     let exitCode: number | null = null;
@@ -388,6 +428,7 @@ class ClaudeSessionHandle implements RunnerHandle {
     // Keep a set so parallel tool_use blocks within the same assistant message
     // do not prematurely close each other before their real tool_result arrives.
     const activeTopLevelToolIds = new Set<string>();
+    const openToolIds = new Set<string>();
     const taskToolIds = new Set<string>();
     const endedToolIds = new Set<string>();
     const pendingToolBlocks = new Map<
@@ -402,6 +443,7 @@ class ClaudeSessionHandle implements RunnerHandle {
       if (endedToolIds.has(toolUseId)) return;
       endedToolIds.add(toolUseId);
       activeTopLevelToolIds.delete(toolUseId);
+      openToolIds.delete(toolUseId);
       queue.push({
         type: 'tool_end',
         toolUseId,
@@ -484,6 +526,7 @@ class ClaudeSessionHandle implements RunnerHandle {
             const toolUseId = asString(block.id) ?? `claude-tool-${blockIndex ?? Date.now()}`;
             const toolName = asString(block.name) ?? 'Tool';
 
+            openToolIds.add(toolUseId);
             if (!parentToolUseId) {
               activeTopLevelToolIds.add(toolUseId);
             }
@@ -544,6 +587,7 @@ class ClaudeSessionHandle implements RunnerHandle {
                 emitted = `\n\n${chunkText}`;
               }
               needsBlockSeparator = false;
+              sawStreamTextInSubTurn = true;
               accumulatedText += emitted;
             }
             queue.push({
@@ -656,6 +700,10 @@ class ClaudeSessionHandle implements RunnerHandle {
       }
 
       if (type === 'user') {
+        if (raw.isReplay === true) {
+          this.replayedUserMessages += 1;
+          this.sawAnyUserReplay = true;
+        }
         const parentToolUseId = asString(raw.parent_tool_use_id);
         const msg = isObject(raw.message) ? raw.message : undefined;
         const content = msg?.content;
@@ -737,35 +785,83 @@ class ClaudeSessionHandle implements RunnerHandle {
       }
 
       if (type === 'result') {
-        void this.endStdin();
         for (const id of [...activeTopLevelToolIds]) {
+          emitToolEnd(id);
+        }
+        for (const id of [...openToolIds]) {
           emitToolEnd(id);
         }
 
         const resultText = typeof raw.result === 'string' ? raw.result : '';
         const subtype = asString(raw.subtype);
         const isCliError = raw.is_error === true || !!subtype?.startsWith('error');
+        const isAbortedNow = this.aborted || signal.aborted;
+
+        if (isAbortedNow || isCliError || this.allWrittenMessagesReplayed()) {
+          this.pendingResultEndCheck = false;
+          void this.endStdin();
+        } else {
+          // A steered user message is still pending replay — keep stdin open for subsequent sub-turns!
+          this.pendingResultEndCheck = true;
+        }
 
         if (isCliError) {
-          recordError(resultText.trim() || `Claude CLI failed (${subtype ?? 'error'})`);
+          // On user SIGINT, Claude emits `result` with `is_error: true, subtype: "error_during_execution"`;
+          // never surface a spurious error during an intentional abort.
+          if (!isAbortedNow) {
+            recordError(resultText.trim() || `Claude CLI failed (${subtype ?? 'error'})`);
+          }
+          sawStreamTextInSubTurn = false;
           return;
         }
 
-        if (resultText && classifyClaudeError(resultText).code === 'context_overflow') {
+        if (!isAbortedNow && resultText && classifyClaudeError(resultText).code === 'context_overflow') {
           recordError(resultText);
+          void this.endStdin();
+          sawStreamTextInSubTurn = false;
           return;
         }
 
         const usage = parseClaudeUsage(raw);
         if (usage) {
-          turnUsage = usage;
-          queue.push({ type: 'usage', ...usage });
+          if (turnUsage) {
+            // Per-result token & duration counts sum across steered sub-turns; total_cost_usd is cumulative.
+            turnUsage = {
+              inputTokens: turnUsage.inputTokens + usage.inputTokens,
+              outputTokens: turnUsage.outputTokens + usage.outputTokens,
+              cacheReadTokens: turnUsage.cacheReadTokens + usage.cacheReadTokens,
+              cacheCreationTokens: turnUsage.cacheCreationTokens + usage.cacheCreationTokens,
+              ...(usage.costUsd !== undefined
+                ? { costUsd: usage.costUsd }
+                : turnUsage.costUsd !== undefined
+                  ? { costUsd: turnUsage.costUsd }
+                  : {}),
+              ...(turnUsage.durationMs !== undefined || usage.durationMs !== undefined
+                ? { durationMs: (turnUsage.durationMs ?? 0) + (usage.durationMs ?? 0) }
+                : {}),
+            };
+          } else {
+            turnUsage = usage;
+          }
+          queue.push({ type: 'usage', ...turnUsage });
         }
 
-        if (!accumulatedText.trim() && resultText.trim()) {
-          accumulatedText = resultText;
-          queue.push({ type: 'text_delta', text: resultText });
+        if (!sawStreamTextInSubTurn && resultText.trim()) {
+          const sep =
+            accumulatedText.length > 0 &&
+            !accumulatedText.endsWith('\n\n') &&
+            !resultText.startsWith('\n')
+              ? '\n\n'
+              : '';
+          const emitted = `${sep}${resultText}`;
+          accumulatedText += emitted;
+          queue.push({ type: 'text_delta', text: emitted });
         }
+
+        if (accumulatedText.length > 0) {
+          needsBlockSeparator = true;
+        }
+        sawStreamTextInSubTurn = false;
       }
     };
 
@@ -776,15 +872,31 @@ class ClaudeSessionHandle implements RunnerHandle {
       stderrTail = `${stderrTail}${text}`.slice(-16 * 1024);
     });
 
-    proc.once('error', (err) => {
-      spawnErrorMessage = err.message;
-      queue.close();
+    const disposeExitGuard = attachProcessExitGuard(proc, {
+      graceMs: 400,
+      onFinalize: (code, sig) => {
+        splitter.flush();
+        for (const id of [...activeTopLevelToolIds]) {
+          emitToolEnd(id);
+        }
+        for (const id of [...openToolIds]) {
+          emitToolEnd(id);
+        }
+        exitCode = code;
+        exitSignal = sig;
+        queue.close();
+      },
     });
 
-    proc.once('close', (code, sig) => {
-      splitter.flush();
-      exitCode = code;
-      exitSignal = sig;
+    proc.once('error', (err) => {
+      disposeExitGuard();
+      spawnErrorMessage = err.message;
+      for (const id of [...activeTopLevelToolIds]) {
+        emitToolEnd(id);
+      }
+      for (const id of [...openToolIds]) {
+        emitToolEnd(id);
+      }
       queue.close();
     });
 
@@ -799,10 +911,14 @@ class ClaudeSessionHandle implements RunnerHandle {
       type: 'user',
       message: { role: 'user', content: initialContent },
     })}\n`;
+    this.writtenUserMessages += 1;
     const wroteInitial = await this.writeStdinLine(initialLine);
-    if (!wroteInitial && !this.aborted) {
-      recordError('Failed to write initial prompt to Claude CLI stdin');
-      void this.abort();
+    if (!wroteInitial) {
+      this.writtenUserMessages = Math.max(0, this.writtenUserMessages - 1);
+      if (!this.aborted) {
+        recordError('Failed to write initial prompt to Claude CLI stdin');
+        void this.abort();
+      }
     }
 
     try {
@@ -813,7 +929,12 @@ class ClaudeSessionHandle implements RunnerHandle {
       }
 
       const wasAborted =
-        this.aborted || signal.aborted || exitSignal === 'SIGINT' || exitSignal === 'SIGTERM';
+        this.aborted ||
+        signal.aborted ||
+        exitSignal === 'SIGINT' ||
+        exitSignal === 'SIGTERM' ||
+        exitCode === 130 ||
+        exitCode === 143;
 
       if (!wasAborted && !turnError) {
         if (spawnErrorMessage) {
@@ -842,21 +963,28 @@ class ClaudeSessionHandle implements RunnerHandle {
         providerSessionId,
         usage: turnUsage,
         aborted: wasAborted,
-        ...(turnError ? { error: turnError } : {}),
+        ...(turnError && !wasAborted ? { error: turnError } : {}),
       };
     } finally {
+      disposeExitGuard();
       signal.removeEventListener('abort', onSignalAbort);
       if (this.activeProcess === proc) {
         if (proc.exitCode === null && !proc.killed) {
           await terminateProcessTree(proc, {
             firstSignal: 'SIGINT',
-            sigkillAfterMs: 1_500,
+            sigtermAfterMs: 1_500,
+            sigkillAfterMs: 2_000,
           });
         }
         this.activeProcess = null;
       }
+      this.abortPromise = null;
       this.stdinEnding = false;
       this.stdinChain = Promise.resolve();
+      this.writtenUserMessages = 0;
+      this.replayedUserMessages = 0;
+      this.sawAnyUserReplay = false;
+      this.pendingResultEndCheck = false;
     }
   }
 }

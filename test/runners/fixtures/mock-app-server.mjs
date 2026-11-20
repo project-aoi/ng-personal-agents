@@ -68,6 +68,8 @@ let threadSeq = 0;
 let turnSeq = 0;
 let currentThreadId = null;
 let activeTurnId = null;
+let startedTurnId = null;
+let delayTurnStartedMode = false;
 let steerTexts = [];
 let steerResolve = null;
 let interruptRequested = false;
@@ -173,10 +175,21 @@ rl.on('line', (line) => {
       // Simulate wedged app-server that never replies to turn/interrupt!
       return;
     }
+    if (delayTurnStartedMode && (!startedTurnId || params?.turnId !== startedTurnId)) {
+      send({
+        id,
+        error: {
+          code: -32600,
+          message: `expected active turn id ${params?.turnId} but found ${startedTurnId || 'prev-turn'}`,
+        },
+      });
+      return;
+    }
     send({ id, result: {} });
     if (activeTurnId) {
       const tid = activeTurnId;
       activeTurnId = null;
+      startedTurnId = null;
       send({
         method: 'turn/completed',
         params: {
@@ -191,7 +204,11 @@ rl.on('line', (line) => {
   if (method === 'turn/start') {
     turnSeq += 1;
     const tid = `turn-${turnSeq}`;
+    const inputArr = Array.isArray(params?.input) ? params.input : [];
+    const promptText = inputArr.find((i) => i.type === 'text')?.text || '';
     activeTurnId = tid;
+    startedTurnId = null;
+    delayTurnStartedMode = promptText.includes('[DELAY_TURN_STARTED]');
     steerTexts = [];
     interruptRequested = false;
     hangInterrupt = false;
@@ -209,7 +226,66 @@ async function runMockTurn(threadId, turnId, params) {
   const inputArr = Array.isArray(params?.input) ? params.input : [];
   const prompt = inputArr.find((i) => i.type === 'text')?.text || '';
 
+  if (prompt.includes('[DELAY_TURN_STARTED]')) {
+    await new Promise((r) => setTimeout(r, 120));
+    startedTurnId = turnId;
+    send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    send({
+      method: 'item/started',
+      params: {
+        threadId,
+        turnId,
+        item: { id: 'cmd-delayed', type: 'commandExecution', command: 'sleep 15', status: 'in_progress' },
+      },
+    });
+    return;
+  }
+
+  startedTurnId = turnId;
   send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+
+  if (prompt.includes('[EARLY_COMPLETE_OPEN_TOOL]')) {
+    send({
+      method: 'item/started',
+      params: {
+        threadId,
+        turnId,
+        item: { id: 'cmd-unclosed', type: 'commandExecution', command: 'sleep 5', status: 'in_progress' },
+      },
+    });
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId, turnId, itemId: 'msg-early', delta: 'Early complete text' },
+    });
+    activeTurnId = null;
+    startedTurnId = null;
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId,
+        turn: { id: turnId, status: 'completed' },
+      },
+    });
+    // Emit delayed item/completed 25ms AFTER turn/completed (simulating Codex late command completion).
+    setTimeout(() => {
+      send({
+        method: 'item/completed',
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: 'cmd-unclosed',
+            type: 'commandExecution',
+            command: 'sleep 5',
+            aggregatedOutput: 'late output\n',
+            exitCode: 0,
+            status: 'completed',
+          },
+        },
+      });
+    }, 25);
+    return;
+  }
 
   if (prompt.includes('[HANG_INTERRUPT]')) {
     hangInterrupt = true;

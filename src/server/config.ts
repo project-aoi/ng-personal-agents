@@ -12,6 +12,8 @@ export interface DaemonConfig {
   dbPath: string;
   lockPath: string;
   transcriptsDir: string;
+  agentsDir: string;
+  agentsMdPath: string;
   attachmentsDir: string;
   runtimeDir: string;
   configDir: string;
@@ -98,6 +100,8 @@ export function resolveConfig(overrides: ConfigOverrides = {}): DaemonConfig {
     dbPath: path.join(dataDir, 'ngpa.db'),
     lockPath: path.join(dataDir, 'ngpa.lock'),
     transcriptsDir: path.join(dataDir, 'transcripts'),
+    agentsDir: path.join(dataDir, 'agents'),
+    agentsMdPath: path.join(dataDir, 'agents', 'AGENTS.md'),
     attachmentsDir: path.join(dataDir, 'attachments'),
     runtimeDir: path.join(dataDir, 'runtime'),
     configDir,
@@ -121,6 +125,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}): DaemonConfig {
 export function ensureDataDirs(config: DaemonConfig): void {
   fs.mkdirSync(config.dataDir, { recursive: true });
   fs.mkdirSync(path.join(config.transcriptsDir, 'sessions'), { recursive: true });
+  fs.mkdirSync(config.agentsDir, { recursive: true });
   fs.mkdirSync(config.attachmentsDir, { recursive: true });
   fs.mkdirSync(config.runtimeDir, { recursive: true });
   fs.mkdirSync(config.configDir, { recursive: true, mode: 0o700 });

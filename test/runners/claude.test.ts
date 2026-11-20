@@ -261,4 +261,149 @@ describe('ClaudeCliRunner (mock CLI)', () => {
     expect(loggedOut.available).toBe(false);
     expect(loggedOut.authenticated).toBe(false);
   });
+
+  it('supports multi-steer across text-streaming result boundary, sums per-result tokens, and inserts \\n\\n separator', async () => {
+    const runner = new ClaudeCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { claude: MOCK_CLAUDE },
+    });
+    const handle = runner.createHandle('sess-multi-steer');
+
+    let steer1Sent = false;
+    let steer2Sent = false;
+    const { events, result } = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: 'Write draft [MULTI_STEER_TEXT]',
+          cwd: tmpDir,
+          addDirs: [],
+        },
+        new AbortController().signal,
+      ),
+      async (event) => {
+        if (!steer1Sent && event.type === 'text_delta' && event.text.includes('First answer')) {
+          steer1Sent = true;
+          const r1 = await handle.steer!('steer one');
+          expect(r1).toEqual({ accepted: true });
+        } else if (!steer2Sent && event.type === 'tool_start' && event.toolUseId === 'toolu_steer_1') {
+          steer2Sent = true;
+          // Stdin MUST still be open after RESULT #1 so steer #2 succeeds!
+          const r2 = await handle.steer!('steer two');
+          expect(r2).toEqual({ accepted: true });
+        }
+      },
+    );
+
+    expect(steer1Sent).toBe(true);
+    expect(steer2Sent).toBe(true);
+    expect(result.aborted).toBe(false);
+    expect(result.error).toBeUndefined();
+    expect(result.finalText).toBe('First answer\n\nSteered answer: steer one + steer two');
+
+    const deltaConcat = events
+      .filter((e): e is Extract<StreamEvent, { type: 'text_delta' }> => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    expect(deltaConcat).toBe(result.finalText);
+
+    // Per-result tokens & duration summed; total_cost_usd kept as latest cumulative value.
+    expect(result.usage).toEqual({
+      inputTokens: 250,
+      outputTokens: 130,
+      cacheReadTokens: 60,
+      cacheCreationTokens: 15,
+      durationMs: 750,
+      costUsd: 0.025,
+    });
+
+    const records = fs
+      .readFileSync(recordFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { kind: string; stdinClosed?: boolean });
+    expect(records.find((r) => r.kind === 'after_result_1')?.stdinClosed).toBe(false);
+    expect(records.some((r) => r.kind === 'stdin_eof')).toBe(true);
+  });
+
+  it('suppresses spurious error on abort result, closes open tools, deduplicates concurrent aborts, and treats exit 143 as aborted', async () => {
+    const runner = new ClaudeCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { claude: MOCK_CLAUDE },
+    });
+
+    // 1. User SIGINT triggers Claude error_during_execution result -> NO error event, synthetic tool_end, singleflight SIGINT
+    const h1 = runner.createHandle('sess-abort-err');
+    const ac = new AbortController();
+    let abortTriggered = false;
+    const { events, result } = await collectTurn(
+      h1.runTurn({ prompt: '[ABORT_ERROR_RESULT]', cwd: tmpDir, addDirs: [] }, ac.signal),
+      async (event) => {
+        if (!abortTriggered && event.type === 'tool_start') {
+          abortTriggered = true;
+          // Trigger both signal abort and explicit handle.abort() simultaneously (must be singleflight!).
+          ac.abort();
+          await Promise.all([h1.abort(), h1.abort()]);
+        }
+      },
+    );
+
+    expect(abortTriggered).toBe(true);
+    expect(result.aborted).toBe(true);
+    expect(result.error).toBeUndefined();
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(events.some((e) => e.type === 'tool_end' && e.toolUseId === 'toolu_abort')).toBe(true);
+
+    const records = fs
+      .readFileSync(recordFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { kind: string; count?: number });
+    expect(records.filter((r) => r.kind === 'sigint')).toHaveLength(1);
+
+    // 2. Exit code 143 (SIGTERM exit code) treated cleanly as aborted with no error
+    const h2 = runner.createHandle('sess-exit-143');
+    const r143 = await collectTurn(
+      h2.runTurn({ prompt: '[EXIT_143]', cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    expect(r143.result.aborted).toBe(true);
+    expect(r143.result.error).toBeUndefined();
+  });
+
+  it('completes promptly via post-exit pipe-drain guard even if a grandchild inherits stdout', async () => {
+    const runner = new ClaudeCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { claude: MOCK_CLAUDE },
+    });
+    const handle = runner.createHandle('sess-pipe-hang');
+    const t0 = Date.now();
+    const { result } = await collectTurn(
+      handle.runTurn({ prompt: '[PIPE_HANG]', cwd: tmpDir, addDirs: [] }, new AbortController().signal),
+    );
+    const elapsed = Date.now() - t0;
+
+    try {
+      expect(result.aborted).toBe(false);
+      expect(result.error).toBeUndefined();
+      expect(result.finalText).toBe('Pipe hang ok');
+      expect(elapsed).toBeLessThan(2_000);
+    } finally {
+      const records = fs
+        .readFileSync(recordFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { kind: string; pid?: number });
+      const grand = records.find((r) => r.kind === 'pipe_grandchild');
+      if (grand?.pid) {
+        try {
+          process.kill(-grand.pid, 'SIGKILL');
+        } catch {
+          try {
+            process.kill(grand.pid, 'SIGKILL');
+          } catch {
+            // already gone
+          }
+        }
+      }
+    }
+  });
 });

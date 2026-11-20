@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AsyncQueue,
+  attachProcessExitGuard,
   createCachedCatalog,
   createNdjsonSplitter,
   formatAttachmentsForPrompt,
@@ -141,5 +142,70 @@ describe('runners/process helpers', () => {
     expect(summarizeToolInput({ AbsolutePath: '/tmp/notes.md' })).toBe('/tmp/notes.md');
     expect(summarizeToolInput({ Query: 'NGPA-CANARY' })).toBe('NGPA-CANARY');
     expect(summarizeToolInput({})).toBeUndefined();
+  });
+
+  it('AsyncQueue.drain empties buffered items without closing the queue', async () => {
+    const q = new AsyncQueue<string>();
+    q.push('stale-1');
+    q.push('stale-2');
+    expect(q.drain()).toEqual(['stale-1', 'stale-2']);
+    expect(q.drain()).toEqual([]);
+    q.push('fresh');
+    expect(await q.next()).toEqual({ done: false, value: 'fresh' });
+  });
+
+  it('attachProcessExitGuard finalizes promptly when an orphan grandchild keeps stdout open', async () => {
+    const child = spawnDetached(process.execPath, [
+      '-e',
+      `
+      const { spawn } = require('node:child_process');
+      const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+        detached: true,
+        stdio: ['ignore', 1, 2],
+      });
+      process.stdout.write(String(grand.pid) + '\\n');
+      grand.unref();
+      process.exit(0);
+      `,
+    ]);
+
+    let grandPid = 0;
+    const splitter = createNdjsonSplitter((line) => {
+      const n = Number(line.trim());
+      if (Number.isFinite(n) && n > 0) grandPid = n;
+    });
+    child.stdout.on('data', (chunk: Buffer) => splitter.push(chunk));
+
+    const t0 = Date.now();
+    const finalized = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        attachProcessExitGuard(child, {
+          graceMs: 120,
+          onFinalize: (code, signal) => {
+            splitter.flush();
+            resolve({ code, signal });
+          },
+        });
+      },
+    );
+    const elapsed = Date.now() - t0;
+
+    try {
+      expect(finalized.code).toBe(0);
+      expect(grandPid).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(1_500);
+    } finally {
+      if (grandPid > 0) {
+        try {
+          process.kill(-grandPid, 'SIGKILL');
+        } catch {
+          try {
+            process.kill(grandPid, 'SIGKILL');
+          } catch {
+            // already exited
+          }
+        }
+      }
+    }
   });
 });

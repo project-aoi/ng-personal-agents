@@ -439,6 +439,254 @@ describe('TurnCoordinator', () => {
       store.checkpointAndClose();
     }
   });
+
+  it('interruptSession cancels both active and queued turns, cancelQueuedMessage cancels single queued item, and attachments are never double-formatted', async () => {
+    const dir = makeTempDir('ngpa-int-queue-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const bus = new EventBus({ coalesceMs: 0 });
+    const transcripts = new TranscriptManager(store, config.transcriptsDir);
+
+    const receivedEvents: string[] = [];
+    bus.subscribe((ev) => {
+      if (ev.event.type === 'message_updated') {
+        receivedEvents.push(`${ev.event.message.id}:${ev.event.message.status}`);
+      }
+    });
+
+    const mock = createControllableMockRegistry(async function* (_runner, _input, ctx) {
+      yield { type: 'text_delta', text: 'working...' };
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) return resolve();
+        ctx.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { finalText: 'working...', aborted: true };
+    });
+
+    const coord = new TurnCoordinator({
+      config,
+      store,
+      bus,
+      transcripts,
+      runnerRegistry: mock.registry,
+      getIMGateway: () => null,
+      getPreferences: () => ({
+        defaultCwd: dir,
+        defaultRunner: 'claude',
+        maxConcurrentTurns: 4,
+      }),
+    });
+
+    try {
+      const s = store.createSession({ title: 'Stop Queue', cwd: dir, runner: 'claude' });
+      const att = {
+        id: 'att1',
+        name: 'spec.md',
+        path: path.join(dir, 'spec.md'),
+        url: '/api/attachments/spec.md',
+        mimeType: 'text/markdown',
+        sizeBytes: 12,
+        isImage: false,
+      };
+
+      await coord.submitMessage({
+        sessionId: s.id,
+        content: 'turn 1 with file',
+        sourceChannel: 'web',
+        attachments: [att],
+      });
+      await waitUntil(() => mock.calls.length === 1);
+
+      // Coordinator must NOT pre-format `[Attached files]` into TurnInput.prompt (runners format attachments once!)
+      expect(mock.calls[0]?.input.prompt).toBe('turn 1 with file');
+      expect(mock.calls[0]?.input.attachments).toEqual([att]);
+
+      // Queue 3 messages explicitly
+      const q1 = await coord.submitMessage({
+        sessionId: s.id,
+        content: 'queued 1',
+        sourceChannel: 'web',
+        mode: 'queue',
+      });
+      const q2 = await coord.submitMessage({
+        sessionId: s.id,
+        content: 'queued 2',
+        sourceChannel: 'web',
+        mode: 'queue',
+      });
+      const q3 = await coord.submitMessage({
+        sessionId: s.id,
+        content: 'queued 3',
+        sourceChannel: 'web',
+        mode: 'queue',
+      });
+      expect(q1.action).toBe('queued');
+      expect(q2.action).toBe('queued');
+      expect(q3.action).toBe('queued');
+
+      // Cancel single queued message q1
+      const singleCancel = coord.cancelQueuedMessage(s.id, q1.message.id);
+      expect(singleCancel.ok).toBe(true);
+      if (singleCancel.ok) {
+        expect(singleCancel.message.status).toBe('interrupted');
+      }
+      expect(coord.cancelQueuedMessage(s.id, q1.message.id)).toEqual({
+        ok: false,
+        reason: 'not_queued',
+      });
+      expect(coord.cancelQueuedMessage(s.id, 'missing-id')).toEqual({
+        ok: false,
+        reason: 'not_found',
+      });
+
+      // Stop session -> interrupts active turn AND cancels remaining 2 queued messages!
+      const stopRes = await coord.interruptSession(s.id, {
+        cancelQueued: true,
+        waitForSettleMs: 1_200,
+      });
+      expect(stopRes).toEqual({ interrupted: true, cancelledQueuedCount: 2 });
+      expect(coord.getActiveTurnCount()).toBe(0);
+      expect(store.listQueuedMessages(s.id)).toHaveLength(0);
+      expect(store.getMessageById(q2.message.id)?.status).toBe('interrupted');
+      expect(store.getMessageById(q3.message.id)?.status).toBe('interrupted');
+      // Queued messages NEVER started a second turn!
+      expect(mock.calls).toHaveLength(1);
+      expect(receivedEvents).toContain(`${q2.message.id}:interrupted`);
+      expect(receivedEvents).toContain(`${q3.message.id}:interrupted`);
+
+      // Queued-only interrupt when no active turn exists
+      const orphanQueued = store.insertMessage({
+        sessionId: s.id,
+        role: 'user',
+        status: 'queued',
+        sourceChannel: 'web',
+        content: 'orphan queued',
+      });
+      const queuedOnlyRes = await coord.interruptSession(s.id);
+      expect(queuedOnlyRes).toEqual({ interrupted: true, cancelledQueuedCount: 1 });
+      expect(store.getMessageById(orphanQueued.id)?.status).toBe('interrupted');
+    } finally {
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
+  it('guards against steer-vs-turn-completion race so a steered message after turn finishes is queued and drained instead of dropped', async () => {
+    const dir = makeTempDir('ngpa-steer-race-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const bus = new EventBus({ coalesceMs: 0 });
+    const transcripts = new TranscriptManager(store, config.transcriptsDir);
+
+    let releaseTurn0!: () => void;
+    let releaseSteer!: () => void;
+    let turn0Started = false;
+    let steerEntered = false;
+    const promptsRun: string[] = [];
+
+    const racingRunner: AgentRunner = {
+      id: 'claude',
+      label: 'Claude',
+      capabilities: {
+        midTurnSteer: true,
+        toolStreaming: 'fine',
+        thinkingStreaming: true,
+        usage: 'exact',
+        supportedEfforts: ['low'],
+      },
+      async checkHealth() {
+        return { available: true, authenticated: true, checkedAt: Date.now() };
+      },
+      async listModels() {
+        return [];
+      },
+      createHandle(): RunnerHandle {
+        const fp = { runner: 'claude' as const, cwd: dir };
+        return {
+          fingerprint: fp,
+          async *runTurn(input) {
+            promptsRun.push(input.prompt);
+            if (promptsRun.length === 1) {
+              turn0Started = true;
+              await new Promise<void>((r) => {
+                releaseTurn0 = r;
+              });
+            }
+            return {
+              finalText: `done:${input.prompt}`,
+              providerSessionId: 'claude-race-1',
+              aborted: false,
+            };
+          },
+          async steer() {
+            steerEntered = true;
+            await new Promise<void>((r) => {
+              releaseSteer = r;
+            });
+            // Simulates a runner whose steer() resolves accepted: true right after runTurn finished!
+            return { accepted: true };
+          },
+          async abort() {},
+          async dispose() {},
+        };
+      },
+    };
+
+    const registry: RunnerRegistryLike = {
+      get: () => racingRunner,
+      listAll: async () => [],
+      refresh: async () => {
+        throw new Error('unused');
+      },
+      disposeAll: async () => {},
+    };
+
+    const coord = new TurnCoordinator({
+      config,
+      store,
+      bus,
+      transcripts,
+      runnerRegistry: registry,
+      getIMGateway: () => null,
+      getPreferences: () => ({
+        defaultCwd: dir,
+        defaultRunner: 'claude',
+        maxConcurrentTurns: 4,
+      }),
+    });
+
+    try {
+      const s = store.createSession({ title: 'Race', cwd: dir, runner: 'claude' });
+      await coord.submitMessage({ sessionId: s.id, content: 'first turn', sourceChannel: 'web' });
+      await waitUntil(() => turn0Started);
+
+      // Start a steer request that pauses mid-await while turn 0 finishes
+      const steerPromise = coord.submitMessage({
+        sessionId: s.id,
+        content: 'must not be dropped',
+        sourceChannel: 'web',
+      });
+      await waitUntil(() => steerEntered);
+
+      // Turn 0 finishes BEFORE steer() resolves!
+      releaseTurn0();
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+
+      // Now steer() resolves with { accepted: true } — coordinator MUST reject steering a finished turn
+      // and drain the message as Turn 2!
+      releaseSteer();
+      const steerOutcome = await steerPromise;
+      expect(steerOutcome.action).toBe('queued');
+
+      await waitUntil(() => promptsRun.length === 2 && coord.getActiveTurnCount() === 0);
+      expect(promptsRun[1]).toBe('must not be dropped');
+    } finally {
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
 });
 
 describe('CronScheduler', () => {
