@@ -167,6 +167,19 @@ export class TranscriptManager {
   }
 
   /**
+   * Safely remove a deleted session's transcript `.md` file strictly within `transcriptsDir`.
+   * Ignores missing files (`ENOENT`) and never touches any path outside `transcriptsDir`.
+   */
+  deleteSessionFile(session: Pick<SessionRow, 'transcript_rel_path'>): void {
+    try {
+      const absPath = this.resolveAbsPath(session.transcript_rel_path);
+      fs.rmSync(absPath, { force: true });
+    } catch {
+      // Best-effort cleanup; rebuildIndex() remains authoritative.
+    }
+  }
+
+  /**
    * Deterministically flush all newly finalized messages (including steered user messages
    * and assistant replies) in exact monotonic `seq` order, then atomically rebuild `INDEX.md`.
    */

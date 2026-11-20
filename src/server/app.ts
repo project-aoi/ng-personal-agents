@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
@@ -30,6 +31,7 @@ import {
   assertPathWithin,
   assertSafeAttachmentServePath,
   isSecureRequest,
+  isSensitiveFilePath,
   LoginRateLimiter,
   validateHostAndCsrf,
   type AuthManager,
@@ -81,69 +83,76 @@ const INLINE_SAFE_IMAGE_MIMES = new Set([
   'image/avif',
 ]);
 
+const RASTER_IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.avif',
+]);
+
 export function sniffMimeFromBuffer(buf: Buffer, fallbackName: string, hint?: string): string {
-  if (buf.length >= 8) {
-    // PNG
-    if (
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    ) {
-      return 'image/png';
-    }
-    // JPEG
-    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-      return 'image/jpeg';
-    }
-    // GIF
-    if (
-      buf[0] === 0x47 &&
-      buf[1] === 0x49 &&
-      buf[2] === 0x46 &&
-      buf[3] === 0x38
-    ) {
-      return 'image/gif';
-    }
-    // WebP (RIFF....WEBP)
-    if (
-      buf.length >= 12 &&
-      buf.toString('ascii', 0, 4) === 'RIFF' &&
-      buf.toString('ascii', 8, 12) === 'WEBP'
-    ) {
-      return 'image/webp';
-    }
-    // BMP
-    if (buf[0] === 0x42 && buf[1] === 0x4d) {
-      return 'image/bmp';
-    }
-    // AVIF (....ftypavif / ....ftypavis)
-    if (
-      buf.length >= 12 &&
-      buf.toString('ascii', 4, 8) === 'ftyp' &&
-      (buf.toString('ascii', 8, 12) === 'avif' || buf.toString('ascii', 8, 12) === 'avis')
-    ) {
-      return 'image/avif';
-    }
-    // PDF
-    if (buf.toString('ascii', 0, 5) === '%PDF-') {
-      return 'application/pdf';
-    }
+  // BMP (2 bytes)
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  // JPEG (3 bytes)
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF (4 bytes)
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return 'image/gif';
+  }
+  // PDF (5 bytes)
+  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '%PDF-') {
+    return 'application/pdf';
+  }
+  // PNG (8 bytes)
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // WebP (RIFF....WEBP)
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  // AVIF (....ftypavif / ....ftypavis)
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 4, 8) === 'ftyp' &&
+    (buf.toString('ascii', 8, 12) === 'avif' || buf.toString('ascii', 8, 12) === 'avis')
+  ) {
+    return 'image/avif';
   }
 
   const ext = path.extname(fallbackName).toLowerCase();
+  // Never trust a spoofed raster image extension when magic bytes failed to match.
+  if (RASTER_IMAGE_EXTENSIONS.has(ext)) {
+    return 'application/octet-stream';
+  }
   const extMap: Record<string, string> = {
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.gif': 'image/gif',
-    '.webp': 'image/webp',
-    '.bmp': 'image/bmp',
-    '.avif': 'image/avif',
     '.txt': 'text/plain; charset=utf-8',
     '.md': 'text/markdown; charset=utf-8',
     '.json': 'application/json',
@@ -154,7 +163,12 @@ export function sniffMimeFromBuffer(buf: Buffer, fallbackName: string, hint?: st
     '.gz': 'application/gzip',
   };
   if (extMap[ext]) return extMap[ext]!;
-  if (hint && hint.trim() && hint !== 'application/octet-stream') {
+  if (
+    hint &&
+    hint.trim() &&
+    hint !== 'application/octet-stream' &&
+    !INLINE_SAFE_IMAGE_MIMES.has(hint.trim().toLowerCase())
+  ) {
     return hint.trim();
   }
   return 'application/octet-stream';
@@ -232,7 +246,10 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
     const mimeType = sniffMimeFromBuffer(data, safeName, mimeTypeHint);
     const isImage = INLINE_SAFE_IMAGE_MIMES.has(mimeType);
 
-    const sessionRoot = path.join(config.attachmentsDir, sessionId);
+    const sessionRoot = assertPathWithin(
+      config.attachmentsDir,
+      path.join(config.attachmentsDir, sessionId),
+    );
     const targetPath = assertPathWithin(sessionRoot, path.join(sessionRoot, dateSeg, storedName));
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.writeFileSync(targetPath, data);
@@ -391,7 +408,8 @@ export function createHttpApp(deps: AppDeps): Hono {
       // Subscribe BEFORE sending hello/replay so zero events are missed in the gap.
       const pendingLive: SequencedLiveEvent[] = [];
       let replayFinished = false;
-      let highestDeliveredSeq = 0;
+      let highestDeliveredSeq =
+        parsedSince !== null && Number.isFinite(parsedSince) ? Math.max(0, parsedSince) : 0;
 
       const unsubscribe = deps.bus.subscribe((ev) => {
         if (closed) return;
@@ -515,16 +533,21 @@ export function createHttpApp(deps: AppDeps): Hono {
     const prefs = deps.getPreferences();
 
     const runner: RunnerId = isRunnerId(body.runner) ? body.runner : prefs.defaultRunner;
-    const cwd =
-      typeof body.cwd === 'string' && body.cwd.trim()
-        ? path.resolve(body.cwd.trim())
-        : prefs.defaultCwd;
-
-    if (!fs.existsSync(cwd)) {
-      return c.json({ error: `Working directory does not exist: ${cwd}` }, 400);
+    const rawCwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : '';
+    if (rawCwd.includes('\0')) {
+      return c.json({ error: 'Invalid working directory' }, 400);
     }
-    if (!fs.statSync(cwd).isDirectory()) {
-      return c.json({ error: `Path is not a directory: ${cwd}` }, 400);
+    const cwd = rawCwd ? path.resolve(rawCwd) : prefs.defaultCwd;
+
+    try {
+      if (!fs.existsSync(cwd)) {
+        return c.json({ error: `Working directory does not exist: ${cwd}` }, 400);
+      }
+      if (!fs.statSync(cwd).isDirectory()) {
+        return c.json({ error: `Path is not a directory: ${cwd}` }, 400);
+      }
+    } catch {
+      return c.json({ error: `Invalid working directory: ${cwd}` }, 400);
     }
 
     const title =
@@ -570,7 +593,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.patch('/api/sessions/:id', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const prev = deps.store.getSessionRow(id);
     if (!prev) return c.json({ error: 'Session not found' }, 404);
 
@@ -583,8 +606,15 @@ export function createHttpApp(deps: AppDeps): Hono {
       patch.title = trimmed;
     }
     if (typeof body.cwd === 'string') {
+      if (body.cwd.includes('\0')) {
+        return c.json({ error: 'Invalid working directory' }, 400);
+      }
       const resolved = path.resolve(body.cwd.trim());
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      try {
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          return c.json({ error: `Invalid working directory: ${resolved}` }, 400);
+        }
+      } catch {
         return c.json({ error: `Invalid working directory: ${resolved}` }, 400);
       }
       patch.cwd = resolved;
@@ -594,6 +624,12 @@ export function createHttpApp(deps: AppDeps): Hono {
         return c.json({ error: 'Invalid runner id' }, 400);
       }
       patch.runner = body.runner;
+      // Clear stale runner-specific overrides when switching runners unless explicitly set in the same PATCH.
+      if (body.runner !== prev.runner) {
+        if (body.model === undefined) patch.model = null;
+        if (body.modelProvider === undefined) patch.modelProvider = null;
+        if (body.backendVariant === undefined) patch.backendVariant = null;
+      }
     }
     if (body.model === null || typeof body.model === 'string') {
       patch.model = body.model === null ? null : body.model.trim() || null;
@@ -637,21 +673,26 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.delete('/api/sessions/:id', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const existing = deps.store.getSessionRow(id);
     if (!existing) return c.json({ error: 'Session not found' }, 404);
 
-    // Abort & await any active turn BEFORE deleting DB row to prevent FK/transcript races.
+    // Abort & await any active turn BEFORE deleting DB row to prevent FK/transcript/drain races.
     // P-SAFE-1: NEVER touch `existing.cwd` on disk!
-    await deps.coordinator.abortAndDisposeSession(id);
-    deps.store.deleteSession(id);
-    deps.transcripts.rebuildIndex();
-    deps.bus.publish({ type: 'session_deleted', sessionId: id });
-    return c.json({ ok: true });
+    try {
+      await deps.coordinator.abortAndDisposeSession(id, { forDelete: true });
+      deps.store.deleteSession(id);
+      deps.transcripts.deleteSessionFile(existing);
+      deps.transcripts.rebuildIndex();
+      deps.bus.publish({ type: 'session_deleted', sessionId: id });
+      return c.json({ ok: true });
+    } finally {
+      deps.coordinator.finishSessionDelete(id);
+    }
   });
 
   app.post('/api/sessions/:id/clear', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const updated = await deps.coordinator.clearSessionContext(id);
     if (!updated) return c.json({ error: 'Session not found' }, 404);
     const dto = deps.store.toSessionDto(updated, {
@@ -661,7 +702,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.get('/api/sessions/:id/messages', (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const row = deps.store.getSessionRow(id);
     if (!row) return c.json({ error: 'Session not found' }, 404);
 
@@ -698,7 +739,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/sessions/:id/messages', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const session = deps.store.getSessionRow(id);
     if (!session) return c.json({ error: 'Session not found' }, 404);
 
@@ -748,7 +789,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/sessions/:id/interrupt', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const existing = deps.store.getSessionRow(id);
     if (!existing) return c.json({ error: 'Session not found' }, 404);
     const interrupted = await deps.coordinator.interruptSession(id);
@@ -756,7 +797,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/sessions/:id/attachments', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const existing = deps.store.getSessionRow(id);
     if (!existing) return c.json({ error: 'Session not found' }, 404);
 
@@ -791,9 +832,9 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.get('/api/attachments/:sessionId/:date/:filename', (c) => {
-    const sessionId = decodeURIComponent(c.req.param('sessionId'));
-    const date = decodeURIComponent(c.req.param('date'));
-    const filename = decodeURIComponent(c.req.param('filename'));
+    const sessionId = c.req.param('sessionId');
+    const date = c.req.param('date');
+    const filename = c.req.param('filename');
 
     let resolvedPath: string;
     try {
@@ -828,14 +869,35 @@ export function createHttpApp(deps: AppDeps): Hono {
 
   app.get('/api/fs/dirs', (c) => {
     const rawPath = c.req.query('path')?.trim();
+    if (rawPath && rawPath.includes('\0')) {
+      return c.json({ error: 'Invalid directory path' }, 400);
+    }
     const target = rawPath
       ? path.resolve(rawPath.replace(/^~(?=\/|$)/, os.homedir()))
       : deps.getPreferences().defaultCwd || os.homedir();
 
-    if (!fs.existsSync(target)) {
-      return c.json({ error: `Directory not found: ${target}` }, 404);
+    if (isSensitiveFilePath(target)) {
+      return c.json({ error: 'Access to sensitive directory is denied' }, 403);
     }
-    const stat = fs.statSync(target);
+
+    let realTarget: string;
+    let stat: fs.Stats;
+    try {
+      if (!fs.existsSync(target)) {
+        return c.json({ error: `Directory not found: ${target}` }, 404);
+      }
+      realTarget = fs.realpathSync(target);
+      if (isSensitiveFilePath(realTarget)) {
+        return c.json({ error: 'Access to sensitive directory is denied' }, 403);
+      }
+      stat = fs.statSync(realTarget);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Unable to inspect directory' },
+        code === 'ENOENT' ? 404 : 403,
+      );
+    }
     if (!stat.isDirectory()) {
       return c.json({ error: `Not a directory: ${target}` }, 400);
     }
@@ -900,10 +962,14 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.get('/api/transcripts/:sessionId', (c) => {
-    const sessionId = decodeURIComponent(c.req.param('sessionId'));
-    const detail = deps.transcripts.readDetail(sessionId);
-    if (!detail) return c.json({ error: 'Transcript not found' }, 404);
-    return c.json({ transcript: detail });
+    const sessionId = c.req.param('sessionId');
+    try {
+      const detail = deps.transcripts.readDetail(sessionId);
+      if (!detail) return c.json({ error: 'Transcript not found' }, 404);
+      return c.json({ transcript: detail });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Invalid transcript path' }, 403);
+    }
   });
 
   // ===================== 7. IM Channels, Pairing, Bindings & Outbox =====================
@@ -996,7 +1062,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   app.delete('/api/im/pairing/allowlist/:channel/:chatId', (c) => {
     const ch = c.req.param('channel');
     if (!isChannelId(ch)) return c.json({ error: `Unknown channel: ${ch}` }, 400);
-    const chatId = decodeURIComponent(c.req.param('chatId'));
+    const chatId = c.req.param('chatId');
     const im = requireIM();
     if (!im) return c.json({ error: 'IM gateway not initialized' }, 503);
     const removed = im.revokeAllowlist(ch, chatId);
@@ -1062,7 +1128,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.patch('/api/im/bindings/:bindingKey', async (c) => {
-    const bindingKey = decodeURIComponent(c.req.param('bindingKey'));
+    const bindingKey = c.req.param('bindingKey');
     const existing = deps.store.getBinding(bindingKey);
     if (!existing) return c.json({ error: 'Binding not found' }, 404);
 
@@ -1114,7 +1180,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.delete('/api/im/bindings/:bindingKey', (c) => {
-    const bindingKey = decodeURIComponent(c.req.param('bindingKey'));
+    const bindingKey = c.req.param('bindingKey');
     const existing = deps.store.getBinding(bindingKey);
     if (!existing) return c.json({ error: 'Binding not found' }, 404);
     deps.store.deleteBinding(bindingKey);
@@ -1150,20 +1216,20 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/im/outbox/:id/retry', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const ok = deps.store.outbox.retryOne(id);
     if (!ok) return c.json({ error: 'Outbox record not found or not retryable' }, 404);
     const counts = deps.store.outbox.counts();
     deps.bus.publish({ type: 'outbox_updated', ...counts });
     const im = requireIM();
     if (im) {
-      void im.flushOutboxNow();
+      void im.flushOutboxNow().catch(() => {});
     }
     return c.json({ ok: true });
   });
 
   app.delete('/api/im/outbox/:id', (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const ok = deps.store.outbox.deleteOne(id);
     if (!ok) return c.json({ error: 'Outbox record not found' }, 404);
     const counts = deps.store.outbox.counts();
@@ -1225,7 +1291,7 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.patch('/api/cron/:id', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const existing = deps.store.getCronJob(id);
     if (!existing) return c.json({ error: 'Cron job not found' }, 404);
 
@@ -1261,6 +1327,9 @@ export function createHttpApp(deps: AppDeps): Hono {
       } else {
         try {
           nextRunAt = computeNextRunAt(scheduleType, scheduleExpr);
+          if (scheduleType === 'once' && nextRunAt === null) {
+            return c.json({ error: "'once' schedule timestamp must be in the future" }, 400);
+          }
         } catch (err) {
           return c.json({ error: err instanceof Error ? err.message : 'Invalid schedule' }, 400);
         }
@@ -1286,14 +1355,14 @@ export function createHttpApp(deps: AppDeps): Hono {
   });
 
   app.delete('/api/cron/:id', (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const ok = deps.store.deleteCronJob(id);
     if (!ok) return c.json({ error: 'Cron job not found' }, 404);
     return c.json({ ok: true });
   });
 
   app.post('/api/cron/:id/run', async (c) => {
-    const id = decodeURIComponent(c.req.param('id'));
+    const id = c.req.param('id');
     const existing = deps.store.getCronJob(id);
     if (!existing) return c.json({ error: 'Cron job not found' }, 404);
     await deps.cron.runNow(id);
@@ -1333,8 +1402,15 @@ export function createHttpApp(deps: AppDeps): Hono {
     }
     const patch: Partial<SystemPreferencesDto> = {};
     if (typeof body.defaultCwd === 'string' && body.defaultCwd.trim()) {
+      if (body.defaultCwd.includes('\0')) {
+        return c.json({ error: 'Invalid defaultCwd' }, 400);
+      }
       const resolved = path.resolve(body.defaultCwd.trim());
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      try {
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          return c.json({ error: `Invalid defaultCwd: ${resolved}` }, 400);
+        }
+      } catch {
         return c.json({ error: `Invalid defaultCwd: ${resolved}` }, 400);
       }
       patch.defaultCwd = resolved;
@@ -1368,7 +1444,7 @@ export function createHttpApp(deps: AppDeps): Hono {
 
   const webDistDir = deps.webDistDir
     ? path.resolve(deps.webDistDir)
-    : path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../../dist/web');
+    : resolveDefaultWebDistDir();
 
   app.get('*', (c) => {
     if (c.req.path.startsWith('/api/')) {
@@ -1413,6 +1489,37 @@ export function createHttpApp(deps: AppDeps): Hono {
   return app;
 }
 
+function resolveDefaultWebDistDir(): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(moduleDir, '../../dist/web'), // src/server/app.ts (tsx)
+    path.resolve(moduleDir, '../../../dist/web'), // dist/server/server/app.js (built)
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) return dir;
+  }
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return candidates[0]!;
+}
+
+const WEB_VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const WEB_VALID_VARIANTS = new Set<BackendVariant>(['standard', 'max']);
+const WEB_RESET_TOKENS = new Set([
+  'default',
+  'defaults',
+  'inherit',
+  'none',
+  'null',
+  'off',
+  'clear',
+  'reset',
+  '-',
+  '默认',
+  '清除',
+]);
+
 async function executeWebSlashCommand(
   deps: AppDeps,
   sessionId: string,
@@ -1432,8 +1539,11 @@ async function executeWebSlashCommand(
           '- `/stop` — Interrupt the active turn in this session',
           '- `/clear` — Reset native agent context (keeps Markdown transcript)',
           '- `/status` — Show session runner, model, cwd, and running state',
-          '- `/model [runner] <model>` — Switch runner and/or model',
-          '- `/effort <level|default>` — Switch reasoning effort level',
+          '- `/where` — Show workspace & linked IM channel bindings',
+          '- `/new [title]` — Create a new independent session',
+          '- `/sessions` — List recent non-archived sessions',
+          '- `/model [list|reset|<runner> [model]|<model>|effort:<lvl>|variant:<standard|max>]` — Inspect or switch runner/model',
+          '- `/effort <low|medium|high|xhigh|max|ultra|default>` — Switch reasoning effort level',
         ].join('\n'),
       };
     }
@@ -1467,11 +1577,69 @@ async function executeWebSlashCommand(
       const activeId = deps.coordinator.getActiveTurnId(sessionId);
       const reply = [
         `Session: ${session.title} (${session.id})`,
-        `Runner: ${session.runner}${session.model ? ` / ${session.model}` : ''}${session.effort ? ` (effort: ${session.effort})` : ''}`,
+        `Runner: ${session.runner}${session.model ? ` / ${session.model}` : ''}${session.model_provider ? ` [${session.model_provider}]` : ''}${session.effort ? ` (effort: ${session.effort})` : ''}${session.backend_variant ? ` (variant: ${session.backend_variant})` : ''}`,
         `Workspace: ${session.cwd}`,
         `State: ${activeId ? `running (${activeId})` : 'idle'} | Turns: ${session.turn_count}`,
       ].join('\n');
       return { action: 'command', commandReply: reply };
+    }
+    case 'where': {
+      const bindings = deps.store.listBindingsForSession(sessionId);
+      const linkedLine =
+        bindings.length > 0
+          ? bindings
+              .map(
+                (b) =>
+                  `${b.bindingKey} (${b.replyPolicy}${b.enabled ? '' : ', disabled'})`,
+              )
+              .join(', ')
+          : 'none (Web only)';
+      return {
+        action: 'command',
+        commandReply: [
+          `Session: ${session.title} (${session.id})`,
+          `Workspace: ${session.cwd}`,
+          `Linked IM channels: ${linkedLine}`,
+        ].join('\n'),
+      };
+    }
+    case 'new': {
+      const title =
+        cmd.rawArgs.trim().slice(0, 120) || path.basename(session.cwd) || 'New Session';
+      const created = deps.store.createSession({
+        title,
+        cwd: session.cwd,
+        runner: session.runner,
+        model: session.model ?? undefined,
+        modelProvider: session.model_provider ?? undefined,
+        effort: session.effort ?? undefined,
+        backendVariant: session.backend_variant ?? undefined,
+      });
+      deps.transcripts.ensureSessionFile(created);
+      deps.transcripts.rebuildIndex();
+      const dto = deps.store.toSessionDto(created);
+      deps.bus.publish({ type: 'session_upsert', session: dto });
+      return {
+        action: 'command',
+        commandReply: `Created new session "${created.title}" (${created.id}). Select it in the sidebar to switch.`,
+      };
+    }
+    case 'sessions':
+    case 'list':
+    case 'ls': {
+      const rows = deps.store.listSessionRows({ archived: false }).slice(0, 20);
+      if (rows.length === 0) {
+        return { action: 'command', commandReply: 'No active sessions.' };
+      }
+      const lines = ['Sessions:'];
+      for (const s of rows) {
+        const current = s.id === sessionId ? ' (current)' : '';
+        const running = deps.coordinator.getActiveTurnId(s.id) ? ' [running]' : '';
+        lines.push(
+          `- [${s.id.slice(0, 12)}] ${s.title} — ${s.runner}${s.model ? `/${s.model}` : ''}${running}${current}`,
+        );
+      }
+      return { action: 'command', commandReply: lines.join('\n') };
     }
     case 'effort': {
       const level = cmd.args[0]?.toLowerCase();
@@ -1481,7 +1649,17 @@ async function executeWebSlashCommand(
           commandReply: `Current effort: ${session.effort ?? 'default'}. Usage: /effort <low|medium|high|xhigh|max|ultra|default>`,
         };
       }
-      const nextEffort = level === 'default' || level === 'reset' ? null : level;
+      let nextEffort: string | null;
+      if (WEB_RESET_TOKENS.has(level)) {
+        nextEffort = null;
+      } else if (WEB_VALID_EFFORTS.has(level)) {
+        nextEffort = level;
+      } else {
+        return {
+          action: 'command',
+          commandReply: `Invalid effort "${level}". Valid values: low | medium | high | xhigh | max | ultra | default`,
+        };
+      }
       const updated = deps.store.updateSession(sessionId, { effort: nextEffort });
       if (updated) {
         await deps.coordinator.onSessionUpdated(session, updated);
@@ -1498,14 +1676,37 @@ async function executeWebSlashCommand(
       };
     }
     case 'model': {
+      const runners = await deps.runnerRegistry.listAll();
       if (cmd.args.length === 0) {
         return {
           action: 'command',
-          commandReply: `Current runner/model: ${session.runner}${session.model ? ` / ${session.model}` : ''}`,
+          commandReply: `Current runner/model: ${session.runner}${session.model ? ` / ${session.model}` : ' (default)'}${session.model_provider ? ` [${session.model_provider}]` : ''}${session.effort ? ` (effort: ${session.effort})` : ''}${session.backend_variant ? ` (variant: ${session.backend_variant})` : ''}`,
         };
       }
       const first = cmd.args[0]!.toLowerCase();
-      if (first === 'reset') {
+      if (first === 'list' || first === 'ls') {
+        const filter = cmd.args[1]?.toLowerCase();
+        if (filter) {
+          const r = runners.find((x) => x.id === filter || x.label.toLowerCase() === filter);
+          if (!r) {
+            return {
+              action: 'command',
+              commandReply: `Unknown runner "${filter}". Available: ${runners.map((x) => x.id).join(' / ')}`,
+            };
+          }
+          const lines = [
+            `${r.label} (${r.id})${r.health.available ? '' : ' (unavailable)'}`,
+            ...r.models.map((m) => `- ${m.id}${m.label !== m.id ? ` (${m.label})` : ''}`),
+          ];
+          return { action: 'command', commandReply: lines.join('\n') };
+        }
+        const lines = runners.map((r) => {
+          const sample = r.models.slice(0, 6).map((m) => m.id).join(' / ') || '(default)';
+          return `${r.id === session.runner ? '*' : '-'} ${r.id}: ${sample}`;
+        });
+        return { action: 'command', commandReply: lines.join('\n') };
+      }
+      if (cmd.args.length === 1 && WEB_RESET_TOKENS.has(first)) {
         const updated = deps.store.updateSession(sessionId, {
           model: null,
           modelProvider: null,
@@ -1523,18 +1724,112 @@ async function executeWebSlashCommand(
         }
         return { action: 'command', commandReply: 'Model overrides reset to runner defaults.' };
       }
+
       let nextRunner: RunnerId = session.runner;
-      let nextModel: string | null = session.model;
-      if (isRunnerId(first)) {
-        nextRunner = first;
-        nextModel = cmd.args.slice(1).join(' ').trim() || null;
-      } else {
-        nextModel = cmd.rawArgs.trim() || null;
+      let runnerExplicit = false;
+      let nextModel: string | null | undefined = undefined;
+      let nextModelProvider: string | null | undefined = undefined;
+      let nextEffort: string | null | undefined = undefined;
+      let nextVariant: BackendVariant | null | undefined = undefined;
+      const positional: string[] = [];
+
+      for (const tok of cmd.args) {
+        const kv = tok.match(/^([a-zA-Z_]+)[=:](.+)$/);
+        if (kv) {
+          const k = kv[1]!.toLowerCase();
+          const v = kv[2]!.trim();
+          if (k === 'runner' || k === 'engine') {
+            const matched = runners.find((r) => r.id === v.toLowerCase());
+            if (!matched) {
+              return { action: 'command', commandReply: `Unknown runner "${v}".` };
+            }
+            nextRunner = matched.id;
+            runnerExplicit = true;
+            continue;
+          }
+          if (k === 'effort' || k === 'thinking') {
+            if (WEB_RESET_TOKENS.has(v.toLowerCase())) nextEffort = null;
+            else if (WEB_VALID_EFFORTS.has(v.toLowerCase())) nextEffort = v.toLowerCase();
+            else {
+              return {
+                action: 'command',
+                commandReply: `Invalid effort "${v}". Valid: low | medium | high | xhigh | max | ultra`,
+              };
+            }
+            continue;
+          }
+          if (k === 'variant' || k === 'backend') {
+            if (WEB_RESET_TOKENS.has(v.toLowerCase())) nextVariant = null;
+            else if (WEB_VALID_VARIANTS.has(v.toLowerCase() as BackendVariant)) {
+              nextVariant = v.toLowerCase() as BackendVariant;
+            } else {
+              return {
+                action: 'command',
+                commandReply: `Invalid variant "${v}". Valid: standard | max`,
+              };
+            }
+            continue;
+          }
+          if (k === 'model' || k === 'm') {
+            nextModel = WEB_RESET_TOKENS.has(v.toLowerCase()) ? null : v;
+            continue;
+          }
+        }
+        positional.push(tok);
       }
-      const updated = deps.store.updateSession(sessionId, {
-        runner: nextRunner,
-        model: nextModel,
-      });
+
+      if (positional.length > 0 && nextModel === undefined) {
+        const head = positional[0]!.toLowerCase();
+        if (isRunnerId(head) && !runnerExplicit) {
+          nextRunner = head;
+          runnerExplicit = true;
+          const rest = positional.slice(1).join(' ').trim();
+          if (rest) {
+            nextModel = WEB_RESET_TOKENS.has(rest.toLowerCase()) ? null : rest;
+          } else if (nextRunner !== session.runner) {
+            nextModel = null;
+            nextModelProvider = null;
+          }
+        } else {
+          const spec = positional.join(' ').trim();
+          nextModel = WEB_RESET_TOKENS.has(spec.toLowerCase()) ? null : spec;
+        }
+      }
+
+      // Resolve catalog modelProvider / exact id when a concrete model is specified.
+      if (typeof nextModel === 'string') {
+        const targetRunner = runners.find((r) => r.id === nextRunner);
+        const norm = nextModel.toLowerCase();
+        const exact = targetRunner?.models.find(
+          (m) => m.id.toLowerCase() === norm || m.label.trim().toLowerCase() === norm,
+        );
+        if (exact) {
+          nextModel = exact.id;
+          nextModelProvider = exact.modelProvider ?? null;
+        } else {
+          nextModelProvider = null;
+        }
+      }
+
+      const patch: Parameters<AppStore['updateSession']>[1] = {};
+      if (nextRunner !== session.runner) {
+        patch.runner = nextRunner;
+        if (nextModel === undefined) {
+          patch.model = null;
+          patch.modelProvider = null;
+        }
+        if (nextVariant === undefined) {
+          patch.backendVariant = null;
+        }
+      }
+      if (nextModel !== undefined) {
+        patch.model = nextModel;
+        patch.modelProvider = nextModel === null ? null : (nextModelProvider ?? null);
+      }
+      if (nextEffort !== undefined) patch.effort = nextEffort;
+      if (nextVariant !== undefined) patch.backendVariant = nextVariant;
+
+      const updated = deps.store.updateSession(sessionId, patch);
       if (updated) {
         await deps.coordinator.onSessionUpdated(session, updated);
         deps.bus.publish({
@@ -1544,9 +1839,10 @@ async function executeWebSlashCommand(
           }),
         });
       }
+      const shown = updated ?? session;
       return {
         action: 'command',
-        commandReply: `Updated to ${nextRunner}${nextModel ? ` / ${nextModel}` : ' (default model)'}.`,
+        commandReply: `Updated to ${shown.runner}${shown.model ? ` / ${shown.model}` : ' (default model)'}${shown.effort ? ` (effort: ${shown.effort})` : ''}${shown.backend_variant ? ` (variant: ${shown.backend_variant})` : ''}.`,
       };
     }
     default:

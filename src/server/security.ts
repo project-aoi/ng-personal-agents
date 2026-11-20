@@ -428,9 +428,57 @@ export function isSensitiveFilePath(filePath: string): boolean {
   return false;
 }
 
+function lstatSafe(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves `targetPath` through the nearest existing ancestor's realpath,
+ * also following dangling symlinks so symlinked ancestors (e.g. macOS `/var` -> `/private/var`)
+ * and dangling symlink writes are resolved accurately.
+ */
+function resolveEffectiveRealPath(targetPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error('Symlink traversal detected');
+  }
+
+  let probe = path.resolve(targetPath);
+  const missingTail: string[] = [];
+  while (true) {
+    const lstat = lstatSafe(probe);
+    if (lstat) {
+      if (fs.existsSync(probe)) {
+        const realExisting = fs.realpathSync(probe);
+        return missingTail.length > 0 ? path.join(realExisting, ...missingTail) : realExisting;
+      }
+      // Existing lstat entry whose target does not exist -> dangling symlink!
+      if (lstat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(probe);
+        const resolvedTarget = path.resolve(path.dirname(probe), linkTarget);
+        const combined =
+          missingTail.length > 0 ? path.join(resolvedTarget, ...missingTail) : resolvedTarget;
+        return resolveEffectiveRealPath(combined, depth + 1);
+      }
+      return missingTail.length > 0 ? path.join(probe, ...missingTail) : probe;
+    }
+
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      return missingTail.length > 0 ? path.join(probe, ...missingTail) : probe;
+    }
+    missingTail.unshift(path.basename(probe));
+    probe = parent;
+  }
+}
+
 /**
  * Resolves `candidatePath` and enforces strict containment within `baseDir`,
- * following symlinks up from the nearest existing ancestor to defeat symlink escapes.
+ * following symlinks up from the nearest existing ancestor (including dangling symlinks)
+ * to defeat symlink escapes while supporting symlinked parent roots.
  */
 export function assertPathWithin(baseDir: string, candidatePath: string): string {
   if (!candidatePath || candidatePath.includes('\0')) {
@@ -438,29 +486,17 @@ export function assertPathWithin(baseDir: string, candidatePath: string): string
   }
 
   const absBase = path.resolve(baseDir);
-  const realBase = fs.existsSync(absBase) ? fs.realpathSync(absBase) : absBase;
+  const realBase = resolveEffectiveRealPath(absBase);
   const resolved = path.isAbsolute(candidatePath)
     ? path.resolve(candidatePath)
     : path.resolve(absBase, candidatePath);
 
   const relLogical = path.relative(absBase, resolved);
-  if (relLogical.startsWith('..') || path.isAbsolute(relLogical)) {
+  if (relLogical === '..' || relLogical.startsWith('..' + path.sep) || path.isAbsolute(relLogical)) {
     throw new Error('Path traversal detected');
   }
 
-  // Walk upward to nearest existing ancestor to resolve symlinks cleanly even for new writes.
-  let probe = resolved;
-  const missingTail: string[] = [];
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    missingTail.unshift(path.basename(probe));
-    probe = parent;
-  }
-
-  const realExisting = fs.existsSync(probe) ? fs.realpathSync(probe) : probe;
-  const effectiveReal =
-    missingTail.length > 0 ? path.join(realExisting, ...missingTail) : realExisting;
+  const effectiveReal = resolveEffectiveRealPath(resolved);
 
   if (effectiveReal !== realBase && !effectiveReal.startsWith(realBase + path.sep)) {
     throw new Error('Symlink traversal detected');
@@ -492,7 +528,11 @@ export function assertSafeAttachmentServePath(
     throw new Error('Invalid filename');
   }
 
-  const sessionRoot = path.join(attachmentsRoot, sessionId);
+  const sessionRoot = assertPathWithin(attachmentsRoot, path.join(attachmentsRoot, sessionId));
   const target = path.join(sessionRoot, date, filename);
-  return assertPathWithin(sessionRoot, target);
+  const resolved = assertPathWithin(sessionRoot, target);
+  if (isSensitiveFilePath(resolved)) {
+    throw new Error('Access to sensitive file denied');
+  }
+  return resolved;
 }

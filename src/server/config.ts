@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SystemPreferencesDto } from '../shared/protocol.js';
 
 export interface DaemonConfig {
@@ -36,15 +37,22 @@ export interface ConfigOverrides {
 }
 
 function readPackageVersion(): string {
-  try {
-    const pkgPath = new URL('../../package.json', import.meta.url);
-    const raw = fs.readFileSync(pkgPath, 'utf-8');
-    const parsed = JSON.parse(raw) as { version?: unknown };
-    if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      return parsed.version.trim();
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(moduleDir, '../../package.json'), // src/server/config.ts (tsx)
+    path.resolve(moduleDir, '../../../package.json'), // dist/server/server/config.js (built)
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (!fs.existsSync(pkgPath)) continue;
+      const raw = fs.readFileSync(pkgPath, 'utf-8');
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // try next candidate
     }
-  } catch {
-    // ignore fallback
   }
   return '0.1.0';
 }

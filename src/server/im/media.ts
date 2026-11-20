@@ -229,11 +229,21 @@ export async function fetchBounded(
 
 // ─── Outbound Media Extraction & Security Containment ──────────
 
-const BLOCKED_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube']);
+const BLOCKED_DIR_SEGMENTS = new Set([
+  '.ssh',
+  '.gnupg',
+  '.gpg',
+  '.aws',
+  '.azure',
+  '.gcloud',
+  '.kube',
+  '.docker',
+]);
 
 const BLOCKED_EXACT_NAMES = new Set([
   '.env',
   'secrets.enc.json',
+  'master.key',
   'ngpa.db',
   'ngpa.db-wal',
   'ngpa.db-shm',
@@ -242,9 +252,12 @@ const BLOCKED_EXACT_NAMES = new Set([
   'id_ed25519',
   'id_ecdsa',
   'id_dsa',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
 ]);
 
-const BLOCKED_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx']);
+const BLOCKED_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks']);
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set([
   '.png',
@@ -379,7 +392,7 @@ function resolveExistingRealRoots(roots: string[]): string[] {
 function isRealPathInsideRoot(realCandidate: string, realRoot: string): boolean {
   if (realCandidate === realRoot) return false; // Never return a root directory itself
   const rel = path.relative(realRoot, realCandidate);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
 /**
@@ -396,7 +409,7 @@ export function resolveContainedFile(
 ): { filePath: string; fileName: string; sizeBytes: number } | null {
   const maxBytes = opts.maxBytes ?? MAX_OUTBOUND_FILE_BYTES;
   const trimmed = candidate.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.includes('\0')) return null;
 
   const realRoots = resolveExistingRealRoots([
     opts.sessionCwd,

@@ -79,6 +79,7 @@ interface ActiveTurnState {
   abortController: AbortController;
   handle: RunnerHandle | null;
   disposeHandleAfterTurn: boolean;
+  skipDrainAfterTurn: boolean;
   userMessages: MessageRow[];
   steeredPrompts: SteeredPromptEntry[];
   observer: TurnObserver | null;
@@ -227,6 +228,8 @@ export class TurnCoordinator {
   private readonly activeTurns = new Map<string, ActiveTurnState>();
   private readonly warmHandles = new Map<string, RunnerHandle>();
   private readonly sessionGenerations = new Map<string, number>();
+  private readonly suppressDrainSessions = new Set<string>();
+  private readonly deletingSessions = new Set<string>();
   private readonly semaphore: DynamicSemaphore;
   private shuttingDown = false;
 
@@ -303,6 +306,9 @@ export class TurnCoordinator {
     if (this.shuttingDown) {
       throw new Error('Daemon is shutting down');
     }
+    if (this.deletingSessions.has(input.sessionId)) {
+      throw new Error(`Session is being deleted: ${input.sessionId}`);
+    }
     const session = this.deps.store.getSessionRow(input.sessionId);
     if (!session) {
       throw new Error(`Session not found: ${input.sessionId}`);
@@ -313,7 +319,11 @@ export class TurnCoordinator {
       role: 'user',
       status: 'queued',
       sourceChannel: input.sourceChannel,
-      sourceChatId: input.sourceChatId,
+      // Persist cron's notifyBindingKey in source_chat_id so queued/restarted cron turns never lose IM delivery target.
+      sourceChatId:
+        input.sourceChannel === 'cron'
+          ? (input.sourceChatId ?? input.notifyBindingKey)
+          : input.sourceChatId,
       sourceMessageId: input.sourceMessageId,
       senderName: input.senderName,
       replyTarget: input.replyTarget,
@@ -448,28 +458,53 @@ export class TurnCoordinator {
    * set `context_reset_seq`, and append a `--- [context reset] ---` divider to transcript.
    */
   async clearSessionContext(sessionId: string): Promise<SessionRow | null> {
-    await this.abortAndDisposeSession(sessionId);
-    const updated = this.deps.store.clearAllRunnerSessions(sessionId, true);
-    if (!updated) return null;
-    this.deps.transcripts.appendContextResetDivider(sessionId);
-    this.emitSessionUpsert(sessionId);
-    return updated;
+    this.suppressDrainSessions.add(sessionId);
+    try {
+      await this.abortAndDisposeSession(sessionId);
+      const updated = this.deps.store.clearAllRunnerSessions(sessionId, true);
+      if (!updated) return null;
+      this.deps.transcripts.appendContextResetDivider(sessionId);
+      this.emitSessionUpsert(sessionId);
+      return updated;
+    } finally {
+      this.suppressDrainSessions.delete(sessionId);
+    }
   }
 
   /**
    * Abort active turn (if any), wait for it to finish cleanly, and dispose warm handle.
-   * Must be called before deleting a session row to prevent FK/transcript races.
+   * Suppresses automatic queued-turn draining so deleting or clearing a session never races with a newly drained turn.
+   * When `opts.forDelete` is true, call `finishSessionDelete(sessionId)` in a `finally` block after deleting the DB row.
    */
-  async abortAndDisposeSession(sessionId: string): Promise<void> {
-    const active = this.activeTurns.get(sessionId);
-    if (active) {
-      await this.interruptSession(sessionId);
-      await Promise.race([
-        active.donePromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-      ]);
+  async abortAndDisposeSession(
+    sessionId: string,
+    opts?: { forDelete?: boolean },
+  ): Promise<void> {
+    this.suppressDrainSessions.add(sessionId);
+    if (opts?.forDelete) {
+      this.deletingSessions.add(sessionId);
     }
-    await this.disposeWarmHandle(sessionId);
+    try {
+      const active = this.activeTurns.get(sessionId);
+      if (active) {
+        active.skipDrainAfterTurn = true;
+        await this.interruptSession(sessionId);
+        await Promise.race([
+          active.donePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+        ]);
+      }
+      await this.disposeWarmHandle(sessionId);
+    } finally {
+      if (!opts?.forDelete) {
+        this.suppressDrainSessions.delete(sessionId);
+      }
+    }
+  }
+
+  finishSessionDelete(sessionId: string): void {
+    this.deletingSessions.delete(sessionId);
+    this.suppressDrainSessions.delete(sessionId);
   }
 
   async shutdown(): Promise<void> {
@@ -523,6 +558,11 @@ export class TurnCoordinator {
   ): void {
     const primaryMsg = userRows[0]!;
     const replyTarget = parseStoredReplyTarget(primaryMsg.reply_target_json);
+    const effectiveNotifyBindingKey =
+      opts?.notifyBindingKey ??
+      (primaryMsg.source_channel === 'cron'
+        ? (primaryMsg.source_chat_id ?? undefined)
+        : undefined);
     const turnId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const generation = this.nextGeneration(session.id);
 
@@ -546,7 +586,7 @@ export class TurnCoordinator {
     const targetKey = computeReplyTargetKey(
       primaryMsg.source_channel,
       replyTarget,
-      opts?.notifyBindingKey,
+      effectiveNotifyBindingKey,
     );
 
     const active: ActiveTurnState = {
@@ -560,7 +600,7 @@ export class TurnCoordinator {
       sourceChannel: primaryMsg.source_channel,
       targetKey,
       replyTarget,
-      notifyBindingKey: opts?.notifyBindingKey,
+      notifyBindingKey: effectiveNotifyBindingKey,
       startedAt: Date.now(),
       status: 'Starting…',
       thinkingText: '',
@@ -569,6 +609,7 @@ export class TurnCoordinator {
       abortController: new AbortController(),
       handle: null,
       disposeHandleAfterTurn: false,
+      skipDrainAfterTurn: false,
       userMessages: [...userRows],
       steeredPrompts: [],
       observer: null,
@@ -672,6 +713,8 @@ export class TurnCoordinator {
       let effectiveModelProvider = session.model_provider ?? undefined;
 
       if (runner.resolveModelSelection) {
+        const prevModel = effectiveModel;
+        const prevModelProvider = effectiveModelProvider;
         const resolved = await runner.resolveModelSelection({
           model: effectiveModel,
           modelProvider: effectiveModelProvider,
@@ -683,8 +726,18 @@ export class TurnCoordinator {
         active.modelProvider = effectiveModelProvider;
         if (resolved.dropProviderSession) {
           this.deps.store.setRunnerSession(session.id, session.runner, null);
+          await this.disposeWarmHandle(session.id);
           runnerSessions = this.deps.store.getRunnerSessions(session.id);
           runnerEntry = undefined;
+        }
+        // Persist normalized/repaired model & provider back to SQLite so subsequent turns
+        // do not repeatedly re-trigger `dropProviderSession` and lose fresh threads!
+        if (effectiveModel !== prevModel || effectiveModelProvider !== prevModelProvider) {
+          this.deps.store.updateSession(session.id, {
+            model: effectiveModel ?? null,
+            modelProvider: effectiveModelProvider ?? null,
+          });
+          this.emitSessionUpsert(session.id);
         }
       }
 
@@ -857,13 +910,31 @@ export class TurnCoordinator {
         const assistantDto = mapMessageRow(assistantRow);
 
         // Save native provider session + latest message seq for cross-runner bridge accuracy.
-        const resultingProviderId =
-          turnResult?.providerSessionId ?? providerSessionId;
-        if (resultingProviderId) {
-          this.deps.store.setRunnerSession(active.sessionId, active.runner, {
-            sessionId: resultingProviderId,
-            lastMsgSeq: assistantRow.seq,
-          });
+        // Handle silent runner session resets (e.g. AGY `sessionReset: true`) & resume failures cleanly.
+        if (turnResult?.sessionReset) {
+          if (
+            turnResult.providerSessionId &&
+            turnResult.providerSessionId !== providerSessionId &&
+            turnResult.error?.code !== 'session_resume_failed'
+          ) {
+            this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+              sessionId: turnResult.providerSessionId,
+              lastMsgSeq: stillExists.context_reset_seq,
+            });
+          } else {
+            this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
+          }
+        } else if (turnResult?.error?.code === 'session_resume_failed') {
+          this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
+        } else {
+          const resultingProviderId =
+            turnResult?.providerSessionId ?? providerSessionId;
+          if (resultingProviderId) {
+            this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+              sessionId: resultingProviderId,
+              lastMsgSeq: assistantRow.seq,
+            });
+          }
         }
 
         this.deps.store.recordTurnCompletionMeta(active.sessionId, {
@@ -895,6 +966,7 @@ export class TurnCoordinator {
       const isAbort = active.abortController.signal.aborted;
       finalStatus = isAbort ? 'interrupted' : 'error';
       finalError = isAbort ? undefined : errMsg;
+      finalText = active.partialText;
 
       const stillExists = this.deps.store.getSessionRow(active.sessionId);
       if (stillExists) {
@@ -974,7 +1046,13 @@ export class TurnCoordinator {
       this.emitSessionUpsert(active.sessionId);
       active.resolveDone();
 
-      if (!this.shuttingDown && this.deps.store.getSessionRow(active.sessionId)) {
+      if (
+        !this.shuttingDown &&
+        !active.skipDrainAfterTurn &&
+        !this.suppressDrainSessions.has(active.sessionId) &&
+        !this.deletingSessions.has(active.sessionId) &&
+        this.deps.store.getSessionRow(active.sessionId)
+      ) {
         this.drainNextQueuedTurn(active.sessionId);
       }
     }
@@ -1001,9 +1079,14 @@ export class TurnCoordinator {
         if (event.model) active.model = event.model;
         if (event.providerSessionId) {
           const existing = this.deps.store.getRunnerSessions(active.sessionId)[active.runner];
+          const sessionRow = this.deps.store.getSessionRow(active.sessionId);
+          const resetLastSeq =
+            existing?.sessionId && existing.sessionId !== event.providerSessionId
+              ? (sessionRow?.context_reset_seq ?? 0)
+              : (existing?.lastMsgSeq ?? 0);
           this.deps.store.setRunnerSession(active.sessionId, active.runner, {
             sessionId: event.providerSessionId,
-            lastMsgSeq: existing?.lastMsgSeq ?? 0,
+            lastMsgSeq: resetLastSeq,
           });
         }
         break;
@@ -1058,7 +1141,11 @@ export class TurnCoordinator {
       case 'tool_progress': {
         const existing = active.tools.find((t) => t.toolUseId === event.toolUseId);
         if (existing && event.summary) {
-          existing.outputSummary = event.summary;
+          if (!existing.inputSummary) {
+            existing.inputSummary = event.summary;
+          } else {
+            existing.outputSummary = event.summary;
+          }
           this.deps.bus.publish({
             type: 'turn_tool',
             sessionId: active.sessionId,
@@ -1132,23 +1219,29 @@ export class TurnCoordinator {
     const queued = this.deps.store.listQueuedMessages(sessionId);
     if (queued.length === 0) return;
 
-    // Coalesce contiguous queued messages that share the exact same reply target.
+    // Coalesce contiguous queued messages that share the exact same reply target (including cron notifyBindingKey).
     const first = queued[0]!;
+    const firstNotifyKey =
+      first.source_channel === 'cron' ? (first.source_chat_id ?? undefined) : undefined;
     const firstTargetKey = computeReplyTargetKey(
       first.source_channel,
       parseStoredReplyTarget(first.reply_target_json),
+      firstNotifyKey,
     );
     const batch: MessageRow[] = [first];
     for (let i = 1; i < queued.length; i++) {
       const candidate = queued[i]!;
+      const candidateNotifyKey =
+        candidate.source_channel === 'cron' ? (candidate.source_chat_id ?? undefined) : undefined;
       const candidateKey = computeReplyTargetKey(
         candidate.source_channel,
         parseStoredReplyTarget(candidate.reply_target_json),
+        candidateNotifyKey,
       );
       if (candidateKey !== firstTargetKey) break;
       batch.push(candidate);
     }
 
-    this.startTurnForMessages(session, batch);
+    this.startTurnForMessages(session, batch, { notifyBindingKey: firstNotifyKey });
   }
 }
