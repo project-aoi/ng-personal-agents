@@ -64,6 +64,7 @@ ng-personal-agents/
 │   │   └── im/
 │   │       ├── types.ts                # Transport-only `IMChannelAdapter`, `InboundEvent`, `LiveProgressHandle`, `LiveStreamHandle`
 │   │       ├── gateway.ts              # Dedup, PairingStore, mention gate, media download, commands, topic sessions, live turn bridge
+│   │       ├── album-buffer.ts         # Merges multi-message albums into one `InboundEvent` (`mergedFrom`), per-sender ordering
 │   │       ├── outbox.ts               # Durable per-target FIFO SQLite outbox (exponential retry, zero blocking sleep)
 │   │       ├── commands.ts             # Unified IM & Web slash commands (`/help`, `/stop`, `/status`, `/new`, `/model`, `/bind`, etc.)
 │   │       ├── media.ts                # Magic-byte image sniffing, bounded file saver, outbound image/file link extractor
@@ -191,7 +192,7 @@ All 4 runners implement `AgentRunner` in-process:
 
 - **Pure Transport Adapters**: `feishu.ts`, `telegram.ts`, `qq.ts`, and `wechat.ts` have zero DB or WebUI imports; they emit `InboundEvent` and implement `sendText`, optional `sendImage`/`sendFile`/`setTyping`/`startProgress`/`startStream`.
 - **Unified `IMGateway` Pipeline**:
-  1. `inbound_dedup` check (`INSERT OR IGNORE INTO inbound_dedup`).
+  1. `inbound_dedup` check (`INSERT OR IGNORE INTO inbound_dedup`); merged Telegram albums (`media_group_id`, 1s quiet window, 5s cap) claim every underlying message ID.
   2. Access gate:
      - Telegram & QQ: `PairingStore` allowlist (`6-char` crypto-random code, 10m TTL, redeemable via WebUI Settings or CLI `ngpa pair <code>`, 5m rejection reply cooldown).
      - Feishu: Tenant trust + fail-closed group `@mention` check until `botOpenId` is resolved.
@@ -237,6 +238,6 @@ All 4 runners implement `AgentRunner` in-process:
    - Per-session `RunnerHandle` fingerprint `{ runner, cwd, modelProvider, backendVariant }`; invalidate warm handle on `runner`/`cwd`/`modelProvider`/`backendVariant` change, and clear `runner_sessions_json` on `cwd` change (or `traex` provider/variant change).
    - Same-target-only mid-turn steering: only call `handle.steer()` if the incoming message shares the exact reply target as the active turn; otherwise queue for next turn.
    - Track `context_reset_seq` and `transcript_flushed_seq` on `sessions` so `/clear` never triggers a false cross-runner bridge and steered user messages flush to `.md` in exact `seq` order.
-   - `agy`: omit `--effort` when `model` already ends with an effort suffix; inspect both exit code and `result.status`/`finished_reason`. `claude`: accumulate top-level `text_delta` blocks (never duplicate `assistant` event text). `codex`/`traex`: handle `item/agentMessage/delta` + deduplicated `item/completed`, and enforce all 6 TraeX deltas.
+   - `agy`: omit `--effort` when `model` already ends with an effort suffix; inspect both exit code and `result.status`/`finished_reason`; on Soft-Steer, resend the interrupted prompt unless a `step_update` proved it was saved (`init` alone does not). `claude`: accumulate top-level `text_delta` blocks (never duplicate `assistant` event text). `codex`/`traex`: handle `item/agentMessage/delta` + deduplicated `item/completed`, and enforce all 6 TraeX deltas.
 4. **SSE & WebUI**:
    - `EventBus` tracks `serverEpoch` UUID, coalesces `turn_delta` over ~35ms, keeps a 2,000-event ring buffer, sends `: ping` every 20s, and pairs with `ActiveTurnSnapshot` (`eventSeq` watermark) on `GET /api/sessions/:id/messages` + full `MessageDto` on `turn_completed`.

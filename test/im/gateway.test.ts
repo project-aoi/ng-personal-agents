@@ -23,6 +23,11 @@ import type {
   OutboxPayload,
   OutboxStoreLike,
 } from '../../src/server/im/types.js';
+import { mergeInboundEvents } from '../../src/server/im/album-buffer.js';
+import {
+  TelegramAdapter,
+  type TelegramBotLike,
+} from '../../src/server/im/adapters/telegram.js';
 import { createIMGateway } from '../../src/server/im/gateway.js';
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -988,5 +993,99 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     const tgStreamIdx = tgAdapter.lifecycleLog.indexOf('stream.abort');
     expect(tgStreamIdx).toBeGreaterThanOrEqual(0);
     expect(tgStopIdx).toBeGreaterThan(tgStreamIdx);
+  });
+
+  it('submits a Telegram group album as one message with every image', async () => {
+    const root = makeTempDir();
+    const { host, submitted } = createMockHost(root);
+    const handlers = new Map<string, (ctx: Record<string, unknown>) => Promise<void>>();
+    const bot = {
+      api: {
+        getMe: async () => ({ id: 99, username: 'mybot' }),
+        getFile: async (id: string) => ({ file_path: `${id}.jpg` }),
+      },
+      on: (filter: string, handler: (ctx: Record<string, unknown>) => Promise<void>) => {
+        handlers.set(filter, handler);
+      },
+      start: async () => {},
+      stop: async () => {},
+    } as unknown as TelegramBotLike;
+    const adapter = new TelegramAdapter(
+      { botToken: '1:A' },
+      { createBot: () => bot, downloadFile: async () => PNG_BYTES, albumQuietMs: 20 },
+    );
+    const gw = createIMGateway(host, { adapters: { telegram: adapter } });
+    await gw.start();
+    const { code } = await gw.generateOwnerPairingCode('telegram');
+    const chat = { id: -42, type: 'supergroup', title: 'Eng' };
+    const from = { id: 7, first_name: 'Bob' };
+    await handlers.get('message:text')!({
+      chat,
+      from,
+      message: { message_id: 1, date: 1, text: `/pair ${code}` },
+    });
+
+    for (let i = 0; i < 3; i++) {
+      await handlers.get('message:photo')!({
+        chat,
+        from,
+        message: {
+          message_id: 10 + i,
+          date: 2,
+          media_group_id: 'album',
+          photo: [{ file_id: `f${i}-N5AAM9BA`, file_unique_id: `u${i}` }],
+          ...(i === 0
+            ? {
+                caption: '@mybot compare these',
+                caption_entities: [{ type: 'mention', offset: 0, length: 6 }],
+              }
+            : {}),
+        },
+      });
+    }
+    await vi.waitFor(() => expect(submitted).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.attachments).toHaveLength(3);
+    expect(new Set(submitted[0]?.attachments?.map((a) => a.path)).size).toBe(3);
+    expect(submitted[0]?.content.match(/\[图片:/g)).toHaveLength(3);
+    expect(submitted[0]?.content).toContain('compare these');
+    expect(submitted[0]?.sourceMessageId).toBe('10:-42');
+    await gw.stop();
+  });
+
+  it('deduplicates merged albums per message: full redelivery is dropped, partial keeps only new items', async () => {
+    const root = makeTempDir();
+    const { host, submitted } = createMockHost(root);
+    const tg = createMockAdapter('telegram', { requiresPairing: false });
+    const gw = createIMGateway(host, { adapters: { telegram: tg.adapter } });
+    await gw.start();
+
+    const part = (n: number, text?: string): InboundEvent => ({
+      kind: 'message',
+      channel: 'telegram',
+      chatId: '-9',
+      chatType: 'group',
+      externalMessageId: `${n}:-9`,
+      text,
+      mentions: text ? [{ name: 'mybot', isBot: true }] : undefined,
+      media: [{ kind: 'image', fileName: `p${n}.png`, download: async () => PNG_BYTES }],
+      timestampMs: Date.now(),
+    });
+    const one = part(1, '@mybot look');
+
+    await tg.emit(mergeInboundEvents([one, part(2)]));
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.attachments).toHaveLength(2);
+
+    await tg.emit(mergeInboundEvents([one, part(2)]));
+    expect(submitted).toHaveLength(1);
+
+    // The already handled caption must not run again; the new photo still passes the mention gate.
+    await tg.emit(mergeInboundEvents([one, part(2), part(3)]));
+    expect(submitted).toHaveLength(2);
+    expect(submitted[1]?.attachments?.map((a) => a.name)).toEqual(['p3.png']);
+    expect(submitted[1]?.content).not.toContain('look');
+    await gw.stop();
   });
 });

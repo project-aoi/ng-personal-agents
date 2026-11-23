@@ -241,6 +241,8 @@ interface SingleAttemptOutcome {
   conversationId?: string;
   usage?: TurnUsage;
   gotActivity: boolean;
+  /** True once agy has saved this attempt's prompt into the conversation. */
+  promptPersisted: boolean;
   stalled: boolean;
   aborted: boolean;
   steeredAbort: boolean;
@@ -407,6 +409,7 @@ class AgySessionHandle implements RunnerHandle {
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
     let gotActivity = false;
+    let promptPersisted = false;
     let stalled = false;
     let lastActivityAt = Date.now();
     let sawToolAfterText = false;
@@ -474,6 +477,9 @@ class AgySessionHandle implements RunnerHandle {
       }
 
       if (eventName === 'step_update') {
+        // agy saves the prompt right before its first step (`user_input`). `init` alone is not
+        // enough: a run killed between the two leaves no trace of the prompt.
+        promptPersisted = true;
         const update = isObject(raw.step_update) ? raw.step_update : raw;
         recordConversationId(asString(update.conversation_id));
 
@@ -575,6 +581,7 @@ class AgySessionHandle implements RunnerHandle {
         const res = isObject(raw.result) ? raw.result : raw;
         recordConversationId(asString(res.conversation_id));
         resultStatus = asString(res.status);
+        if (resultStatus === 'SUCCESS') promptPersisted = true;
         finishedReason = asString(res.finished_reason);
 
         flushOpenTools();
@@ -707,6 +714,7 @@ class AgySessionHandle implements RunnerHandle {
       conversationId,
       usage: turnUsage,
       gotActivity,
+      promptPersisted,
       stalled,
       aborted: wasAborted,
       steeredAbort: wasSteeredAbort,
@@ -850,13 +858,12 @@ class AgySessionHandle implements RunnerHandle {
               phase: 'info',
               message: 'Applying steering instruction…',
             };
-            if (currentProviderSessionId) {
+            if (currentProviderSessionId && latestOutcome.promptPersisted) {
               currentEffectivePrompt = `[Previous turn was interrupted by a steering update from the user. Follow this updated instruction]:\n\n${steeredPrompt}`;
             } else {
-              const combined = `${promptWithAttachments}\n\n[Steering update from user]:\n${steeredPrompt}`;
-              currentEffectivePrompt = shouldInjectHint
-                ? `<system-context>\n${input.systemPrompt!.trim()}\n</system-context>\n\n${combined}`
-                : combined;
+              // The interrupted prompt never reached the conversation: resend it in full
+              // (including any earlier steer it already carried) ahead of the new one.
+              currentEffectivePrompt = `${currentEffectivePrompt}\n\n[Steering update from user]:\n${steeredPrompt}`;
             }
             continue;
           }

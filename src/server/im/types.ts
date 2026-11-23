@@ -56,6 +56,8 @@ export interface InboundEvent {
   mentions?: Array<{ id?: string; name?: string; isBot?: boolean }>;
   thread?: { threadId?: string; rootId?: string; replyToId?: string };
   media?: InboundMediaItem[];
+  /** Original per-message events when several platform messages (e.g. an album) were merged */
+  mergedFrom?: InboundEvent[];
   action?: {
     actionId?: string;
     payload: Record<string, unknown>;

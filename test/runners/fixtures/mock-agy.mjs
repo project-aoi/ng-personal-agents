@@ -72,7 +72,7 @@ async function readPrompt() {
 }
 
 const prompt = await readPrompt();
-record({ kind: 'run', args, promptLength: prompt.length, promptPreview: prompt.slice(0, 200), useStdin });
+record({ kind: 'run', args, promptLength: prompt.length, promptPreview: prompt.slice(0, 200), prompt: prompt.slice(0, 4000), useStdin });
 
 if (prompt.includes('[STALL_ONCE]')) {
   const counterFile = process.env.MOCK_AGY_STALL_COUNTER;
@@ -95,6 +95,17 @@ if (
     process.stderr.write('error: interrupted\n');
     process.exit(1);
   });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+// Real agy emits `init` before it saves the prompt: a run killed in between loses the prompt.
+if (prompt.includes('[HANG_AFTER_INIT]') && !prompt.includes('[RELEASE]')) {
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    process.exit(1);
+  });
+  emit({ event: 'init', init: { conversation_id: requestedConv || 'agy-conv-after-init' } });
   setInterval(() => {}, 10_000);
   await new Promise(() => {});
 }

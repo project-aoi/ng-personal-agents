@@ -11,6 +11,7 @@ import type {
   LiveStreamHandle,
   OutboundTarget,
 } from '../types.js';
+import { AlbumBuffer } from '../album-buffer.js';
 import {
   fetchBounded,
   MAX_OUTBOUND_FILE_BYTES,
@@ -26,6 +27,11 @@ const STREAM_DM_INTERVAL_MS = 1_200;
 const STREAM_GROUP_INTERVAL_MS = 3_000;
 const STREAM_PREVIEW_LIMIT = 3_500;
 const FINAL_CHUNK_LIMIT = 3_800;
+/** Telegram delivers an album as separate messages sharing `media_group_id` (max 10 items). */
+const ALBUM_QUIET_MS = 1_000;
+const ALBUM_MAX_WAIT_MS = 5_000;
+const ALBUM_MAX_ITEMS = 10;
+const ALBUM_STOP_FLUSH_MS = 5_000;
 
 export interface TelegramAdapterConfig {
   botToken: string;
@@ -82,6 +88,8 @@ export interface TelegramAdapterDeps {
   onStatusChange?: (connected: boolean, error?: string) => void;
   dmStreamIntervalMs?: number;
   groupStreamIntervalMs?: number;
+  albumQuietMs?: number;
+  albumMaxWaitMs?: number;
 }
 
 // ─── Markdown -> Telegram HTML & Chunking Helpers ──────────────
@@ -217,6 +225,14 @@ function extractRetryAfterSeconds(err: unknown): number | null {
   const match = msg.match(/retry after (\d+)/i);
   if (match?.[1]) return Number(match[1]);
   return null;
+}
+
+/**
+ * Short ID for fallback file names. The tail of `file_id` is identical across a bot's photos,
+ * so prefer `file_unique_id` to keep album items distinguishable.
+ */
+function shortFileId(file: { file_id?: string; file_unique_id?: string }): string {
+  return file.file_unique_id || (file.file_id ?? '').slice(-8);
 }
 
 function createApiAgent(proxyUrl?: string): https.Agent {
@@ -542,6 +558,7 @@ export class TelegramAdapter implements IMChannelAdapter {
   private pollingPromise: Promise<void> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private restartDelayMs = POLLING_RESTART_MIN_MS;
+  private albums: AlbumBuffer | null = null;
 
   /** Per-chat typing timers (fixes single-timer clobbering across concurrent chats) */
   private readonly typingTimers = new Map<
@@ -605,6 +622,20 @@ export class TelegramAdapter implements IMChannelAdapter {
       this.deps.onStatusChange?.(false, this.lastError);
       throw err;
     }
+
+    const albums = new AlbumBuffer({
+      emit: onEvent,
+      onError: (err) => {
+        console.error(
+          '[telegram] Failed to dispatch album:',
+          err instanceof Error ? err.message : String(err),
+        );
+      },
+      quietMs: this.deps.albumQuietMs ?? ALBUM_QUIET_MS,
+      maxWaitMs: this.deps.albumMaxWaitMs ?? ALBUM_MAX_WAIT_MS,
+      maxItems: ALBUM_MAX_ITEMS,
+    });
+    this.albums = albums;
 
     const handleMessage = async (ctx: Record<string, unknown>): Promise<void> => {
       const msg = (ctx.message ?? {}) as Record<string, unknown>;
@@ -705,13 +736,14 @@ export class TelegramAdapter implements IMChannelAdapter {
       if (Array.isArray(msg.photo) && msg.photo.length > 0) {
         const best = msg.photo[msg.photo.length - 1] as {
           file_id?: string;
+          file_unique_id?: string;
           file_size?: number;
         };
         if (best?.file_id) {
           addTelegramFile(
             'image',
             best.file_id,
-            `telegram_photo_${best.file_id.slice(-8)}.jpg`,
+            `telegram_photo_${shortFileId(best)}.jpg`,
             'image/jpeg',
             best.file_size,
           );
@@ -720,13 +752,19 @@ export class TelegramAdapter implements IMChannelAdapter {
 
       // Document
       const doc = msg.document as
-        | { file_id?: string; file_name?: string; mime_type?: string; file_size?: number }
+        | {
+            file_id?: string;
+            file_unique_id?: string;
+            file_name?: string;
+            mime_type?: string;
+            file_size?: number;
+          }
         | undefined;
       if (doc?.file_id) {
         addTelegramFile(
           'file',
           doc.file_id,
-          doc.file_name || `telegram_doc_${doc.file_id.slice(-8)}`,
+          doc.file_name || `telegram_doc_${shortFileId(doc)}`,
           doc.mime_type,
           doc.file_size,
         );
@@ -734,13 +772,13 @@ export class TelegramAdapter implements IMChannelAdapter {
 
       // Voice
       const voice = msg.voice as
-        | { file_id?: string; mime_type?: string; file_size?: number }
+        | { file_id?: string; file_unique_id?: string; mime_type?: string; file_size?: number }
         | undefined;
       if (voice?.file_id) {
         addTelegramFile(
           'audio',
           voice.file_id,
-          `telegram_voice_${voice.file_id.slice(-8)}.ogg`,
+          `telegram_voice_${shortFileId(voice)}.ogg`,
           voice.mime_type || 'audio/ogg',
           voice.file_size,
         );
@@ -748,13 +786,19 @@ export class TelegramAdapter implements IMChannelAdapter {
 
       // Audio
       const audio = msg.audio as
-        | { file_id?: string; file_name?: string; mime_type?: string; file_size?: number }
+        | {
+            file_id?: string;
+            file_unique_id?: string;
+            file_name?: string;
+            mime_type?: string;
+            file_size?: number;
+          }
         | undefined;
       if (audio?.file_id) {
         addTelegramFile(
           'audio',
           audio.file_id,
-          audio.file_name || `telegram_audio_${audio.file_id.slice(-8)}.mp3`,
+          audio.file_name || `telegram_audio_${shortFileId(audio)}.mp3`,
           audio.mime_type || 'audio/mpeg',
           audio.file_size,
         );
@@ -762,13 +806,19 @@ export class TelegramAdapter implements IMChannelAdapter {
 
       // Video
       const video = msg.video as
-        | { file_id?: string; file_name?: string; mime_type?: string; file_size?: number }
+        | {
+            file_id?: string;
+            file_unique_id?: string;
+            file_name?: string;
+            mime_type?: string;
+            file_size?: number;
+          }
         | undefined;
       if (video?.file_id) {
         addTelegramFile(
           'video',
           video.file_id,
-          video.file_name || `telegram_video_${video.file_id.slice(-8)}.mp4`,
+          video.file_name || `telegram_video_${shortFileId(video)}.mp4`,
           video.mime_type || 'video/mp4',
           video.file_size,
         );
@@ -777,7 +827,7 @@ export class TelegramAdapter implements IMChannelAdapter {
       const text = textParts.join('\n').trim();
       if (!text && media.length === 0) return;
 
-      await onEvent({
+      const event: InboundEvent = {
         kind: 'message',
         channel: 'telegram',
         chatId,
@@ -793,7 +843,17 @@ export class TelegramAdapter implements IMChannelAdapter {
           : undefined,
         media: media.length > 0 ? media : undefined,
         timestampMs,
-      });
+      };
+
+      const scope = `${chatId}:${senderId ?? ''}`;
+      if (typeof msg.media_group_id === 'string' && msg.media_group_id) {
+        // Must not await: grammY handles updates one at a time, so waiting here would
+        // keep the remaining album items from ever arriving.
+        albums.add(scope, msg.media_group_id, Number(msg.message_id), event);
+        return;
+      }
+      await albums.settle(scope);
+      await onEvent(event);
     };
 
     for (const filter of [
@@ -875,12 +935,28 @@ export class TelegramAdapter implements IMChannelAdapter {
         // ignore abort error
       }
       this.pollingPromise = null;
+      await this.flushAlbumsForStop();
       this.bot = null;
     }
     if (this.apiAgent) {
       this.apiAgent.destroy();
       this.apiAgent = null;
     }
+  }
+
+  /** Hand over buffered albums while downloads still work, without stalling shutdown. */
+  private async flushAlbumsForStop(): Promise<void> {
+    const albums = this.albums;
+    this.albums = null;
+    if (!albums) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      albums.settleAll(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ALBUM_STOP_FLUSH_MS);
+      }),
+    ]);
+    clearTimeout(timer);
   }
 
   async sendText(

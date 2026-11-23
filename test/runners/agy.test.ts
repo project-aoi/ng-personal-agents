@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { StreamEvent } from '../../src/shared/protocol.js';
+import type { AttachmentMeta, StreamEvent } from '../../src/shared/protocol.js';
 import type { TurnResult } from '../../src/server/runners/types.js';
 import {
   AgyCliRunner,
@@ -358,9 +358,71 @@ describe('AgyCliRunner (mock CLI)', () => {
       expect.arrayContaining(['--conversation', 'agy-conv-steer-1']),
     );
     expect(recs[1]!.promptPreview).toContain('Previous turn was interrupted by a steering update');
+    // Attempt 1 reached its first step, so its prompt is in the conversation and is not resent.
+    expect(recs[1]!.promptPreview).not.toContain('Long running task');
 
     // After turn finishes, steer returns accepted: false cleanly
     expect((await handle.steer!('too late')).accepted).toBe(false);
+  });
+
+  it('keeps every prompt and attachment when rapid steers kill runs before agy saved them', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+    });
+    const handle = runner.createHandle('agy-rapid-steer');
+    const photo = (n: number): AttachmentMeta => ({
+      id: `att_${n}`,
+      name: `p${n}.jpg`,
+      path: `/tmp/photos/p${n}.jpg`,
+      url: `/api/attachments/s/p${n}.jpg`,
+      mimeType: 'image/jpeg',
+      sizeBytes: 1,
+      isImage: true,
+    });
+    const steers: Array<[string, AttachmentMeta]> = [
+      ['second message', photo(2)],
+      ['third message [RELEASE]', photo(3)],
+    ];
+
+    const { result } = await collectTurn(
+      handle.runTurn(
+        {
+          prompt: 'First caption [HANG_AFTER_INIT]',
+          systemPrompt: 'Static hint',
+          providerSessionId: 'agy-conv-existing',
+          attachments: [photo(1)],
+          cwd: tmpDir,
+          addDirs: [],
+        },
+        new AbortController().signal,
+      ),
+      async (event) => {
+        const next = event.type === 'init' ? steers.shift() : undefined;
+        if (next) {
+          expect(await handle.steer!(next[0], [next[1]])).toEqual({ accepted: true });
+        }
+      },
+    );
+
+    expect(result.aborted).toBe(false);
+    expect(result.error).toBeUndefined();
+    expect(result.providerSessionId).toBe('agy-conv-existing');
+
+    const recs = readRecords(recordFile) as Array<{ args: string[]; prompt: string }>;
+    expect(recs).toHaveLength(3);
+    const last = recs[2]!;
+    expect(last.args).toEqual(expect.arrayContaining(['--conversation', 'agy-conv-existing']));
+    const positions = [
+      'First caption',
+      '/tmp/photos/p1.jpg',
+      'second message',
+      '/tmp/photos/p2.jpg',
+      'third message',
+      '/tmp/photos/p3.jpg',
+    ].map((needle) => last.prompt.indexOf(needle));
+    expect(positions.every((p) => p >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 
   it('handles Soft-Steer before init emits conversation_id and synthesizes tool_end on user abort', async () => {

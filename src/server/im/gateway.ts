@@ -23,6 +23,7 @@ import type {
   TurnObserver,
   TurnProgressSnapshot,
 } from './types.js';
+import { mergeInboundEvents } from './album-buffer.js';
 import {
   detectImageMimeTypeStrict,
   extensionForMime,
@@ -727,7 +728,8 @@ export function createIMGateway(
 
   // ─── Strict Inbound Event Pipeline ───────────────────────────
 
-  async function handleInboundEvent(event: InboundEvent): Promise<void> {
+  async function handleInboundEvent(inbound: InboundEvent): Promise<void> {
+    let event = inbound;
     if (event.kind === 'card_action') {
       await handleCardAction(event);
       return;
@@ -751,7 +753,19 @@ export function createIMGateway(
     }
 
     // ── Stage 1: Atomic DB Deduplication ──
-    if (event.externalMessageId) {
+    if (event.mergedFrom && event.mergedFrom.length > 0) {
+      // Claim every merged message so a partial redelivery never repeats an already handled one.
+      const fresh = event.mergedFrom.filter(
+        (part) =>
+          !part.externalMessageId ||
+          host.claimInboundDedup(part.channel, part.externalMessageId),
+      );
+      if (fresh.length === 0) return;
+      if (fresh.length < event.mergedFrom.length) {
+        // The mention covers the whole album, even if its carrier was handled earlier.
+        event = { ...mergeInboundEvents(fresh), mentions: event.mentions };
+      }
+    } else if (event.externalMessageId) {
       const unseen = host.claimInboundDedup(event.channel, event.externalMessageId);
       if (!unseen) return;
     }
