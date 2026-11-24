@@ -27,6 +27,7 @@ import type {
   TurnProgressSnapshot,
 } from '../im/types.js';
 import type {
+  BridgedScheduleRequest,
   RunnerHandle,
   RunnerHandleFingerprint,
   RunnerRegistryLike,
@@ -34,6 +35,12 @@ import type {
   TurnResult,
 } from '../runners/types.js';
 import type { TranscriptManager } from '../transcripts/manager.js';
+import {
+  buildMidSessionSchedulingNotice,
+  buildStaticSchedulingPromptHint,
+  computeNextRunAt,
+  formatDefaultCronJobName,
+} from './cron.js';
 
 export interface SubmitMessageInput {
   sessionId: string;
@@ -87,6 +94,7 @@ interface ActiveTurnState {
   handle: RunnerHandle | null;
   finishing: boolean;
   agentsMdHash?: string;
+  systemHintHash?: string;
   disposeHandleAfterTurn: boolean;
   skipDrainAfterTurn: boolean;
   userMessages: MessageRow[];
@@ -225,6 +233,8 @@ export interface TurnCoordinatorDeps {
   runnerRegistry: RunnerRegistryLike;
   getIMGateway: () => IMGatewayLike | null;
   getPreferences: () => SystemPreferencesDto;
+  /** Optional hook called after persisting bridged cron jobs so CronScheduler arms immediately. */
+  onCronJobsMutated?: () => void;
 }
 
 export class TurnCoordinator {
@@ -761,6 +771,88 @@ export class TurnCoordinator {
     return handle;
   }
 
+  private resolveTurnNotifyBindingKey(
+    sessionId: string,
+    active: ActiveTurnState,
+  ): string | undefined {
+    if (active.notifyBindingKey) return active.notifyBindingKey;
+    if (active.sourceChannel === 'cron') return undefined;
+
+    const enabledBindings = this.deps.store
+      .listBindingsForSession(sessionId)
+      .filter((b) => b.enabled);
+    if (enabledBindings.length === 0) return undefined;
+
+    if (active.replyTarget) {
+      const rt = active.replyTarget;
+      if (rt.threadId) {
+        const topicMatch = enabledBindings.find(
+          (b) =>
+            b.channel === rt.channel &&
+            b.chatId === rt.chatId &&
+            b.bindingKey.endsWith(`:topic:${rt.threadId}`),
+        );
+        if (topicMatch) return topicMatch.bindingKey;
+      }
+      const exactMatch = enabledBindings.find(
+        (b) => b.channel === rt.channel && b.chatId === rt.chatId,
+      );
+      if (exactMatch) return exactMatch.bindingKey;
+    }
+
+    return enabledBindings[0]?.bindingKey;
+  }
+
+  private persistBridgedSchedules(
+    sessionId: string,
+    notifyBindingKey: string | undefined,
+    schedules: BridgedScheduleRequest[],
+  ): Array<{ name: string; nextRunAt: number | null; scheduleType: 'cron' | 'once' }> {
+    const created: Array<{ name: string; nextRunAt: number | null; scheduleType: 'cron' | 'once' }> =
+      [];
+    for (const req of schedules) {
+      try {
+        let scheduleType: 'cron' | 'once';
+        let scheduleExpr: string;
+        let nextRunAt: number | null;
+
+        if (typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds) && req.durationSeconds > 0) {
+          scheduleType = 'once';
+          nextRunAt = Math.max(
+            Date.now() + 1_000,
+            Math.round(req.calledAtMs + req.durationSeconds * 1_000),
+          );
+          scheduleExpr = new Date(nextRunAt).toISOString();
+        } else if (req.cronExpression?.trim()) {
+          scheduleType = 'cron';
+          scheduleExpr = req.cronExpression.trim();
+          nextRunAt = computeNextRunAt('cron', scheduleExpr);
+        } else {
+          continue;
+        }
+
+        const name = formatDefaultCronJobName(req.prompt);
+        this.deps.store.createCronJob({
+          name,
+          sessionId,
+          scheduleType,
+          scheduleExpr,
+          prompt: req.prompt,
+          notifyBindingKey,
+          enabled: true,
+          nextRunAt,
+        });
+        created.push({ name, nextRunAt, scheduleType });
+      } catch {
+        // Ignore malformed bridged schedule parameters rather than failing the turn.
+      }
+    }
+    if (created.length > 0) {
+      this.deps.onCronJobsMutated?.();
+    }
+    return created;
+  }
+
   private async executeTurn(active: ActiveTurnState): Promise<void> {
     let slotAcquired = false;
     let finalText = '';
@@ -889,11 +981,14 @@ export class TurnCoordinator {
         runner: session.runner,
         cwd: session.cwd,
       });
+      const schedulingHint = buildStaticSchedulingPromptHint(this.deps.config.cliPath);
       preTurnGlobalAgentsHash = agentsSection.globalHash;
       active.agentsMdHash = agentsSection.effectiveHash;
+      active.systemHintHash = schedulingHint.hash;
 
       const combinedSystemPrompt = [
         this.deps.transcripts.getStaticSystemPromptHint(),
+        schedulingHint.text,
         agentsSection.text,
       ]
         .filter(Boolean)
@@ -911,6 +1006,23 @@ export class TurnCoordinator {
         });
       }
 
+      let schedulingUpdatePrefix = '';
+      if (
+        runnerEntry?.sessionId &&
+        runnerEntry.agentsMdHash &&
+        runnerEntry.systemHintHash !== schedulingHint.hash
+      ) {
+        schedulingUpdatePrefix = buildMidSessionSchedulingNotice(this.deps.config.cliPath);
+      }
+
+      const turnNotifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
+      const turnEnv: Record<string, string> = {
+        NGPA_DATA_DIR: this.deps.config.dataDir,
+        NGPA_SESSION_ID: session.id,
+        NGPA_CLI_PATH: this.deps.config.cliPath,
+        ...(turnNotifyBindingKey ? { NGPA_NOTIFY_BINDING_KEY: turnNotifyBindingKey } : {}),
+      };
+
       let providerSessionId = runnerEntry?.sessionId;
       let turnResult: TurnResult | null = null;
 
@@ -922,6 +1034,7 @@ export class TurnCoordinator {
         const promptParts: string[] = [];
         if (bridgePrefix) promptParts.push(bridgePrefix);
         if (attempt === 0 && agentsUpdatePrefix) promptParts.push(agentsUpdatePrefix);
+        if (attempt === 0 && schedulingUpdatePrefix) promptParts.push(schedulingUpdatePrefix);
         if (basePromptText) promptParts.push(basePromptText);
         if (attempt > 0 && active.steeredPrompts.length > 0) {
           for (const sp of active.steeredPrompts) {
@@ -943,6 +1056,7 @@ export class TurnCoordinator {
           providerSessionId,
           cwd: session.cwd,
           addDirs,
+          env: turnEnv,
           attachments: effectiveAttachments.length > 0 ? effectiveAttachments : undefined,
           model: effectiveModel,
           modelProvider: effectiveModelProvider,
@@ -1007,6 +1121,28 @@ export class TurnCoordinator {
       // Persist assistant reply & update user message statuses ONLY if session still exists.
       const stillExists = this.deps.store.getSessionRow(active.sessionId);
       if (stillExists) {
+        if (
+          finalStatus === 'done' &&
+          turnResult?.bridgedSchedules &&
+          turnResult.bridgedSchedules.length > 0
+        ) {
+          const persisted = this.persistBridgedSchedules(
+            active.sessionId,
+            turnNotifyBindingKey,
+            turnResult.bridgedSchedules,
+          );
+          if (!finalText.trim() && persisted.length > 0) {
+            const summary = persisted
+              .map((j) =>
+                j.nextRunAt
+                  ? `「${j.name}」（${new Date(j.nextRunAt).toLocaleString()}）`
+                  : `「${j.name}」`,
+              )
+              .join('、');
+            finalText = `已为你通过常驻守护进程保存定时提醒：${summary}。到点会自动唤醒会话并推送消息。`;
+          }
+        }
+
         const userFinalStatus = finalStatus === 'interrupted' ? 'interrupted' : 'done';
         for (const u of active.userMessages) {
           const current = this.deps.store.getMessageById(u.id);
@@ -1056,6 +1192,7 @@ export class TurnCoordinator {
               sessionId: turnResult.providerSessionId,
               lastMsgSeq: stillExists.context_reset_seq,
               agentsMdHash: active.agentsMdHash,
+              systemHintHash: active.systemHintHash,
             });
           } else {
             this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
@@ -1070,6 +1207,7 @@ export class TurnCoordinator {
               sessionId: resultingProviderId,
               lastMsgSeq: assistantRow.seq,
               agentsMdHash: active.agentsMdHash,
+              systemHintHash: active.systemHintHash,
             });
           }
         }
@@ -1239,6 +1377,7 @@ export class TurnCoordinator {
             sessionId: event.providerSessionId,
             lastMsgSeq: resetLastSeq,
             agentsMdHash: active.agentsMdHash ?? existing?.agentsMdHash,
+            systemHintHash: active.systemHintHash ?? existing?.systemHintHash,
           });
         }
         break;

@@ -10,6 +10,17 @@ import type {
   TurnUsage,
 } from '../../shared/protocol.js';
 
+export interface BridgedScheduleRequest {
+  /** Relative delay in seconds for a one-shot timer (mutually exclusive with cronExpression). */
+  durationSeconds?: number;
+  /** Standard 5-field cron expression for a recurring schedule (mutually exclusive with durationSeconds). */
+  cronExpression?: string;
+  /** Prompt delivered back into the session when the timer fires. */
+  prompt: string;
+  /** Timestamp (ms) when the runner tool call started. */
+  calledAtMs: number;
+}
+
 export interface TurnInput {
   prompt: string;
   /** Static transcript-search system prompt hint (100% prompt-cache safe) */
@@ -19,6 +30,8 @@ export interface TurnInput {
   cwd: string;
   /** Extra readable directories outside `cwd` (e.g., `[transcriptsDir, sessionAttachmentsDir]`) */
   addDirs: string[];
+  /** Optional per-session/per-turn environment variables injected into the runner subprocess */
+  env?: Record<string, string>;
   attachments?: AttachmentMeta[];
   model?: string;
   /** TraeX provider disambiguation (`trae` | `openai` | custom) */
@@ -35,6 +48,8 @@ export interface TurnResult {
   sessionReset?: boolean;
   usage?: TurnUsage;
   aborted: boolean;
+  /** Ephemeral runner-internal `schedule` calls intercepted and promoted to host-daemon persistent cron jobs */
+  bridgedSchedules?: BridgedScheduleRequest[];
   error?: {
     message: string;
     code: 'context_overflow' | 'session_resume_failed' | 'auth_failed' | 'timeout' | 'process_error';

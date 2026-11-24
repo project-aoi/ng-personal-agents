@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const args = process.argv.slice(2);
@@ -72,7 +73,197 @@ async function readPrompt() {
 }
 
 const prompt = await readPrompt();
-record({ kind: 'run', args, promptLength: prompt.length, promptPreview: prompt.slice(0, 200), prompt: prompt.slice(0, 4000), useStdin });
+record({
+  kind: 'run',
+  args,
+  promptLength: prompt.length,
+  promptPreview: prompt.slice(0, 200),
+  prompt: prompt.slice(0, 4000),
+  useStdin,
+  env: {
+    NGPA_DATA_DIR: process.env.NGPA_DATA_DIR,
+    NGPA_SESSION_ID: process.env.NGPA_SESSION_ID,
+    NGPA_NOTIFY_BINDING_KEY: process.env.NGPA_NOTIFY_BINDING_KEY,
+    NGPA_CLI_PATH: process.env.NGPA_CLI_PATH,
+  },
+});
+
+if (prompt.includes('[STALL_WITH_INTERRUPTED_RESULT]')) {
+  const convId = requestedConv || 'agy-conv-stall-int';
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: convId,
+        status: 'ERROR',
+        response: '',
+        error: 'interrupted',
+        finished_reason: 'interrupted',
+        duration_seconds: 180,
+        num_turns: 1,
+      },
+    });
+    process.exit(1);
+  });
+  emit({ event: 'init', init: { conversation_id: convId, model: 'gemini-4-neon-xhigh' } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 1,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: {
+        name: 'run_command',
+        parameters: { CommandLine: 'sleep 999' },
+      },
+    },
+  });
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+if (prompt.includes('[SCHEDULE_BLOCK]')) {
+  const convId = requestedConv || 'agy-conv-sched-291';
+  const brainDir = process.env.AGY_BRAIN_DIR;
+  process.on('SIGINT', () => {
+    process.stderr.write('error: interrupted\n');
+    emit({
+      event: 'result',
+      result: {
+        conversation_id: convId,
+        status: 'ERROR',
+        response: '',
+        error: 'interrupted',
+        finished_reason: 'interrupted',
+        duration_seconds: 1.1,
+        num_turns: 1,
+        usage: {
+          input_tokens: 300,
+          output_tokens: 45,
+          thinking_tokens: 10,
+          cache_read_tokens: 120,
+          total_tokens: 345,
+        },
+      },
+    });
+    process.exit(1);
+  });
+
+  emit({ event: 'init', init: { conversation_id: convId, model: 'gemini-4-neon-xhigh' } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 290,
+      state: 'DONE',
+      step_type: 'user_input',
+    },
+  });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 291,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'schedule',
+      tool_info: {
+        name: 'schedule',
+        parameters: {
+          DurationSeconds: 1965,
+          Prompt: '现在是 21:30！催用户强制下班！',
+        },
+      },
+    },
+  });
+
+  if (brainDir) {
+    const logsDir = path.join(brainDir, convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 287,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Earlier turn reply that must NOT be replayed',
+        }),
+        JSON.stringify({
+          step_index: 291,
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: 'Tool is running as a background task',
+        }),
+        JSON.stringify({
+          step_index: 293,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: '搞定！21:30 强制下班倒计时已经定好啦！',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+  }
+
+  // Real agy --print holds step 293 back and prints this stderr line while waiting on the timer.
+  process.stderr.write('root agent idle; waiting up to 30m0s for 1 background task(s)\n');
+  setInterval(() => {}, 10_000);
+  await new Promise(() => {});
+}
+
+if (prompt.includes('[BACKGROUND_CMD_WAIT]')) {
+  const convId = requestedConv || 'agy-conv-bg-cmd';
+  emit({ event: 'init', init: { conversation_id: convId, model: 'gemini-4-neon-xhigh' } });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 2,
+      state: 'ACTIVE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' } },
+    },
+  });
+  process.stderr.write('root agent idle; waiting up to 30m0s for 1 background task(s)\n');
+  await new Promise((r) => setTimeout(r, 120));
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 2,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'run_command',
+      tool_info: { name: 'run_command', output: 'all tests green' },
+    },
+  });
+  emit({
+    event: 'step_update',
+    step_update: {
+      conversation_id: convId,
+      step_index: 3,
+      state: 'DONE',
+      step_type: 'agent_response',
+      text_delta: 'Background command finished cleanly!',
+    },
+  });
+  emit({
+    event: 'result',
+    result: {
+      conversation_id: convId,
+      status: 'SUCCESS',
+      response: 'Background command finished cleanly!',
+      duration_seconds: 0.3,
+      num_turns: 1,
+    },
+  });
+  process.exit(0);
+}
 
 if (prompt.includes('[STALL_ONCE]')) {
   const counterFile = process.env.MOCK_AGY_STALL_COUNTER;

@@ -1357,6 +1357,7 @@ export function createHttpApp(deps: AppDeps): Hono {
       enabled,
       nextRunAt,
     });
+    deps.cron.nudge();
     return c.json({ job }, 201);
   });
 
@@ -1421,6 +1422,7 @@ export function createHttpApp(deps: AppDeps): Hono {
       enabled,
       nextRunAt,
     });
+    deps.cron.nudge();
     return c.json({ job });
   });
 

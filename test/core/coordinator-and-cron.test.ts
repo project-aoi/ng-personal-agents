@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,7 +21,12 @@ import type {
   TurnResult,
 } from '../../src/server/runners/types.js';
 import { TurnCoordinator } from '../../src/server/runtime/coordinator.js';
-import { computeNextRunAt, CronScheduler } from '../../src/server/runtime/cron.js';
+import {
+  computeNextRunAt,
+  CronScheduler,
+  executeCronCli,
+  parseDurationMs,
+} from '../../src/server/runtime/cron.js';
 import { TranscriptManager } from '../../src/server/transcripts/manager.js';
 
 const tempDirs: string[] = [];
@@ -760,6 +766,200 @@ describe('CronScheduler', () => {
       expect(updatedOnce.nextRunAt).toBeUndefined();
 
       await waitUntil(() => coord.getActiveTurnCount() === 0 && mock.calls.length >= 1);
+    } finally {
+      cron.stop();
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
+  it('parses durations, runs `ngpa cron` CLI CRUD inheriting env/bindings, bridges runner schedules into persistent SQLite timers, and wakes IM across turns', async () => {
+    expect(parseDurationMs('30s')).toBe(30_000);
+    expect(parseDurationMs('1h30m')).toBe(5_400_000);
+    expect(parseDurationMs('1965')).toBe(1_965_000);
+    expect(parseDurationMs('2d')).toBe(172_800_000);
+    expect(() => parseDurationMs('0s')).toThrow();
+    expect(() => parseDurationMs('not-a-duration')).toThrow();
+    expect(computeNextRunAt('once', '2099-11-23 21:30:00', Date.now())).not.toBeNull();
+
+    const dir = makeTempDir('ngpa-cron-bridge-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const bus = new EventBus({ coalesceMs: 0 });
+    const transcripts = new TranscriptManager(store, config.transcriptsDir);
+
+    const mock = createControllableMockRegistry(async function* (_runner, input, ctx) {
+      if (ctx.callIndex === 0) {
+        yield { type: 'text_delta', text: '搞定！倒计时已经定好啦！' };
+        return {
+          finalText: '搞定！倒计时已经定好啦！',
+          providerSessionId: 'agy-conv-live',
+          aborted: false,
+          bridgedSchedules: [
+            {
+              durationSeconds: 0.15,
+              prompt: '到点啦！强制下班！',
+              calledAtMs: Date.now(),
+            },
+          ],
+        };
+      }
+      const reply = `Turn#${ctx.callIndex}: ${input.prompt}`;
+      yield { type: 'text_delta', text: reply };
+      return {
+        finalText: reply,
+        providerSessionId: 'agy-conv-live',
+        aborted: false,
+      };
+    });
+
+    const deliveredToTelegram: Array<{ notifyBindingKey?: string; text: string }> = [];
+    const mockIm = {
+      createTurnObserver: (opts: { notifyBindingKey?: string; replyTarget?: { channel: string; chatId: string } }) =>
+        ({
+          onStart() {},
+          onProgress() {},
+          onText() {},
+          async onComplete(res) {
+            deliveredToTelegram.push({
+              notifyBindingKey:
+                opts.notifyBindingKey ??
+                (opts.replyTarget ? `${opts.replyTarget.channel}:${opts.replyTarget.chatId}` : undefined),
+              text: res.finalText,
+            });
+          },
+        }) satisfies TurnObserver,
+    } as unknown as IMGatewayLike;
+
+    let cronRef: CronScheduler | null = null;
+    const coord = new TurnCoordinator({
+      config,
+      store,
+      bus,
+      transcripts,
+      runnerRegistry: mock.registry,
+      getIMGateway: () => mockIm,
+      getPreferences: () => ({
+        defaultCwd: dir,
+        defaultRunner: 'agy',
+        maxConcurrentTurns: 4,
+      }),
+      onCronJobsMutated: () => cronRef?.nudge(),
+    });
+    const cron = new CronScheduler(store, coord, 10_000);
+    cronRef = cron;
+    cron.start();
+
+    try {
+      const s = store.createSession({ title: 'Tom Zero', cwd: dir, runner: 'agy' });
+      store.upsertBinding({
+        bindingKey: 'telegram:5305215993',
+        channel: 'telegram',
+        chatId: '5305215993',
+        chatType: 'dm',
+        sessionId: s.id,
+        replyPolicy: 'origin',
+        enabled: true,
+      });
+
+      // 1. Turn 0 from Telegram triggers a bridged schedule -> reply flushes immediately AND cron_jobs persists it!
+      await coord.submitMessage({
+        sessionId: s.id,
+        content: '好呀',
+        sourceChannel: 'telegram',
+        sourceChatId: '5305215993',
+        replyTarget: { channel: 'telegram', chatId: '5305215993' },
+      });
+      await waitUntil(() => deliveredToTelegram.length >= 1);
+      expect(deliveredToTelegram[0]).toEqual({
+        notifyBindingKey: 'telegram:5305215993',
+        text: '搞定！倒计时已经定好啦！',
+      });
+      expect(mock.calls[0]?.input.env).toMatchObject({
+        NGPA_DATA_DIR: dir,
+        NGPA_SESSION_ID: s.id,
+        NGPA_NOTIFY_BINDING_KEY: 'telegram:5305215993',
+      });
+      expect(mock.calls[0]?.input.systemPrompt).toContain('Persistent Scheduled Reminders');
+
+      // 2. Wait for `CronScheduler.nudge()` to fire the bridged 150ms timer (much faster than 10s poll!)
+      await waitUntil(() => deliveredToTelegram.length >= 2, 3_000);
+      expect(deliveredToTelegram[1]?.notifyBindingKey).toBe('telegram:5305215993');
+      expect(deliveredToTelegram[1]?.text).toContain('到点啦！强制下班！');
+
+      // 3. `executeCronCli` add/list/disable/enable/delete inheriting NGPA_SESSION_ID & auto-resolving Telegram binding
+      const addRes = executeCronCli(
+        store,
+        ['add', '--in', '30m', '--name', 'Curfew', '--prompt', 'Leave office now', '--json'],
+        { env: { NGPA_SESSION_ID: s.id } as NodeJS.ProcessEnv },
+      );
+      expect(addRes.exitCode).toBe(0);
+      const added = JSON.parse(addRes.stdout) as { ok: boolean; job: { id: string; notifyBindingKey?: string } };
+      expect(added.ok).toBe(true);
+      expect(added.job.notifyBindingKey).toBe('telegram:5305215993');
+
+      const listRes = executeCronCli(store, ['list', '--json'], {
+        env: { NGPA_SESSION_ID: s.id } as NodeJS.ProcessEnv,
+      });
+      expect(listRes.exitCode).toBe(0);
+      expect(JSON.parse(listRes.stdout).jobs.some((j: { id: string }) => j.id === added.job.id)).toBe(true);
+
+      expect(executeCronCli(store, ['disable', added.job.id]).exitCode).toBe(0);
+      expect(store.getCronJob(added.job.id)?.enabled).toBe(false);
+      expect(executeCronCli(store, ['enable', added.job.id]).exitCode).toBe(0);
+      expect(store.getCronJob(added.job.id)?.enabled).toBe(true);
+      expect(executeCronCli(store, ['delete', added.job.id]).exitCode).toBe(0);
+      expect(store.getCronJob(added.job.id)).toBeNull();
+
+      // 4. Real CLI entrypoint `bin/ngpa.mjs --data-dir <dir> cron add ...` works end-to-end!
+      const cliOut = execFileSync(
+        process.execPath,
+        [
+          path.resolve('bin/ngpa.mjs'),
+          '--data-dir',
+          dir,
+          'cron',
+          'add',
+          '--in',
+          '45m',
+          '--prompt',
+          'Drink water',
+          '--json',
+        ],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, NGPA_SESSION_ID: s.id },
+        },
+      );
+      const cliParsed = JSON.parse(cliOut) as { ok: boolean; job: { id: string; notifyBindingKey?: string } };
+      expect(cliParsed.ok).toBe(true);
+      expect(cliParsed.job.notifyBindingKey).toBe('telegram:5305215993');
+      expect(store.getCronJob(cliParsed.job.id)).not.toBeNull();
+
+      // 5. Pre-existing resumed session (with agentsMdHash set but no systemHintHash) gets ONE-TIME scheduling notice
+      const legacySess = store.createSession({ title: 'Legacy Resumed', cwd: dir, runner: 'agy' });
+      const currentAgentsHash = coord['agentsMd'].buildSystemPromptSection({
+        runner: 'agy',
+        cwd: dir,
+      }).effectiveHash;
+      store.setRunnerSession(legacySess.id, 'agy', {
+        sessionId: 'agy-legacy-conv',
+        lastMsgSeq: 1,
+        agentsMdHash: currentAgentsHash,
+      });
+
+      const callsBefore = mock.calls.length;
+      await coord.submitMessage({ sessionId: legacySess.id, content: 'hi again', sourceChannel: 'web' });
+      await waitUntil(() => mock.calls.length === callsBefore + 1 && coord.getActiveTurnCount() === 0);
+      expect(mock.calls[callsBefore]?.input.prompt).toContain(
+        'Persistent host-daemon scheduling is available',
+      );
+
+      // Next turn on the same resumed session must NOT repeat the notice (prompt cache intact)
+      await coord.submitMessage({ sessionId: legacySess.id, content: 'second hi', sourceChannel: 'web' });
+      await waitUntil(() => mock.calls.length === callsBefore + 2 && coord.getActiveTurnCount() === 0);
+      expect(mock.calls[callsBefore + 1]?.input.prompt).toBe('second hi');
     } finally {
       cron.stop();
       await coord.shutdown();

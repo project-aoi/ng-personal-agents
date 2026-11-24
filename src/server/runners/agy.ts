@@ -13,6 +13,7 @@ import type {
 } from '../../shared/protocol.js';
 import type {
   AgentRunner,
+  BridgedScheduleRequest,
   RunnerHandle,
   RunnerHandleFingerprint,
   RunnerRuntimeOptions,
@@ -57,8 +58,12 @@ const AGY_FALLBACK_MODELS: RunnerModelDto[] = [
 
 const DEFAULT_PRINT_TIMEOUT = '30m';
 const DEFAULT_STALL_TIMEOUT_MS = 180_000;
+const DEFAULT_SCHEDULE_DETACH_GRACE_MS = 250;
 /** Above this byte threshold, pass prompt via `--input-format stream-json` stdin to avoid ARG_MAX. */
 const ARGV_PROMPT_MAX_BYTES = 64 * 1024;
+/** `agy --print` stderr line emitted once the root agent finished its turn and is blocked waiting on background tasks. */
+const AGY_IDLE_WAITING_RE = /root agent idle;\s*waiting\b.*?\bfor\s+(\d+)\s+background task/i;
+const SAFE_CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
 
 type ErrorCode = NonNullable<TurnResult['error']>['code'];
 
@@ -236,6 +241,109 @@ interface PendingAgySteer {
   attachments?: AttachmentMeta[];
 }
 
+interface OpenScheduleTool {
+  stepIndex: number;
+  params: Record<string, unknown>;
+  startedAt: number;
+}
+
+/**
+ * Extracts a normalized persistent schedule request from an `agy` built-in `schedule` tool call.
+ */
+export function extractBridgedSchedule(
+  params: Record<string, unknown>,
+  calledAtMs: number,
+): BridgedScheduleRequest | null {
+  const prompt = (asString(params.Prompt) ?? asString(params.prompt))?.trim();
+  if (!prompt) return null;
+
+  const rawDur = params.DurationSeconds ?? params.durationSeconds ?? params.duration_seconds;
+  let durationSeconds: number | undefined;
+  if (typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0) {
+    durationSeconds = rawDur;
+  } else if (typeof rawDur === 'string' && rawDur.trim()) {
+    const parsed = Number(rawDur.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      durationSeconds = parsed;
+    }
+  }
+
+  const cronExpression = (
+    asString(params.CronExpression) ??
+    asString(params.cronExpression) ??
+    asString(params.cron_expression)
+  )?.trim();
+
+  if (!durationSeconds && !cronExpression) return null;
+  return {
+    ...(durationSeconds ? { durationSeconds } : {}),
+    ...(cronExpression ? { cronExpression } : {}),
+    prompt,
+    calledAtMs,
+  };
+}
+
+/**
+ * When `agy --print` blocks on an in-process `schedule` background task, its sequential
+ * `stream-json` emitter holds back the already-completed `PLANNER_RESPONSE` step(s) that
+ * follow the active `schedule` step. After detaching, recover those completed reply step(s)
+ * from `<brainDir>/<conversationId>/.system_generated/logs/transcript_full.jsonl` (or `transcript.jsonl`).
+ */
+export function readAgyHeldBackReply(
+  conversationId: string | undefined,
+  afterStepIndex: number,
+  brainBaseDir?: string,
+): string {
+  if (!conversationId || !SAFE_CONVERSATION_ID_RE.test(conversationId)) {
+    return '';
+  }
+  const baseDir =
+    brainBaseDir?.trim() ||
+    process.env.AGY_BRAIN_DIR?.trim() ||
+    path.join(process.env.HOME || os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+  const logsDir = path.join(baseDir, conversationId, '.system_generated', 'logs');
+  const candidates = [
+    path.join(logsDir, 'transcript_full.jsonl'),
+    path.join(logsDir, 'transcript.jsonl'),
+  ];
+
+  let raw = '';
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        raw = fs.readFileSync(filePath, 'utf8');
+        if (raw.trim()) break;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  if (!raw.trim()) return '';
+
+  const byStepIndex = new Map<number, string>();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!isObject(parsed)) continue;
+      if (parsed.type !== 'PLANNER_RESPONSE') continue;
+      const stepIdx = typeof parsed.step_index === 'number' ? parsed.step_index : -1;
+      if (stepIdx <= afterStepIndex) continue;
+      const content = typeof parsed.content === 'string' ? parsed.content.trim() : '';
+      if (!content) continue;
+      byStepIndex.set(stepIdx, content);
+    } catch {
+      // Skip malformed line
+    }
+  }
+
+  return [...byStepIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, text]) => text)
+    .join('\n\n');
+}
+
 interface SingleAttemptOutcome {
   finalText: string;
   conversationId?: string;
@@ -246,6 +354,9 @@ interface SingleAttemptOutcome {
   stalled: boolean;
   aborted: boolean;
   steeredAbort: boolean;
+  /** True when detached cleanly because `agy --print` was blocked solely on ephemeral `schedule` background task(s). */
+  detachedOnSchedule: boolean;
+  bridgedSchedules: BridgedScheduleRequest[];
   exitCode: number | null;
   resultStatus?: string;
   finishedReason?: string;
@@ -257,6 +368,8 @@ class AgySessionHandle implements RunnerHandle {
   private readonly command: string;
   private readonly printTimeout: string;
   private readonly stallTimeoutMs: number;
+  private readonly scheduleDetachGraceMs: number;
+  private readonly brainDir?: string;
   private readonly onDispose: (handle: RunnerHandle) => void;
 
   private activeProcess: ChildProcessWithoutNullStreams | null = null;
@@ -274,12 +387,16 @@ class AgySessionHandle implements RunnerHandle {
       command: string;
       printTimeout: string;
       stallTimeoutMs: number;
+      scheduleDetachGraceMs: number;
+      brainDir?: string;
     },
     onDispose: (handle: RunnerHandle) => void,
   ) {
     this.command = opts.command;
     this.printTimeout = opts.printTimeout;
     this.stallTimeoutMs = opts.stallTimeoutMs;
+    this.scheduleDetachGraceMs = opts.scheduleDetachGraceMs;
+    this.brainDir = opts.brainDir;
     this.onDispose = onDispose;
     this._fingerprint = { runner: 'agy', cwd: '' };
   }
@@ -392,7 +509,10 @@ class AgySessionHandle implements RunnerHandle {
       args.push('--add-dir', dir);
     }
 
-    const proc = spawnDetached(this.command, args, { cwd: input.cwd });
+    const proc = spawnDetached(this.command, args, {
+      cwd: input.cwd,
+      env: input.env,
+    });
     this.activeProcess = proc;
 
     const queue = new AsyncQueue<StreamEvent>();
@@ -405,17 +525,69 @@ class AgySessionHandle implements RunnerHandle {
     let finishedReason: string | undefined;
     let explicitErrorText: string | undefined;
     let stderrTail = '';
+    let stderrLineBuf = '';
     let spawnErrorMessage: string | undefined;
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
     let gotActivity = false;
     let promptPersisted = false;
     let stalled = false;
+    let detachedOnSchedule = false;
     let lastActivityAt = Date.now();
     let sawToolAfterText = false;
+    let maxScheduleStepIndex = -1;
+    let scheduleDetachTimer: ReturnType<typeof setTimeout> | null = null;
 
     const startedTools = new Set<string>();
     const endedTools = new Set<string>();
+    const openScheduleTools = new Map<string, OpenScheduleTool>();
+    const openOtherTools = new Set<string>();
+
+    const clearScheduleDetachTimer = (): void => {
+      if (scheduleDetachTimer) {
+        clearTimeout(scheduleDetachTimer);
+        scheduleDetachTimer = null;
+      }
+    };
+
+    const maybeArmScheduleDetach = (waitingTaskCount: number): void => {
+      if (
+        this.aborted ||
+        signal.aborted ||
+        this.steeredAbort ||
+        detachedOnSchedule ||
+        scheduleDetachTimer
+      ) {
+        return;
+      }
+      if (
+        openScheduleTools.size === 0 ||
+        openOtherTools.size > 0 ||
+        waitingTaskCount > openScheduleTools.size
+      ) {
+        return;
+      }
+      scheduleDetachTimer = setTimeout(() => {
+        scheduleDetachTimer = null;
+        if (
+          this.aborted ||
+          signal.aborted ||
+          this.steeredAbort ||
+          detachedOnSchedule ||
+          openScheduleTools.size === 0 ||
+          openOtherTools.size > 0
+        ) {
+          return;
+        }
+        detachedOnSchedule = true;
+        void terminateProcessTree(proc, {
+          firstSignal: 'SIGINT',
+          sigtermAfterMs: 1_500,
+          sigkillAfterMs: 1_500,
+        });
+      }, this.scheduleDetachGraceMs);
+      scheduleDetachTimer.unref();
+    };
 
     const flushOpenTools = (): void => {
       for (const toolUseId of startedTools) {
@@ -528,10 +700,24 @@ class AgySessionHandle implements RunnerHandle {
           const toolName =
             asString(toolInfo.name) ?? asString(update.tool_name) ?? 'Tool';
 
+          const params = isObject(toolInfo.parameters) ? toolInfo.parameters : undefined;
           if (!startedTools.has(toolUseId)) {
             startedTools.add(toolUseId);
             if (accumulatedText.length > 0) sawToolAfterText = true;
-            const params = isObject(toolInfo.parameters) ? toolInfo.parameters : undefined;
+            if (toolName === 'schedule') {
+              const sIdx = stepIndex ?? -1;
+              openScheduleTools.set(toolUseId, {
+                stepIndex: sIdx,
+                params: params ?? {},
+                startedAt: Date.now(),
+              });
+              if (sIdx > maxScheduleStepIndex) {
+                maxScheduleStepIndex = sIdx;
+              }
+            } else {
+              openOtherTools.add(toolUseId);
+              clearScheduleDetachTimer();
+            }
             queue.push({
               type: 'tool_start',
               toolUseId,
@@ -541,6 +727,9 @@ class AgySessionHandle implements RunnerHandle {
                 ? { inputSummary: summarizeToolInput(params ?? toolInfo.parameters) }
                 : {}),
             });
+          } else if (toolName === 'schedule' && params && openScheduleTools.has(toolUseId)) {
+            const existingSched = openScheduleTools.get(toolUseId)!;
+            existingSched.params = { ...existingSched.params, ...params };
           }
 
           const hasOutput = toolInfo.output !== undefined && toolInfo.output !== null;
@@ -548,6 +737,11 @@ class AgySessionHandle implements RunnerHandle {
           if (state === 'DONE' || state === 'ERROR' || hasOutput || hasError) {
             if (!endedTools.has(toolUseId)) {
               endedTools.add(toolUseId);
+              openScheduleTools.delete(toolUseId);
+              openOtherTools.delete(toolUseId);
+              if (openScheduleTools.size === 0) {
+                clearScheduleDetachTimer();
+              }
               const isError = state === 'ERROR' || hasError;
               const rawOut = hasError
                 ? isObject(toolInfo.error)
@@ -578,6 +772,7 @@ class AgySessionHandle implements RunnerHandle {
       }
 
       if (eventName === 'result') {
+        clearScheduleDetachTimer();
         const res = isObject(raw.result) ? raw.result : raw;
         recordConversationId(asString(res.conversation_id));
         resultStatus = asString(res.status);
@@ -617,7 +812,23 @@ class AgySessionHandle implements RunnerHandle {
     });
     proc.stderr.on('data', (chunk: Buffer) => {
       lastActivityAt = Date.now();
-      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-16 * 1024);
+      const text = chunk.toString('utf8');
+      stderrTail = `${stderrTail}${text}`.slice(-16 * 1024);
+      stderrLineBuf += text;
+      const lines = stderrLineBuf.split(/\r?\n/);
+      stderrLineBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const m = AGY_IDLE_WAITING_RE.exec(line);
+        if (m) {
+          maybeArmScheduleDetach(Number.parseInt(m[1]!, 10));
+        }
+      }
+      if (stderrLineBuf) {
+        const m = AGY_IDLE_WAITING_RE.exec(stderrLineBuf);
+        if (m) {
+          maybeArmScheduleDetach(Number.parseInt(m[1]!, 10));
+        }
+      }
     });
 
     const disposeExitGuard = attachProcessExitGuard(proc, {
@@ -682,6 +893,7 @@ class AgySessionHandle implements RunnerHandle {
       }
     } finally {
       disposeExitGuard();
+      clearScheduleDetachTimer();
       if (stallWatchdog) clearInterval(stallWatchdog);
       signal.removeEventListener('abort', onSignalAbort);
       if (this.activeProcess === proc) {
@@ -698,11 +910,43 @@ class AgySessionHandle implements RunnerHandle {
 
     const wasUserAborted = this.aborted || signal.aborted;
     const wasSteeredAbort = !wasUserAborted && this.steeredAbort;
+    const wasScheduleDetached = !wasUserAborted && !wasSteeredAbort && detachedOnSchedule;
+
+    const bridgedSchedules: BridgedScheduleRequest[] = [];
+    if (wasScheduleDetached) {
+      for (const open of openScheduleTools.values()) {
+        const extracted = extractBridgedSchedule(open.params, open.startedAt);
+        if (extracted) {
+          bridgedSchedules.push(extracted);
+        }
+      }
+      // Recover any already-completed assistant reply step(s) that `agy --print`
+      // held back in its sequential stream-json emitter behind the active `schedule` tool.
+      const recovered =
+        maxScheduleStepIndex >= 0
+          ? readAgyHeldBackReply(conversationId, maxScheduleStepIndex, this.brainDir)
+          : '';
+      if (recovered && !accumulatedText.includes(recovered)) {
+        const sep =
+          accumulatedText.length > 0 &&
+          !accumulatedText.endsWith('\n\n') &&
+          !recovered.startsWith('\n')
+            ? '\n\n'
+            : '';
+        const chunk = `${sep}${recovered}`;
+        accumulatedText += chunk;
+        yield { type: 'text_delta', text: chunk };
+      }
+    }
+
     const wasAborted =
       wasUserAborted ||
       (!wasSteeredAbort &&
+        !stalled &&
+        !wasScheduleDetached &&
         (finishedReason === 'interrupted' ||
-          (!stalled && (exitSignal === 'SIGINT' || exitSignal === 'SIGTERM'))));
+          exitSignal === 'SIGINT' ||
+          exitSignal === 'SIGTERM'));
 
     const finalText = (accumulatedText || resultResponseText).trim();
     const errorParts = [spawnErrorMessage, explicitErrorText, stderrTail.trim()].filter(
@@ -718,6 +962,8 @@ class AgySessionHandle implements RunnerHandle {
       stalled,
       aborted: wasAborted,
       steeredAbort: wasSteeredAbort,
+      detachedOnSchedule: wasScheduleDetached,
+      bridgedSchedules,
       exitCode: spawnErrorMessage ? (exitCode ?? 1) : exitCode,
       resultStatus,
       finishedReason,
@@ -902,10 +1148,14 @@ class AgySessionHandle implements RunnerHandle {
       }
 
       const hasResultError =
-        finalOutcome.resultStatus === 'ERROR' ||
-        (finalOutcome.finishedReason !== undefined &&
-          finalOutcome.finishedReason !== 'interrupted');
-      const hasNonZeroExit = finalOutcome.exitCode !== null && finalOutcome.exitCode !== 0;
+        !finalOutcome.detachedOnSchedule &&
+        (finalOutcome.resultStatus === 'ERROR' ||
+          (finalOutcome.finishedReason !== undefined &&
+            finalOutcome.finishedReason !== 'interrupted'));
+      const hasNonZeroExit =
+        !finalOutcome.detachedOnSchedule &&
+        finalOutcome.exitCode !== null &&
+        finalOutcome.exitCode !== 0;
 
       if (finalOutcome.stalled) {
         const error: NonNullable<TurnResult['error']> = {
@@ -957,6 +1207,9 @@ class AgySessionHandle implements RunnerHandle {
         ...(sessionReset ? { sessionReset: true } : {}),
         usage: finalUsage,
         aborted: false,
+        ...(finalOutcome.bridgedSchedules.length > 0
+          ? { bridgedSchedules: finalOutcome.bridgedSchedules }
+          : {}),
       };
     } finally {
       this.activeTurnRunning = false;
@@ -976,6 +1229,8 @@ export class AgyCliRunner implements AgentRunner {
   private readonly command: string;
   private readonly printTimeout: string;
   private readonly stallTimeoutMs: number;
+  private readonly scheduleDetachGraceMs: number;
+  private readonly brainDir?: string;
   private readonly activeHandles = new Set<RunnerHandle>();
   private readonly modelCatalog: CachedCatalog<RunnerModelDto>;
   private cachedHealth: RunnerHealthDto | null = null;
@@ -985,6 +1240,8 @@ export class AgyCliRunner implements AgentRunner {
     options: RunnerRuntimeOptions & {
       printTimeout?: string;
       stallTimeoutMs?: number;
+      scheduleDetachGraceMs?: number;
+      brainDir?: string;
     },
   ) {
     this.command =
@@ -996,6 +1253,9 @@ export class AgyCliRunner implements AgentRunner {
     this.stallTimeoutMs =
       options.stallTimeoutMs ??
       (Number.isFinite(envStall) && envStall > 0 ? envStall : DEFAULT_STALL_TIMEOUT_MS);
+    this.scheduleDetachGraceMs =
+      options.scheduleDetachGraceMs ?? DEFAULT_SCHEDULE_DETACH_GRACE_MS;
+    this.brainDir = options.brainDir;
 
     this.modelCatalog = createCachedCatalog<RunnerModelDto>({
       refreshIntervalMs: 5 * 60 * 1000,
@@ -1094,6 +1354,8 @@ export class AgyCliRunner implements AgentRunner {
         command: this.command,
         printTimeout: this.printTimeout,
         stallTimeoutMs: this.stallTimeoutMs,
+        scheduleDetachGraceMs: this.scheduleDetachGraceMs,
+        brainDir: this.brainDir,
       },
       (h) => {
         this.activeHandles.delete(h);

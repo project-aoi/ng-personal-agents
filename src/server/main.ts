@@ -23,7 +23,7 @@ import { acquireDaemonLock, type DaemonLock } from './lockfile.js';
 import { createRunnerRegistry } from './runners/index.js';
 import type { RunnerRegistryLike } from './runners/types.js';
 import { TurnCoordinator } from './runtime/coordinator.js';
-import { CronScheduler } from './runtime/cron.js';
+import { CronScheduler, executeCronCli } from './runtime/cron.js';
 import { assertStartupSecurity, AuthManager } from './security.js';
 import { TranscriptManager } from './transcripts/manager.js';
 
@@ -116,6 +116,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   );
 
   let imGateway: IMGatewayLike | null = opts.imGateway ?? null;
+  let cronRef: CronScheduler | null = null;
 
   const coordinator = new TurnCoordinator({
     config,
@@ -126,9 +127,11 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     runnerRegistry,
     getIMGateway: () => imGateway,
     getPreferences,
+    onCronJobsMutated: () => cronRef?.nudge(),
   });
 
   const cron = new CronScheduler(store, coordinator);
+  cronRef = cron;
 
   const imHost: IMHostServices = {
     dataDir: config.dataDir,
@@ -427,17 +430,55 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
 // ===================== CLI Entrypoint =====================
 
 interface ParsedCliArgs {
-  command: 'start' | 'doctor' | 'token' | 'pair' | 'help';
+  command: 'start' | 'doctor' | 'token' | 'pair' | 'cron' | 'help';
   positional: string[];
+  subArgs: string[];
   overrides: ConfigOverrides;
 }
 
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const overrides: ConfigOverrides = {};
   const positional: string[] = [];
+  const subArgs: string[] = [];
+
+  let commandTokenIdx = -1;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if ((a === '--port' || a === '--host' || a === '--data-dir') && argv[i + 1] !== undefined) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    commandTokenIdx = i;
+    break;
+  }
+  const commandToken = commandTokenIdx >= 0 ? argv[commandTokenIdx] : undefined;
+  const isCronCmd = commandToken === 'cron' || commandToken === 'schedule';
+
+  const cronValueFlags = new Set([
+    '--name',
+    '-n',
+    '--in',
+    '--delay',
+    '--duration',
+    '--at',
+    '--cron',
+    '--prompt',
+    '-p',
+    '--session',
+    '-s',
+    '--notify',
+  ]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+    if (isCronCmd && i === commandTokenIdx) {
+      continue;
+    }
+    if (isCronCmd && cronValueFlags.has(arg) && argv[i + 1] !== undefined) {
+      subArgs.push(arg, argv[++i]!);
+      continue;
+    }
     if (arg === '--port' && argv[i + 1]) {
       overrides.port = Number.parseInt(argv[++i]!, 10);
     } else if (arg.startsWith('--port=')) {
@@ -450,18 +491,25 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       overrides.dataDir = argv[++i]!;
     } else if (arg.startsWith('--data-dir=')) {
       overrides.dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--help' || arg === '-h') {
-      return { command: 'help', positional: [], overrides };
+    } else if (!isCronCmd && (arg === '--help' || arg === '-h')) {
+      return { command: 'help', positional: [], subArgs: [], overrides };
+    } else if (isCronCmd) {
+      subArgs.push(arg);
+      if (!arg.startsWith('-')) positional.push(arg);
     } else if (!arg.startsWith('-')) {
       positional.push(arg);
     }
   }
 
+  if (isCronCmd) {
+    return { command: 'cron', positional, subArgs, overrides };
+  }
+
   const first = positional[0];
   if (first === 'start' || first === 'doctor' || first === 'token' || first === 'pair') {
-    return { command: first, positional: positional.slice(1), overrides };
+    return { command: first, positional: positional.slice(1), subArgs: [], overrides };
   }
-  return { command: 'start', positional, overrides };
+  return { command: 'start', positional, subArgs: [], overrides };
 }
 
 async function runCli(argv: string[]): Promise<void> {
@@ -477,12 +525,27 @@ async function runCli(argv: string[]): Promise<void> {
         '  ngpa doctor [--data-dir <dir>]',
         '  ngpa token [custom-token] [--data-dir <dir>]',
         '  ngpa pair <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]',
+        '  ngpa cron <add|list|delete|enable|disable> [options] [--data-dir <dir>]',
       ].join('\n'),
     );
     return;
   }
 
   const config = resolveConfig(parsed.overrides);
+
+  if (parsed.command === 'cron') {
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    try {
+      const res = executeCronCli(store, parsed.subArgs);
+      if (res.stdout) console.log(res.stdout);
+      if (res.stderr) console.error(res.stderr);
+      if (res.exitCode !== 0) process.exit(res.exitCode);
+    } finally {
+      store.close();
+    }
+    return;
+  }
 
   if (parsed.command === 'token') {
     ensureDataDirs(config);

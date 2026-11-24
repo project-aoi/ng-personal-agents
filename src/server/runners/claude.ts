@@ -398,6 +398,7 @@ class ClaudeSessionHandle implements RunnerHandle {
     }
 
     const envOverrides: Record<string, string | undefined> = {
+      ...input.env,
       ENABLE_CLAUDEAI_MCP_SERVERS: process.env.ENABLE_CLAUDEAI_MCP_SERVERS ?? 'false',
     };
     if (isRootUser()) {

@@ -24,6 +24,7 @@ export interface DaemonConfig {
   trustProxy: boolean;
   publicOrigin?: string;
   defaultCwd: string;
+  cliPath: string;
   version: string;
 }
 
@@ -36,6 +37,18 @@ export interface ConfigOverrides {
   trustProxy?: boolean;
   publicOrigin?: string;
   defaultCwd?: string;
+}
+
+function resolveDefaultCliPath(): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(moduleDir, '../../bin/ngpa.mjs'), // src/server/config.ts (tsx)
+    path.resolve(moduleDir, '../../../bin/ngpa.mjs'), // dist/server/server/config.js (built)
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
 }
 
 function readPackageVersion(): string {
@@ -118,6 +131,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}): DaemonConfig {
         : parseBoolEnv(process.env.NGPA_TRUST_PROXY),
     publicOrigin,
     defaultCwd,
+    cliPath: resolveDefaultCliPath(),
     version: readPackageVersion(),
   };
 }

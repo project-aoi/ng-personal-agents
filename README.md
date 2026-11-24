@@ -115,6 +115,7 @@ ngpa [start] [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 ngpa doctor  [--data-dir <dir>]
 ngpa token   [custom-token] [--data-dir <dir>]
 ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
+ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # alias: ngpa schedule
 ```
 
 | 命令 | 说明 |
@@ -123,6 +124,7 @@ ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 | `ngpa doctor` | 检查 Node/SQLite 版本、数据目录、锁文件状态，并探测全部 4 个 Runner 的安装与登录状态 |
 | `ngpa token [custom]` | 生成随机高熵访问令牌（或写入自定义 >=8 位令牌）到加密凭据库，同时使所有旧登录 Cookie 立即失效 |
 | `ngpa pair <code>` | 通过本地 API 批准一条待确认的 IM 配对码 |
+| `ngpa cron ...` | 管理常驻守护进程的持久化定时提醒（支持 `--in 30m`、`--at <ISO>`、`--cron <5-field>`），自动继承当前会话 `$NGPA_SESSION_ID` 与绑定 IM 渠道推送 |
 
 ### 环境变量
 

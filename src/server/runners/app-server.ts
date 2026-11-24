@@ -517,16 +517,21 @@ export class AppServerHandle implements RunnerHandle {
     }
   }
 
-  private async ensureServer(cwd: string): Promise<void> {
+  private async ensureServer(
+    cwd: string,
+    extraEnv?: Record<string, string>,
+  ): Promise<void> {
     if (this.isAlive()) return;
     // Reset stale queue/state after prior crash or idle close so respawn works cleanly.
     await this.closeProcess();
     this.notifications = new AsyncQueue<AppNotification>();
     this.nextRequestId = 1;
 
+    const mergedEnv: Record<string, string | undefined> | undefined =
+      extraEnv || this.preset.env ? { ...extraEnv, ...this.preset.env } : undefined;
     const proc = spawnDetached(this.preset.command, ['app-server'], {
       cwd,
-      env: this.preset.env,
+      env: mergedEnv,
     });
     this.child = proc;
 
@@ -949,7 +954,7 @@ export class AppServerHandle implements RunnerHandle {
     this.inFlightTurnSetup = true;
 
     try {
-      await this.ensureServer(input.cwd);
+      await this.ensureServer(input.cwd, input.env);
       if (this.aborted || signal.aborted) {
         return {
           finalText: '',

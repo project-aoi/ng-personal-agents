@@ -450,6 +450,11 @@ export class AppStore {
     this.db.close();
   }
 
+  /** Close SQLite handle without forcing a WAL truncate (safe for short-lived CLI subcommands). */
+  close(): void {
+    this.db.close();
+  }
+
   // ===================== Sessions =====================
 
   toSessionDto(
@@ -1291,6 +1296,21 @@ export class AppStore {
       )
       .all(now)
       .map((r) => mapCronRow(toPlainObject<CronJobRow>(r)));
+  }
+
+  getNextCronRunAt(): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT MIN(next_run_at) AS next_run_at
+         FROM cron_jobs
+         WHERE enabled = 1 AND next_run_at IS NOT NULL`,
+      )
+      .get();
+    if (!row) return null;
+    const plain = toPlainObject<{ next_run_at: number | null }>(row);
+    return typeof plain.next_run_at === 'number' && Number.isFinite(plain.next_run_at)
+      ? plain.next_run_at
+      : null;
   }
 
   // ===================== KV State =====================

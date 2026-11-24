@@ -8,8 +8,10 @@ import type { AttachmentMeta, StreamEvent } from '../../src/shared/protocol.js';
 import type { TurnResult } from '../../src/server/runners/types.js';
 import {
   AgyCliRunner,
+  extractBridgedSchedule,
   modelHasEffortSuffix,
   parseAgyModelsOutput,
+  readAgyHeldBackReply,
 } from '../../src/server/runners/agy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -463,5 +465,111 @@ describe('AgyCliRunner (mock CLI)', () => {
     expect(
       r2.events.some((e) => e.type === 'tool_end' && e.toolUseId === 'agy-open-tool'),
     ).toBe(true);
+  });
+
+  it('reports stall timeout as error instead of silent abort even when agy emits finished_reason=interrupted on SIGINT', async () => {
+    const runner = new AgyCliRunner({
+      runtimeDir: tmpDir,
+      commandOverrides: { agy: MOCK_AGY },
+      stallTimeoutMs: 180,
+    });
+    const handle = runner.createHandle('agy-stall-int');
+
+    const { events, result } = await collectTurn(
+      handle.runTurn(
+        { prompt: '[STALL_WITH_INTERRUPTED_RESULT]', cwd: tmpDir, addDirs: [] },
+        new AbortController().signal,
+      ),
+    );
+
+    expect(result.aborted).toBe(false);
+    expect(result.error).toMatchObject({ code: 'timeout', recoverable: false });
+    expect(events.some((e) => e.type === 'error' && e.code === 'timeout')).toBe(true);
+  });
+
+  it('detaches immediately when agy --print blocks on built-in schedule, recovers held-back reply from transcript, bridges schedule request, and never detaches normal background commands', async () => {
+    const brainDir = path.join(tmpDir, 'agy-brain');
+    process.env.AGY_BRAIN_DIR = brainDir;
+    try {
+      const runner = new AgyCliRunner({
+        runtimeDir: tmpDir,
+        commandOverrides: { agy: MOCK_AGY },
+        stallTimeoutMs: 5_000,
+        scheduleDetachGraceMs: 40,
+        brainDir,
+      });
+
+      // 1. Built-in `schedule` background wait -> detaches quickly, recovers held-back reply, emits bridgedSchedules
+      const h1 = runner.createHandle('agy-sched-block');
+      const t0 = Date.now();
+      const r1 = await collectTurn(
+        h1.runTurn(
+          {
+            prompt: '好呀 [SCHEDULE_BLOCK]',
+            cwd: tmpDir,
+            addDirs: [],
+            env: {
+              NGPA_DATA_DIR: tmpDir,
+              NGPA_SESSION_ID: 'sess_demo',
+              NGPA_NOTIFY_BINDING_KEY: 'telegram:5305215993',
+            },
+          },
+          new AbortController().signal,
+        ),
+      );
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(r1.result.aborted).toBe(false);
+      expect(r1.result.error).toBeUndefined();
+      expect(r1.result.finalText).toBe('搞定！21:30 强制下班倒计时已经定好啦！');
+      expect(
+        r1.events.some(
+          (e) => e.type === 'text_delta' && e.text.includes('21:30 强制下班倒计时已经定好啦'),
+        ),
+      ).toBe(true);
+      expect(r1.result.finalText).not.toContain('Earlier turn reply');
+      expect(r1.result.bridgedSchedules).toHaveLength(1);
+      expect(r1.result.bridgedSchedules?.[0]).toMatchObject({
+        durationSeconds: 1965,
+        prompt: '现在是 21:30！催用户强制下班！',
+      });
+
+      // Verify TurnInput.env was forwarded cleanly to the agy subprocess
+      const recs = readRecords(recordFile) as Array<{ env?: Record<string, string> }>;
+      expect(recs[0]?.env).toMatchObject({
+        NGPA_DATA_DIR: tmpDir,
+        NGPA_SESSION_ID: 'sess_demo',
+        NGPA_NOTIFY_BINDING_KEY: 'telegram:5305215993',
+      });
+
+      // 2. Normal background `run_command` waiting -> MUST NOT detach prematurely!
+      const h2 = runner.createHandle('agy-bg-cmd');
+      const r2 = await collectTurn(
+        h2.runTurn(
+          { prompt: '[BACKGROUND_CMD_WAIT]', cwd: tmpDir, addDirs: [] },
+          new AbortController().signal,
+        ),
+      );
+      expect(r2.result.aborted).toBe(false);
+      expect(r2.result.error).toBeUndefined();
+      expect(r2.result.finalText).toBe('Background command finished cleanly!');
+      expect(r2.result.bridgedSchedules).toBeUndefined();
+
+      // 3. Helper unit assertions (safe conversationId validation + schedule extraction)
+      expect(readAgyHeldBackReply('../etc/passwd', 0, brainDir)).toBe('');
+      expect(
+        extractBridgedSchedule({ CronExpression: '0 9 * * *', Prompt: 'Morning' }, 1000),
+      ).toEqual({
+        cronExpression: '0 9 * * *',
+        prompt: 'Morning',
+        calledAtMs: 1000,
+      });
+      expect(extractBridgedSchedule({ DurationSeconds: '30', Prompt: 'Ping' }, 2000)).toEqual({
+        durationSeconds: 30,
+        prompt: 'Ping',
+        calledAtMs: 2000,
+      });
+    } finally {
+      delete process.env.AGY_BRAIN_DIR;
+    }
   });
 });

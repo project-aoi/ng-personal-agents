@@ -109,6 +109,7 @@ export interface RunnerSessionEntry {
   sessionId: string;
   lastMsgSeq: number;
   agentsMdHash?: string;
+  systemHintHash?: string;
 }
 
 export interface LinkedChannelSummary {
