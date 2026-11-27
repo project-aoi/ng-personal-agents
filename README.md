@@ -171,6 +171,7 @@ ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # a
 - **接入方式**：基于 `grammy` 长轮询，支持配置 `proxyUrl`（HTTP/HTTPS 代理）。
 - **配置字段**：`botToken`、`proxyUrl`（可选）、`liveStream`（节流消息编辑流式输出）。
 - **特色能力**：流式输出自动补全未闭合代码块并转为安全 Telegram HTML；支持图片与文件收发；相册（多图）自动合并为一条消息；默认启用配对白名单。
+- **群里直接 @**：群配对后，单发 `@Bot用户名` 会收到「我在」提示；发 `@Bot用户名 你的问题` 会直接交给会话处理。Telegram 开启[群隐私模式](https://core.telegram.org/bots/features#privacy-mode)时，可在该群把 Bot 设为管理员，让它收到普通 @ 消息。
 
 ### 3. QQ 机器人 (`qq`)
 - **接入方式**：官方 QQ Bot WebSocket 网关，自动鉴权并维护心跳重连。

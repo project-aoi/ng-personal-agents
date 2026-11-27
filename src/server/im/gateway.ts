@@ -848,14 +848,9 @@ export function createIMGateway(
     const requireMention = existingCtx.binding
       ? existingCtx.binding.requireMention
       : event.chatType === 'group';
+    const botMentioned = event.mentions?.some((m) => m.isBot === true) ?? false;
 
-    if (event.chatType === 'group' && requireMention) {
-      const botMentioned =
-        event.mentions?.some((m) => m.isBot === true) ?? false;
-      if (!botMentioned) {
-        return;
-      }
-    }
+    if (event.chatType === 'group' && requireMention && !botMentioned) return;
 
     // ── Stage 4: Slash Commands (BEFORE media download!) ──
     const slashCmd = parseImSlashCommand(rawText, mentionNames);
@@ -902,6 +897,22 @@ export function createIMGateway(
     );
 
     if (!binding.enabled) return;
+
+    if (
+      event.channel === 'telegram' &&
+      event.chatType === 'group' &&
+      botMentioned &&
+      !cleanedText &&
+      !event.media?.length
+    ) {
+      await sendDirectOrOutbox(
+        quickReplyTarget,
+        '我在。直接 @我 并带上你的问题就行。',
+        undefined,
+        session.id,
+      );
+      return;
+    }
 
     // ── Stage 6: Bounded Dual-Track Media Download (AFTER auth + mention!) ──
     const savedAttachments: AttachmentMeta[] = [];

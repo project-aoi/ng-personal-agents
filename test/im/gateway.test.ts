@@ -548,6 +548,64 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     await gw.stop();
   });
 
+  it('acknowledges a bare Telegram group mention and runs a mention with text, without replying to the bot', async () => {
+    const { host, submitted } = createMockHost(makeTempDir());
+    const handlers = new Map<string, (ctx: Record<string, unknown>) => Promise<void>>();
+    const sendMessage = vi.fn(async () => ({ message_id: 100 }));
+    const bot = {
+      api: { getMe: async () => ({ id: 99, username: 'mybot' }), sendMessage },
+      on: (filter: string, handler: (ctx: Record<string, unknown>) => Promise<void>) => {
+        handlers.set(filter, handler);
+      },
+      start: async () => {},
+      stop: async () => {},
+    } as unknown as TelegramBotLike;
+    const telegram = new TelegramAdapter({ botToken: '1:A' }, { createBot: () => bot });
+    const gw = createIMGateway(host, { adapters: { telegram } });
+    await gw.start();
+
+    try {
+      const chat = { id: -42, type: 'group', title: 'Test' };
+      const emitText = async (messageId: number, text: string, mention?: string) => {
+        await handlers.get('message:text')!({
+          chat,
+          message: {
+            message_id: messageId,
+            text,
+            ...(mention
+              ? { entities: [{ type: 'mention', offset: 0, length: mention.length }] }
+              : {}),
+          },
+        });
+      };
+
+      // The same mention in an unpaired group gets a pairing prompt, not a session.
+      await emitText(1, '@MYBOT', '@MYBOT');
+      const pending = gw.getPairingState().pending[0]!;
+      expect(sendMessage).toHaveBeenLastCalledWith(-42, expect.stringContaining(pending.code), expect.anything());
+      expect(host.listSessions()).toHaveLength(0);
+      await gw.approvePairing(pending.code);
+      sendMessage.mockClear();
+
+      await emitText(2, '@mybot2 hello', '@mybot2');
+      expect(host.listSessions()).toHaveLength(0);
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      await emitText(3, '@MYBOT', '@MYBOT');
+      const binding = host.getBinding('telegram:-42');
+      expect(binding?.sessionId).toBe(host.listSessions()[0]?.id);
+      expect(sendMessage).toHaveBeenCalledExactlyOnceWith(-42, expect.stringContaining('我在'), expect.anything());
+      expect(submitted).toHaveLength(0);
+
+      await emitText(4, '@MyBot hello', '@MyBot');
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]).toMatchObject({ sessionId: binding?.sessionId, content: 'hello' });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      await gw.stop();
+    }
+  });
+
   it('handles Feishu topic auto-splitting, space-in-mention slash commands, and stateless /model interactive card callbacks', async () => {
     const root = makeTempDir();
     const { host, submitted, interrupted, sessions } = createMockHost(root);

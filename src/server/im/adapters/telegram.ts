@@ -40,7 +40,12 @@ export interface TelegramAdapterConfig {
 }
 
 export interface TelegramApiLike {
-  getMe(): Promise<{ id: number; username?: string; first_name?: string }>;
+  getMe(): Promise<{
+    id: number;
+    username?: string;
+    first_name?: string;
+    can_read_all_group_messages?: boolean;
+  }>;
   getFile(fileId: string): Promise<{ file_path?: string; file_size?: number }>;
   sendMessage(
     chatId: number | string,
@@ -524,9 +529,13 @@ export async function testTelegramCredentials(
         },
       }) as unknown as TelegramBotLike);
     const me = await bot.api.getMe();
+    const groupPrivacy =
+      me.can_read_all_group_messages === false
+        ? ' · 群隐私模式已开启，普通 @ 消息需要 Bot 在该群担任管理员。'
+        : '';
     return {
       ok: true,
-      detail: `Connected to @${me.username || me.first_name || me.id}`,
+      detail: `Connected to @${me.username || me.first_name || me.id}${groupPrivacy}`,
     };
   } catch (err) {
     return {
@@ -674,7 +683,8 @@ export class TelegramAdapter implements IMChannelAdapter {
         ...(Array.isArray(msg.caption_entities) ? msg.caption_entities : []),
       ] as Array<{ type?: string; offset?: number; length?: number }>;
 
-      let botMentioned = false;
+      let mentionedUsername: string | undefined;
+      let addressedCommand = false;
       const mentions: NonNullable<InboundEvent['mentions']> = [];
       if (this.botUsername) {
         const expectedLower = `@${this.botUsername.toLowerCase()}`;
@@ -685,8 +695,14 @@ export class TelegramAdapter implements IMChannelAdapter {
             typeof ent.length === 'number'
           ) {
             const token = rawText.slice(ent.offset, ent.offset + ent.length);
-            if (token.toLowerCase().includes(expectedLower)) {
-              botMentioned = true;
+            const lower = token.toLowerCase();
+            if (ent.type === 'mention' && lower === expectedLower) {
+              // Use the spelling in the message so even a bare @BOT can be stripped.
+              mentionedUsername = token.slice(1);
+              break;
+            }
+            if (ent.type === 'bot_command' && lower.endsWith(expectedLower)) {
+              addressedCommand = true;
             }
           }
         }
@@ -694,13 +710,11 @@ export class TelegramAdapter implements IMChannelAdapter {
       const replyTo = msg.reply_to_message as
         | { message_id?: number; from?: { id?: number } }
         | undefined;
-      if (this.botId !== null && replyTo?.from?.id === this.botId) {
-        botMentioned = true;
-      }
-      if (botMentioned) {
+      const repliedToBot = this.botId !== null && replyTo?.from?.id === this.botId;
+      if (mentionedUsername || addressedCommand || repliedToBot) {
         mentions.push({
           id: this.botId !== null ? String(this.botId) : undefined,
-          name: this.botUsername || undefined,
+          name: mentionedUsername ?? (this.botUsername || undefined),
           isBot: true,
         });
       }
