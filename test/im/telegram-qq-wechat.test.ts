@@ -76,6 +76,7 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
       sendPhoto: vi.fn(async () => ({})),
       sendAnimation: vi.fn(async () => ({})),
       sendDocument: vi.fn(async () => ({})),
+      sendVoice: vi.fn(async () => ({})),
       sendChatAction: vi.fn(async () => ({})),
     };
 
@@ -124,6 +125,7 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
         sendPhoto: vi.fn(async () => ({})),
         sendAnimation: vi.fn(async () => ({})),
         sendDocument: vi.fn(async () => ({})),
+        sendVoice: vi.fn(async () => ({})),
         sendChatAction: vi.fn(async (chatId) => {
           chatActions.push(chatId);
           return {};
@@ -150,6 +152,13 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
     await adapter.start(async (ev) => {
       events.push(ev);
     });
+
+    await adapter.sendVoice({ channel: 'telegram', chatId: '-42', replyToMessageId: '22', threadId: '8' },
+      { kind: 'voice', target: { channel: 'telegram', chatId: '-42' }, filePath: '/test/voice.mp3',
+        fileName: 'voice.mp3', mimeType: 'audio/mpeg', durationMs: 2800, caption: '小结' },
+      [Buffer.from('OggS test fixture')]);
+    expect(mockBot.api.sendVoice).toHaveBeenCalledExactlyOnceWith(-42, expect.objectContaining({ filename: 'voice.ogg' }),
+      { reply_parameters: { message_id: 22 }, message_thread_id: 8, duration: 3, caption: '小结' });
 
     // Oversized >20MB document should NOT enqueue a downloader, just include a note
     await handlers.get('message:document')!({

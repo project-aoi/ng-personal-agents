@@ -379,6 +379,25 @@ describe('feishu.ts — inbound parsing, fail-closed botOpenId, backfill, OnIt r
       }
     });
 
+    const target = { channel: 'feishu' as const, chatId: 'oc_grp1', replyToMessageId: 'om_voice', threadId: 'omt_voice', idempotencyKey: 'test-voice' };
+    const opus = Buffer.from('OggS native fixture');
+    const payload = { kind: 'voice' as const, target, filePath: '/test/voice.mp3', fileName: 'voice.mp3',
+      mimeType: 'audio/mpeg' as const, durationMs: 2500.2, caption: '小结' };
+    await adapter.sendVoice(target, payload, [opus]);
+    expect(mockClient.im.v1.file.create).toHaveBeenCalledExactlyOnceWith({
+      data: { file_type: 'opus', file_name: 'voice.opus', duration: 2500, file: opus },
+    });
+    expect(mockClient.im.v1.message.reply).toHaveBeenNthCalledWith(1, {
+      path: { message_id: 'om_voice' },
+      data: { msg_type: 'audio', content: '{"file_key":"file_k"}', uuid: 'test-voice', reply_in_thread: true },
+    });
+    expect(mockClient.im.v1.message.reply).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      data: expect.objectContaining({ msg_type: 'text', content: '{"text":"小结"}' }),
+    }));
+    await adapter.sendVoice({ channel: 'feishu', chatId: 'ou_person' }, { ...payload, caption: undefined }, [opus]);
+    expect(mockClient.im.v1.message.create).toHaveBeenCalledWith({ params: { receive_id_type: 'open_id' },
+      data: expect.objectContaining({ receive_id: 'ou_person', msg_type: 'audio', content: '{"file_key":"file_k"}' }) });
+
     // Fail-closed check: botOpenId failed initially, so @mention is NOT marked isBot
     const handlers = (dispatcherRef as unknown as { handles: Map<string, (d: unknown) => Promise<unknown>> }).handles;
     await handlers.get('im.message.receive_v1')!({

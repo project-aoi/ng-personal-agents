@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ChannelId,
   IMChannelCapabilities,
@@ -20,6 +20,9 @@ import type {
 } from '../../src/server/im/types.js';
 import { createDaemon, type DaemonInstance } from '../../src/server/main.js';
 import { createRunnerRegistry } from '../../src/server/runners/index.js';
+import type { RunnerRegistryLike } from '../../src/server/runners/types.js';
+import { executeVoiceCli } from '../../src/server/tts/cli.js';
+import type { TtsProvider } from '../../src/server/tts/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, '..', 'runners', 'fixtures');
@@ -279,6 +282,120 @@ afterEach(async () => {
 });
 
 describe('Full-Stack Integration E2E (real Daemon + AppStore + IMGateway + TurnCoordinator + mock CLIs)', () => {
+  it('sends a CLI draft through SSE, Range and durable native IM delivery, without a blank card or duplicate auto-read', async () => {
+    const dataDir = makeTempDir('ngpa-e2e-voice-');
+    const feishu = createMockIMAdapter('feishu', { voice: true });
+    const telegram = createMockIMAdapter('telegram', { voice: true });
+    const sendFeishu = vi.fn<NonNullable<IMChannelAdapter['sendVoice']>>(async () => {});
+    const sendTelegram = vi.fn<NonNullable<IMChannelAdapter['sendVoice']>>(async () => {});
+    feishu.adapter.sendVoice = sendFeishu;
+    telegram.adapter.sendVoice = sendTelegram;
+    const startStream = vi.spyOn(feishu.adapter, 'startStream');
+    const pcm = Buffer.alloc(24_000 * 2);
+    for (let i = 0; i < 24_000; i++) pcm.writeInt16LE(Math.round(Math.sin(i / 10) * 5000), i * 2);
+    const synthesize = vi.fn<TtsProvider['synthesize']>(async (_text, config) => ({ pcm, model: config.model }));
+
+    let sid = '';
+    const run = (args: string[]) => executeVoiceCli(dataDir, args, process.stdin, sid);
+    let resume!: () => void;
+    const allowFirst = new Promise<void>((resolve) => { resume = resolve; });
+    let generation: Awaited<ReturnType<typeof run>> | undefined;
+    let delivery: Awaited<ReturnType<typeof run>> | undefined;
+    let turnNumber = 0;
+    const runnerRegistry: RunnerRegistryLike = {
+      get(runner) {
+        return {
+          id: runner, label: runner,
+          capabilities: { midTurnSteer: false, toolStreaming: 'coarse', thinkingStreaming: true, usage: 'approx', supportedEfforts: [] },
+          async checkHealth() { return { available: true, authenticated: true, checkedAt: Date.now() }; },
+          async listModels() { return []; },
+          createHandle() { return {
+            fingerprint: { runner, cwd: dataDir },
+            async *runTurn(_input, signal) {
+              yield { type: 'init', providerSessionId: 'voice-e2e' };
+              if (++turnNumber === 1) {
+                generation = await run(['generate', '-t', '这段只发语音。']);
+                if (generation.result.ok) delivery = await run(['send', String(generation.result.filePath), '--caption', '口播']);
+                yield { type: 'thinking_delta', text: '语音已准备。' };
+                await Promise.race([allowFirst, new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))]);
+                return { finalText: '', aborted: signal.aborted, providerSessionId: 'voice-e2e' };
+              }
+              yield { type: 'text_delta', text: '这段由系统自动朗读。' };
+              return { finalText: '这段由系统自动朗读。', aborted: false, providerSessionId: 'voice-e2e' };
+            },
+            async abort() {}, async dispose() {},
+          }; },
+        };
+      },
+      async listAll() { return []; },
+      async refresh() { throw new Error('not used by fixture'); },
+      async disposeAll() {},
+    };
+    const daemon = await createDaemon({ host: '127.0.0.1', port: 0, dataDir, defaultCwd: dataDir, skipSignals: true,
+      runnerRegistry, ttsProvider: { synthesize, async listVoices() { return []; } },
+      imGatewayOptions: { adapters: { feishu: feishu.adapter, telegram: telegram.adapter } },
+    });
+    daemons.push(daemon);
+    await daemon.tts.updateConfig({ enabled: true, google: { apiKey: 'voice-e2e-fake' }, autoReplyInboundVoice: true, defaultMode: 'auto' });
+    const session = daemon.store.createSession({ title: 'Voice E2E', cwd: dataDir, runner: 'claude' });
+    sid = session.id;
+    for (const [channel, chatId] of [['feishu', 'oc_voice'], ['telegram', '99']] as const) {
+      daemon.store.upsertBinding({ bindingKey: `${channel}:${chatId}`, channel, chatId, chatType: 'dm', sessionId: sid,
+        requireMention: false, conversationMode: 'chat', replyPolicy: 'mirror', enabled: true });
+    }
+    const { url } = await daemon.start();
+    const sse = await openSseStream(url);
+    const emitVoice = (id: string) => feishu.emit({ kind: 'message', channel: 'feishu', chatId: 'oc_voice',
+      chatType: 'dm', externalMessageId: id, hasInboundVoice: true, timestampMs: Date.now() });
+    try {
+      await emitVoice('om_first');
+      await vi.waitFor(() => expect(delivery?.result).toMatchObject({ ok: true, deliveredTo: ['webui', 'feishu', 'telegram'] }), { timeout: 5000 });
+      expect(generation?.result.ok).toBe(true);
+      const id = delivery?.result.messageId;
+      await vi.waitFor(() => expect(sse.events.some(({ event }) => event.type === 'message_created' && event.message.id === id)).toBe(true));
+      const message = daemon.store.listMessages(sid).messages.find((item) => item.id === id)!;
+      const response = await fetch(new URL(message.attachments[0]!.url, url), { headers: { Range: 'bytes=0-15' } });
+      expect(response.status).toBe(206);
+      expect(response.headers.get('content-range')).toBe(`bytes 0-15/${message.attachments[0]!.sizeBytes}`);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(fs.readFileSync(message.attachments[0]!.path).subarray(0, 16));
+      await vi.waitFor(() => expect(daemon.store.outbox.list('sent')).toHaveLength(2));
+      expect(sendFeishu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_voice' }),
+        expect.objectContaining({ caption: '口播', transcript: '这段只发语音。' }), expect.any(Array));
+      expect(sendTelegram).toHaveBeenCalledTimes(1);
+      for (const [send, rate] of [[sendFeishu, 16_000], [sendTelegram, 48_000]] as const) {
+        const opus = send.mock.calls[0]![2][0]!;
+        expect(opus.subarray(0, 4).toString()).toBe('OggS');
+        const header = opus.indexOf('OpusHead');
+        expect(opus[header + 9]).toBe(1);
+        expect(opus.readUInt32LE(header + 12)).toBe(rate);
+      }
+      const opusEncoder = vi.spyOn(daemon.tts.transcoder, 'transcodeMp3ToOpus');
+      await daemon.tts.prepareChannelVoice('feishu', message.attachments[0]!.path);
+      expect(opusEncoder).not.toHaveBeenCalled();
+
+      // Queue behind the first turn so the speech preference must survive SQLite roundtrip.
+      await emitVoice('om_queued');
+      expect(daemon.store.listQueuedMessages(sid)).toHaveLength(1);
+      expect(startStream).not.toHaveBeenCalled();
+      expect(feishu.sentTexts).toHaveLength(0);
+      expect(synthesize).toHaveBeenCalledTimes(1);
+      resume();
+      await vi.waitFor(() => expect(sendFeishu).toHaveBeenCalledTimes(2), { timeout: 5000 });
+      expect(synthesize).toHaveBeenCalledTimes(2); // explicit send did not also auto-read
+      expect(startStream).toHaveBeenCalledTimes(1); // only the queued turn has text
+      const assistants = daemon.store.listMessages(sid).messages.filter((item) => item.role === 'assistant');
+      expect(assistants).toHaveLength(2);
+      expect(assistants[0]).toMatchObject({ id, content: '口播', trace: { thinkingText: '语音已准备。' } });
+      expect(assistants[1]).toMatchObject({ content: '这段由系统自动朗读。', attachments: [{ kind: 'audio' }] });
+      expect(feishu.streamFinishCalls).toEqual(['这段由系统自动朗读。']);
+
+      await daemon.tts.updateConfig({ autoReplyInboundVoice: false });
+      await emitVoice('om_no_auto');
+      await vi.waitFor(() => expect(feishu.streamFinishCalls).toHaveLength(2));
+      expect(synthesize).toHaveBeenCalledTimes(2);
+    } finally { resume(); sse.close(); }
+  });
+
   it('wires Web + IM inbound, live SSE/IM streaming, Markdown transcripts, cross-session search, cross-runner bridge, Cron trigger, and graceful shutdown', async () => {
     const rootDir = makeTempDir('ngpa-full-e2e-');
     const dataDir = path.join(rootDir, 'data');

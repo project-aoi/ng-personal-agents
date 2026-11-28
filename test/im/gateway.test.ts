@@ -555,14 +555,14 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     const handlers = new Map<string, (ctx: Record<string, unknown>) => Promise<void>>();
     const sendMessage = vi.fn(async () => ({ message_id: 100 }));
     const bot = {
-      api: { getMe: async () => ({ id: 99, username: 'mybot' }), sendMessage },
+      api: { getMe: async () => ({ id: 99, username: 'mybot' }), getFile: async () => ({ file_path: 'voice.oga' }), sendMessage },
       on: (filter: string, handler: (ctx: Record<string, unknown>) => Promise<void>) => {
         handlers.set(filter, handler);
       },
       start: async () => {},
       stop: async () => {},
     } as unknown as TelegramBotLike;
-    const telegram = new TelegramAdapter({ botToken: '1:A' }, { createBot: () => bot });
+    const telegram = new TelegramAdapter({ botToken: '1:A' }, { createBot: () => bot, downloadFile: async () => Buffer.from('OggS fixture') });
     const gw = createIMGateway(host, { adapters: { telegram } });
     await gw.start();
 
@@ -601,7 +601,17 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
 
       await emitText(4, '@MyBot hello', '@MyBot');
       expect(submitted).toHaveLength(1);
-      expect(submitted[0]).toMatchObject({ sessionId: binding?.sessionId, content: 'hello' });
+      expect(submitted[0]).toMatchObject({ sessionId: binding?.sessionId, content: 'hello', preferVoiceReply: false });
+
+      await handlers.get('message:voice')!({ chat, message: {
+        message_id: 5, caption: '@mybot', caption_entities: [{ type: 'mention', offset: 0, length: 6 }],
+        is_topic_message: true, message_thread_id: 8, voice: { file_id: 'voice-1' },
+      } });
+      expect(submitted).toHaveLength(2);
+      expect(submitted[1]).toMatchObject({
+        sessionId: binding?.sessionId, preferVoiceReply: true,
+        attachments: [{ mimeType: 'audio/ogg' }], replyTarget: { threadId: '8', replyToMessageId: '5' },
+      });
       expect(sendMessage).toHaveBeenCalledTimes(1);
     } finally {
       await gw.stop();
@@ -1054,6 +1064,8 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
       thinkingText: '',
       tools: [],
     });
+
+    observer.onText('In progress');
 
     // Trigger graceful shutdown while turn is still active
     await gw.stop();

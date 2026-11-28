@@ -148,6 +148,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     dataDir: config.dataDir,
     getDefaultCwd: () => getPreferences().defaultCwd,
     getVoiceSettings: () => tts.getVoiceSettings(),
+    prepareVoice: (channel, filePath) => tts.prepareChannelVoice(channel, filePath),
     getSecret: (key) => secrets.get(key),
     setSecret: (key, value) => secrets.set(key, value),
     getKv: (key) => store.getKv(key),
@@ -250,6 +251,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
         senderName: input.senderName,
         attachments: input.attachments,
         replyTarget: input.replyTarget,
+        preferVoiceReply: input.preferVoiceReply,
       });
       return { messageId: res.message.id, action: res.action };
     },

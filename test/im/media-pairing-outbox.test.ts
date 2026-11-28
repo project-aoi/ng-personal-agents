@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { AppStore } from '../../src/server/db/store.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -491,11 +492,68 @@ describe('outbox.ts — per-target FIFO, crash recovery, backoff retry & permane
     expect(store.counts()).toEqual({ pending: 0, failed: 1 });
   });
 
+  it('recovers a queued voice from SQLite, delivers native or falls back to the original MP3, and retries only failed text', async () => {
+    const dir = fs.realpathSync(makeTempDir());
+    const db = path.join(dir, 'ngpa.db');
+    const filePath = path.join(dir, 'voice.mp3');
+    fs.writeFileSync(filePath, 'test mp3 bytes');
+    const target = { channel: 'telegram' as const, chatId: '1', threadId: '7' };
+    const enqueue = (store: AppStore, id: string) => store.outbox.enqueue({ id, channel: target.channel,
+      targetKey: buildOutboxTargetKey(target), payload: { kind: 'voice', target, filePath, fileName: 'voice.mp3',
+        mimeType: 'audio/mpeg', durationMs: 2000, caption: '标题', transcript: '口播正文' } });
+    const before = new AppStore(db);
+    enqueue(before, 'native');
+    enqueue(before, 'file');
+    enqueue(before, 'text');
+    before.outbox.claimReady(); // simulate a stop between claiming and delivering
+    before.checkpointAndClose();
+
+    const store = new AppStore(db);
+    try {
+      expect(store.outbox.resetSendingToPending()).toBe(1);
+      const sendVoice = vi.fn(async () => {});
+      const sendFile = vi.fn(async () => {});
+      const sendText = vi.fn(async () => 'external-1').mockRejectedValueOnce({ status: 503 });
+      const adapter: IMChannelAdapter = {
+        id: 'telegram', label: 'Telegram', capabilities: {
+          markdown: 'plain', maxTextLength: 3000, typing: false, threads: true, images: false, files: true,
+          voice: true, cards: false, liveStream: false, liveProgress: false, requiresPairing: false,
+        },
+        start: async () => {}, stop: async () => {}, isConnected: () => true, sendVoice, sendFile, sendText,
+      };
+      const media = [Buffer.from('OggS')];
+      const prepareVoice = vi.fn(async () => media);
+      const worker = new OutboxWorker({ store: store.outbox, getAdapter: () => adapter, prepareVoice, retryDelaysMs: [0] });
+
+      await worker.flushOnce();
+      expect(sendVoice).toHaveBeenCalledExactlyOnceWith({ ...target, idempotencyKey: 'native' },
+        expect.objectContaining({ kind: 'voice', filePath, transcript: '口播正文' }), media);
+      expect(sendFile).not.toHaveBeenCalled();
+
+      sendVoice.mockRejectedValue(new Error('VOICE_MESSAGES_FORBIDDEN'));
+      await worker.flushOnce();
+      expect(sendFile).toHaveBeenCalledExactlyOnceWith({ ...target, idempotencyKey: 'file' }, filePath, 'voice.mp3');
+      expect(sendText).not.toHaveBeenCalled();
+
+      sendFile.mockRejectedValue(new Error('does not support file'));
+      await worker.flushOnce();
+      await worker.flushOnce();
+      expect(sendVoice).toHaveBeenCalledTimes(3);
+      expect(sendFile).toHaveBeenCalledTimes(2);
+      expect(sendText).toHaveBeenCalledTimes(2);
+      expect(sendText).toHaveBeenLastCalledWith({ ...target, idempotencyKey: 'text' }, '🎙️ 标题\n口播正文', undefined);
+      expect(store.outbox.list('sent')).toHaveLength(3);
+    } finally { store.checkpointAndClose(); }
+  });
+
   it('classifies HTTP 429 & 5xx as transient and 4xx / missing context_token as permanent', () => {
     expect(isPermanentDeliveryError({ status: 429 })).toBe(false);
     expect(isPermanentDeliveryError({ status: 502 })).toBe(false);
     expect(isPermanentDeliveryError({ status: 400 })).toBe(true);
     expect(isPermanentDeliveryError(new Error('Missing WeChat context_token'))).toBe(true);
     expect(isPermanentDeliveryError(new Error('QQ proactive quota exhausted'))).toBe(true);
+    expect(isPermanentDeliveryError(new Error('VOICE_MESSAGES_FORBIDDEN'))).toBe(true);
+    expect(isPermanentDeliveryError({ response: { data: { code: 234006 } } })).toBe(true);
+    expect(isPermanentDeliveryError(new Error('Telegram does not support voice'))).toBe(true);
   });
 });

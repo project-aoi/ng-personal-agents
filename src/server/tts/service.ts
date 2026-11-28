@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
-  AttachmentMeta, AudioAttachmentMeta, TtsConfigDto, TtsMessageResultDto, TtsSummaryDto, TtsTestResultDto, TtsVoiceOverride,
+  AttachmentMeta, AudioAttachmentMeta, ChannelId, TtsConfigDto, TtsMessageResultDto, TtsSummaryDto, TtsTestResultDto, TtsVoiceOverride,
 } from '../../shared/protocol.js';
 import type { SecretStore } from '../config.js';
 import { mapMessageRow, type AppStore } from '../db/store.js';
@@ -127,7 +127,7 @@ function friendlyFailure(error: unknown, signal: AbortSignal): TtsError {
 }
 
 type VoiceSettings = Pick<TtsConfigStored,
-  'enabled' | 'defaultMode' | 'maxCharsPerTurn' | 'maxCliGeneratesPerTurn' | 'maxCliSendsPerTurn'
+  'enabled' | 'defaultMode' | 'autoReplyInboundVoice' | 'maxCharsPerTurn' | 'maxCliGeneratesPerTurn' | 'maxCliSendsPerTurn'
 > & { configured: boolean; voice: string; model: TtsConfigStored['google']['model'] };
 
 interface TtsServiceOptions {
@@ -155,6 +155,7 @@ export class TtsService {
   private readonly provider: TtsProvider;
   private readonly tempDir: string;
   readonly transcoder: AudioTranscoder;
+  private readonly channelAudio = new Map<string, Promise<readonly Buffer[]>>();
   private readonly messages = new Map<string, MessageJob>();
   private readonly attachments = new Map<string, AttachmentJob>();
   private readonly operations = new Set<Promise<unknown>>();
@@ -173,9 +174,27 @@ export class TtsService {
   private config() { return readTtsConfig(this.opts.secrets); }
 
   getVoiceSettings(override?: TtsVoiceOverride): VoiceSettings {
-    const { enabled, defaultMode, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn, google } = this.config();
-    return { enabled, defaultMode, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn,
+    const { enabled, defaultMode, autoReplyInboundVoice, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn, google } = this.config();
+    return { enabled, defaultMode, autoReplyInboundVoice, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn,
       configured: Boolean(google.apiKey), voice: override?.voice ?? google.voice, model: override?.model ?? google.model };
+  }
+
+  async prepareChannelVoice(channel: ChannelId, filePath: string): Promise<readonly Buffer[]> {
+    if (channel !== 'telegram' && channel !== 'feishu') throw new Error(`Unsupported voice channel: ${channel}`);
+    const mp3 = await fs.readFile(filePath);
+    const { ffmpegPath } = this.config();
+    const key = `${channel}:${ffmpegPath ?? 'ffmpeg'}:${createHash('sha256').update(mp3).digest('hex')}`;
+    const existing = this.channelAudio.get(key);
+    if (existing) return existing;
+
+    const options = { ffmpegPath, signal: this.shutdown.signal };
+    const render = this.transcoder.transcodeMp3ToOpus(mp3, channel === 'telegram' ? 'telegram-opus' : 'feishu-opus', options)
+      .then((opus) => [opus]);
+    // Cache only recent derivatives, including in-flight work from mirrored targets.
+    if (this.channelAudio.size >= 8) this.channelAudio.delete(this.channelAudio.keys().next().value!);
+    this.channelAudio.set(key, render);
+    void render.catch(() => { if (this.channelAudio.get(key) === render) this.channelAudio.delete(key); });
+    return render;
   }
 
   /** Track draft work through its final storage step so shutdown and deletion can drain it. */

@@ -118,6 +118,10 @@ export class AudioTranscoder {
     return this.encode(['-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0'], profile, { ...options, input: pcm });
   }
 
+  transcodeMp3ToOpus(mp3: Buffer, profile: Exclude<ChannelAudioProfile, 'mp3'>, options: { ffmpegPath?: string; signal?: AbortSignal } = {}) {
+    return this.encode(['-f', 'mp3', '-i', 'pipe:0'], profile, { ...options, input: mp3 });
+  }
+
   transcodeToMp3(audio: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal; probe?: boolean } = {}) {
     return this.encode([], 'mp3', { ...options, externalAudio: audio });
   }

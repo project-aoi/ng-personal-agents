@@ -356,6 +356,7 @@ export interface IMChannelCapabilities {
   threads: boolean;
   images: boolean;
   files: boolean;
+  voice?: boolean;
   cards: boolean;
   liveStream: boolean;
   liveProgress: boolean;

@@ -38,6 +38,7 @@ import type {
 import type { TranscriptManager } from '../transcripts/manager.js';
 import { buildMidSessionVoiceNotice, buildStaticVoicePromptHint } from '../tts/prompt.js';
 import type { TtsService } from '../tts/service.js';
+import { TtsError } from '../tts/types.js';
 import {
   buildMidSessionSchedulingNotice,
   buildStaticSchedulingPromptHint,
@@ -55,6 +56,7 @@ export interface SubmitMessageInput {
   attachments?: AttachmentMeta[];
   replyTarget?: OutboundTarget;
   notifyBindingKey?: string;
+  preferVoiceReply?: boolean;
   mode?: 'auto' | 'steer' | 'queue';
 }
 
@@ -104,6 +106,7 @@ interface ActiveTurnState {
   steeredPrompts: SteeredPromptEntry[];
   observer: TurnObserver | null;
   voiceSentCount: number;
+  preferVoiceReply: boolean;
   lastVoiceMessageId?: string;
   donePromise: Promise<void>;
   resolveDone: () => void;
@@ -147,10 +150,13 @@ function buildExpectedFingerprint(
   };
 }
 
-function parseStoredReplyTarget(raw: string | null): OutboundTarget | undefined {
+// Inbound delivery intent lives with the durable reply target, including queued messages.
+type StoredReplyTarget = OutboundTarget & { preferVoiceReply?: boolean };
+
+function parseStoredReplyTarget(raw: string | null): StoredReplyTarget | undefined {
   if (!raw) return undefined;
   try {
-    return JSON.parse(raw) as OutboundTarget;
+    return JSON.parse(raw) as StoredReplyTarget;
   } catch {
     return undefined;
   }
@@ -344,12 +350,19 @@ export class TurnCoordinator {
     const tts = this.deps.tts;
     if (!tts || active.voiceSentCount > 0 || this.shuttingDown || this.suppressDrainSessions.has(session.id)) return;
     const settings = tts.getVoiceSettings();
-    if (!settings.enabled || !settings.configured || (session.voice_mode ?? settings.defaultMode) !== 'always') return;
+    const mode = session.voice_mode ?? settings.defaultMode;
+    if (!settings.enabled || !settings.configured ||
+        !(mode === 'always' || (mode === 'auto' && settings.autoReplyInboundVoice && active.preferVoiceReply))) return;
     const notifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
     void tts.synthesizeMessage(session.id, message.id).then(async ({ attachment }) => {
       await this.enqueueVoice({ sessionId: session.id, messageId: message.id, attachment, sourceChannel: active.sourceChannel,
         replyTarget: active.replyTarget, notifyBindingKey });
-    }).catch(() => { /* TTS failure does not affect the already finalized text reply. */ });
+    }).catch((error: unknown) => {
+      // The text is already delivered independently. Don't send IM errors or provider details.
+      if (error instanceof TtsError && error.code !== 'cancelled') {
+        console.warn(`[ngpa] Auto voice skipped for ${message.id}: ${error.code}`);
+      }
+    });
   }
 
   getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
@@ -417,6 +430,9 @@ export class TurnCoordinator {
       throw new Error(`Session not found: ${input.sessionId}`);
     }
 
+    const replyTarget: StoredReplyTarget | undefined = input.replyTarget && {
+      ...input.replyTarget, ...(input.preferVoiceReply ? { preferVoiceReply: true } : {}),
+    };
     const row = this.deps.store.insertMessage({
       sessionId: input.sessionId,
       role: 'user',
@@ -429,7 +445,7 @@ export class TurnCoordinator {
           : input.sourceChatId,
       sourceMessageId: input.sourceMessageId,
       senderName: input.senderName,
-      replyTarget: input.replyTarget,
+      replyTarget,
       content: input.content,
       attachments: input.attachments,
     });
@@ -484,6 +500,7 @@ export class TurnCoordinator {
                 status: 'steered',
               }) ?? row;
             active.userMessages.push(updatedRow);
+            active.preferVoiceReply ||= input.preferVoiceReply === true;
             active.steeredPrompts.push({
               seq: updatedRow.seq,
               messageId: updatedRow.id,
@@ -736,7 +753,12 @@ export class TurnCoordinator {
     opts?: { notifyBindingKey?: string },
   ): void {
     const primaryMsg = userRows[0]!;
-    const replyTarget = parseStoredReplyTarget(primaryMsg.reply_target_json);
+    let replyTarget: OutboundTarget | undefined;
+    const storedTarget = parseStoredReplyTarget(primaryMsg.reply_target_json);
+    if (storedTarget) {
+      const { preferVoiceReply: _, ...target } = storedTarget;
+      replyTarget = target;
+    }
     const effectiveNotifyBindingKey =
       opts?.notifyBindingKey ??
       (primaryMsg.source_channel === 'cron'
@@ -794,6 +816,7 @@ export class TurnCoordinator {
       steeredPrompts: [],
       observer: null,
       voiceSentCount: 0,
+      preferVoiceReply: userRows.some((row) => parseStoredReplyTarget(row.reply_target_json)?.preferVoiceReply === true),
       donePromise,
       resolveDone,
     };
@@ -945,6 +968,7 @@ export class TurnCoordinator {
 
   private async executeTurn(active: ActiveTurnState): Promise<void> {
     let slotAcquired = false;
+    let pendingAutoVoice: { session: SessionRow; message: MessageDto } | undefined;
     let finalText = '';
     let finalStatus: 'done' | 'interrupted' | 'error' = 'done';
     let finalError: string | undefined;
@@ -1323,7 +1347,7 @@ export class TurnCoordinator {
           message: assistantDto,
           error: finalError,
         });
-        if (finalStatus === 'done' && finalText.trim()) this.autoRead(active, stillExists, assistantDto);
+        if (finalStatus === 'done' && finalText.trim()) pendingAutoVoice = { session: stillExists, message: assistantDto };
       } else {
         publishAgentsMdIfChanged();
         this.deps.bus.publish({
@@ -1402,6 +1426,8 @@ export class TurnCoordinator {
           // Never allow IM delivery error to break coordinator cleanup.
         }
       }
+
+      if (pendingAutoVoice) this.autoRead(active, pendingAutoVoice.session, pendingAutoVoice.message);
 
       if (active.disposeHandleAfterTurn) {
         await this.disposeWarmHandle(active.sessionId);

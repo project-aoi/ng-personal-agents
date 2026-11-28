@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
+import { MAX_OUTBOUND_FILE_BYTES } from './media.js';
 import type { ChannelId, OutboxRecordDto } from '../../shared/protocol.js';
 import type {
   IMChannelAdapter,
   OutboundTarget,
   OutboxPayload,
   OutboxStoreLike,
+  VoiceOutboxPayload,
 } from './types.js';
 
 export const DEFAULT_OUTBOX_RETRY_DELAYS_MS = [
@@ -36,11 +38,15 @@ export function isPermanentDeliveryError(err: unknown): boolean {
     permanent?: boolean;
     status?: number;
     error_code?: number;
-    response?: { status?: number };
+    code?: number;
+    response?: { status?: number; data?: { code?: number } };
   } | null;
 
-  if (candidate && candidate.permanent === true) return true;
+  if (candidate?.permanent === true || candidate?.code === 234006 ||
+      candidate?.response?.data?.code === 234006) return true;
 
+  const msg = errorMessage(err);
+  if (/VOICE_MESSAGES_FORBIDDEN|\b234006\b|does not support (file|image|voice)/i.test(msg)) return true;
   const status =
     candidate?.response?.status ?? candidate?.status ?? candidate?.error_code;
   if (typeof status === 'number') {
@@ -48,8 +54,7 @@ export function isPermanentDeliveryError(err: unknown): boolean {
     if (status >= 400 && status < 500) return true;
   }
 
-  const msg = errorMessage(err);
-  return /invalid (chat|user|channel|token|context_token)|missing.*context_token|not authorized|permission denied|forbidden|chat not found|bot was blocked|kicked|unsupported channel|does not support (file|image)|file not found|enoent|proactive quota|session expired/i.test(
+  return /invalid (chat|user|channel|token|context_token)|missing.*context_token|not authorized|permission denied|forbidden|chat not found|bot was blocked|kicked|unsupported channel|file not found|enoent|proactive quota|session expired/i.test(
     msg,
   );
 }
@@ -57,6 +62,7 @@ export function isPermanentDeliveryError(err: unknown): boolean {
 export interface OutboxWorkerOptions {
   store: OutboxStoreLike;
   getAdapter: (channel: ChannelId) => IMChannelAdapter | undefined;
+  prepareVoice?: (channel: ChannelId, filePath: string) => Promise<readonly Buffer[]>;
   onCountsChanged?: (counts: { pending: number; failed: number }) => void;
   onDelivered?: (
     record: OutboxRecordDto & { payload: OutboxPayload },
@@ -87,6 +93,7 @@ export class OutboxWorker {
     pending: number;
     failed: number;
   }) => void;
+  private readonly prepareVoice?: OutboxWorkerOptions['prepareVoice'];
   private readonly onDelivered?: OutboxWorkerOptions['onDelivered'];
   private readonly onPermanentFailure?: OutboxWorkerOptions['onPermanentFailure'];
   private readonly retryDelaysMs: readonly number[];
@@ -104,6 +111,7 @@ export class OutboxWorker {
   constructor(opts: OutboxWorkerOptions) {
     this.store = opts.store;
     this.getAdapter = opts.getAdapter;
+    this.prepareVoice = opts.prepareVoice;
     this.onCountsChanged = opts.onCountsChanged;
     this.onDelivered = opts.onDelivered;
     this.onPermanentFailure = opts.onPermanentFailure;
@@ -214,6 +222,16 @@ export class OutboxWorker {
       idempotencyKey: payload.target.idempotencyKey ?? record.id,
     };
 
+    if (payload.kind === 'voice') {
+      if (await this.deliverVoice(adapter, target, payload)) return undefined;
+      const summary = [payload.caption?.trim(), payload.transcript?.trim()]
+        .filter((part, index, parts) => part && parts.indexOf(part) === index).join('\n');
+      const text = `🎙️ ${summary || '语音消息（音频无法发送）'}`.slice(0, adapter.capabilities.maxTextLength);
+      // If text has a transient error, resume here instead of retrying failed uploads.
+      record.payload = { target, kind: 'text', text };
+      return adapter.sendText(target, text);
+    }
+
     if (payload.kind === 'text') {
       return adapter.sendText(target, payload.text ?? '', payload.card);
     }
@@ -274,9 +292,34 @@ export class OutboxWorker {
     throw err;
   }
 
+  private async deliverVoice(adapter: IMChannelAdapter, target: OutboundTarget, payload: VoiceOutboxPayload): Promise<boolean> {
+    if (!(adapter.capabilities.voice && adapter.sendVoice) && !(adapter.capabilities.files && adapter.sendFile)) return false;
+    const path = payload.filePath;
+    try {
+      const stat = await fs.stat(path);
+      if (!stat.isFile() || stat.size > MAX_OUTBOUND_FILE_BYTES || (await fs.realpath(path)) !== path) return false;
+    } catch { return false; }
+
+    if (adapter.capabilities.voice && adapter.sendVoice && this.prepareVoice) {
+      try {
+        const media = await this.prepareVoice(adapter.id, path);
+        await adapter.sendVoice(target, payload, media);
+        return true;
+      } catch { /* fall through to the original MP3, not the channel derivative */ }
+    }
+    if (adapter.capabilities.files && adapter.sendFile) {
+      try {
+        await adapter.sendFile(target, path, payload.fileName);
+        return true;
+      } catch { /* the transcript still carries the content */ }
+    }
+    return false;
+  }
+
   private async processRecord(
     record: OutboxRecordDto & { payload: OutboxPayload },
   ): Promise<void> {
+    const originalPayload = record.payload;
     try {
       const externalId = await this.deliver(record);
       this.store.markSent(record.id, externalId);
@@ -295,7 +338,8 @@ export class OutboxWorker {
 
       const delayIdx = Math.min(nextAttempts - 1, this.retryDelaysMs.length - 1);
       const delayMs = this.retryDelaysMs[delayIdx] ?? 1_000;
-      this.store.markRetry(record.id, this.nowFn() + delayMs, msg);
+      this.store.markRetry(record.id, this.nowFn() + delayMs, msg,
+        record.payload !== originalPayload ? record.payload : undefined);
     }
   }
 }

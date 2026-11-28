@@ -25,6 +25,7 @@ async function startAdapter(
       sendPhoto: vi.fn(async () => ({})),
       sendAnimation: vi.fn(async () => ({})),
       sendDocument: vi.fn(async () => ({})),
+      sendVoice: vi.fn(async () => ({})),
       sendChatAction: vi.fn(async () => ({})),
     },
     on(filter, handler) {

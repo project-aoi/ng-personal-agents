@@ -180,7 +180,7 @@ export function mapMessageRow(row: MessageRow): MessageDto {
 function mapOutboxRow(row: OutboxRow): OutboxRecordDto {
   const payload = safeParseJson<OutboxPayload | null>(row.payload_json, null);
   const preview =
-    payload?.text?.slice(0, 120) ??
+    (payload?.kind === 'voice' ? payload.transcript : payload?.text)?.slice(0, 120) ??
     payload?.caption?.slice(0, 120) ??
     payload?.fileName ??
     payload?.kind;
@@ -319,15 +319,16 @@ export class OutboxStore implements OutboxStoreLike {
       .run(externalId ?? null, now, id);
   }
 
-  markRetry(id: string, nextAttemptAt: number, error: string): void {
+  markRetry(id: string, nextAttemptAt: number, error: string, payload?: OutboxPayload): void {
     const now = Date.now();
     this.store.db
       .prepare(
         `UPDATE im_outbox
-         SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?
+         SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?,
+             payload_json = COALESCE(?, payload_json)
          WHERE id = ?`,
       )
-      .run(nextAttemptAt, error.slice(0, 1000), now, id);
+      .run(nextAttemptAt, error.slice(0, 1000), now, payload ? JSON.stringify(payload) : null, id);
   }
 
   markFailed(id: string, error: string): void {

@@ -21,6 +21,7 @@ import type {
   LiveProgressHandle,
   LiveStreamHandle,
   OutboundTarget,
+  OutboundVoiceInput,
   TurnObserver,
   TurnProgressSnapshot,
 } from './types.js';
@@ -88,6 +89,7 @@ const DEFAULT_CAPABILITIES: Record<ChannelId, IMChannelCapabilities> = {
     threads: true,
     images: true,
     files: true,
+    voice: true,
     cards: true,
     liveStream: true,
     liveProgress: true,
@@ -100,6 +102,7 @@ const DEFAULT_CAPABILITIES: Record<ChannelId, IMChannelCapabilities> = {
     threads: false,
     images: true,
     files: true,
+    voice: true,
     cards: false,
     liveStream: true,
     liveProgress: false,
@@ -236,6 +239,7 @@ export function createIMGateway(
   const outboxWorker = new OutboxWorker({
     store: host.outbox,
     getAdapter: (ch) => activeAdapters.get(ch),
+    prepareVoice: host.prepareVoice,
     onCountsChanged: (counts) => {
       host.publishEvent({
         type: 'outbox_updated',
@@ -756,12 +760,15 @@ export function createIMGateway(
       .filter(Boolean);
     const rawText = event.text ?? '';
 
+    // Telegram scopes dedup IDs by chat; its Bot API expects just the numeric message ID.
+    const originMessageId = event.channel === 'telegram'
+      ? event.externalMessageId?.split(':')[0] : event.externalMessageId;
     const quickReplyTarget: OutboundTarget = {
       channel: event.channel,
       chatId: event.chatId,
       replyToMessageId:
         event.channel === 'qq' || event.thread?.threadId
-          ? event.externalMessageId
+          ? originMessageId
           : undefined,
       replyAnchorReceivedAtMs: event.timestampMs,
       threadId: event.thread?.threadId,
@@ -881,7 +888,8 @@ export function createIMGateway(
       event.chatType === 'group' &&
       botMentioned &&
       !cleanedText &&
-      !event.media?.length
+      !event.media?.length &&
+      !event.hasInboundVoice
     ) {
       await sendDirectOrOutbox(
         quickReplyTarget,
@@ -961,7 +969,9 @@ export function createIMGateway(
       }
     }
 
+    const preferVoiceReply = Boolean(event.hasInboundVoice || event.media?.some((item) => item.kind === 'audio'));
     const contentParts = [...mediaNotes];
+    if (preferVoiceReply && !cleanedText && !mediaNotes.length) contentParts.push('[语音消息]');
     if (cleanedText) contentParts.push(cleanedText);
     const finalContent = contentParts.join('\n').trim();
     if (!finalContent && savedAttachments.length === 0) return;
@@ -975,8 +985,8 @@ export function createIMGateway(
       channel: event.channel,
       chatId: event.chatId,
       replyToMessageId:
-        event.channel === 'qq' || replyInThread
-          ? event.externalMessageId
+        event.channel === 'qq' || replyInThread || (event.channel === 'telegram' && event.thread?.threadId)
+          ? originMessageId
           : undefined,
       replyAnchorReceivedAtMs: event.timestampMs,
       threadId: event.thread?.threadId,
@@ -992,6 +1002,7 @@ export function createIMGateway(
       senderName: event.senderName,
       attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
       replyTarget,
+      preferVoiceReply,
     });
   }
 
@@ -1119,6 +1130,13 @@ export function createIMGateway(
       typingActive: false,
     }));
 
+    function ensureStream(set: TargetHandleSet): void {
+      const adapter = set.adapter;
+      if (set.stream || !adapter?.isConnected() || !adapter.capabilities.liveStream || !adapter.startStream) return;
+      try { set.stream = adapter.startStream(set.target); }
+      catch { /* fall back to outbox on completion */ }
+    }
+
     // Track multi-segment spacing across `text -> tool -> text` boundaries
     let lastRawCumulative = '';
     let displayMarkdown = '';
@@ -1196,13 +1214,6 @@ export function createIMGateway(
             }
           }
 
-          if (adapter.capabilities.liveStream && adapter.startStream) {
-            try {
-              set.stream = adapter.startStream(set.target);
-            } catch {
-              // Fall back to outbox on complete
-            }
-          }
         }
       },
 
@@ -1220,7 +1231,11 @@ export function createIMGateway(
 
       onText(cumulativeMarkdown: string): void {
         if (finished) return;
-        if (!cumulativeMarkdown) return;
+        if (!cumulativeMarkdown.trim()) return;
+
+        if (!lastRawCumulative) {
+          for (const set of sets) ensureStream(set);
+        }
 
         if (
           hadToolSinceLastText &&
@@ -1319,6 +1334,7 @@ export function createIMGateway(
             }
 
             if (effectiveFinalText.trim()) {
+              ensureStream(set);
               const outboundText = result.error
                 ? `${effectiveFinalText}\n\n⚠️ Error: ${result.error}`
                 : effectiveFinalText;
@@ -1345,6 +1361,10 @@ export function createIMGateway(
                   turnOpts.sessionId,
                 );
               }
+            }
+
+            if (!effectiveFinalText.trim() && set.stream) {
+              await set.stream.abort().catch(() => {});
             }
 
             // Enqueue extracted local Markdown images under the same targetKey (FIFO after text!)
@@ -1637,6 +1657,27 @@ export function createIMGateway(
     },
 
     createTurnObserver,
+
+    async enqueueVoice(input: OutboundVoiceInput): Promise<ChannelId[]> {
+      const { audio, path: filePath, name: fileName, mimeType } = input.attachment;
+      if (!audio || mimeType !== 'audio/mpeg' || !host.getSession(input.sessionId)) return [];
+      const channels = new Set<ChannelId>();
+      for (const target of resolveTargetsForTurn(input)) {
+        host.outbox.enqueue({
+          channel: target.channel,
+          targetKey: buildOutboxTargetKey(target),
+          sessionId: input.sessionId,
+          payload: { kind: 'voice', target, filePath, fileName, mimeType,
+            durationMs: audio.durationMs, transcript: audio.transcript, caption: input.caption, waveform: audio.waveform },
+        });
+        channels.add(target.channel);
+      }
+      if (channels.size) {
+        outboxWorker.wake();
+        host.publishEvent({ type: 'outbox_updated', ...host.outbox.counts() });
+      }
+      return [...channels];
+    },
 
     enqueueText(
       target: OutboundTarget,

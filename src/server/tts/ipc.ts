@@ -267,7 +267,7 @@ export class VoiceIpcServer {
       const attachment = this.opts.saveAttachmentBuffer(session.id, 'voice.mp3', mp3, 'audio/mpeg', audio);
       const message = coordinator.publishVoiceMessage(session.id, attachment, caption, currentTurn);
       const destinations = channel === 'webui' ? [] : await coordinator.enqueueVoice({
-        sessionId: session.id, messageId: message.id, attachment,
+        sessionId: session.id, messageId: message.id, attachment, caption,
         sourceChannel: currentTurn?.sourceChannel ?? 'web', replyTarget: currentTurn?.replyTarget,
         notifyBindingKey: currentTurn?.notifyBindingKey,
       });
