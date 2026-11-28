@@ -14,6 +14,53 @@ export const canEncodeMp3 = (tools: AudioToolCapabilities) => tools.ffmpeg && to
 
 const EXTERNAL_FORMATS = 'mp3,ogg,wav,mov,mp4,m4a,flac,aac,amr,matroska,webm,aiff,asf';
 const MAX_EXTERNAL_SECONDS = 600;
+const QQ_PCM_SAMPLE_RATE = 24_000;
+const PCM_FRAME_BYTES = QQ_PCM_SAMPLE_RATE * 2 / 50; // 20 ms per SILK frame
+const QQ_SEGMENT_BYTES = 58 * QQ_PCM_SAMPLE_RATE * 2;
+const SILK_V3 = Buffer.from('#!SILK_V3');
+const TENCENT_SILK_V3 = Buffer.concat([Buffer.from([0x02]), SILK_V3]);
+export const QQ_VOICE_UPLOAD_MAX_BYTES = 5_000_000;
+
+export function hasTencentSilkHeader(data: Buffer): boolean {
+  return data.subarray(0, TENCENT_SILK_V3.length).equals(TENCENT_SILK_V3);
+}
+
+/** Split near a quiet 20 ms frame in the last two seconds, preserving every sample. */
+function splitQQVoicePcm(pcm: Buffer): Buffer[] {
+  const segments: Buffer[] = [];
+  let start = 0;
+  while (pcm.length - start > QQ_SEGMENT_BYTES) {
+    const limit = start + QQ_SEGMENT_BYTES;
+    let split = limit;
+    let quietest = Infinity;
+    for (let end = limit; end > limit - 100 * PCM_FRAME_BYTES; end -= PCM_FRAME_BYTES) {
+      let energy = 0;
+      for (let i = end - PCM_FRAME_BYTES; i < end; i += 2) {
+        const sample = pcm.readInt16LE(i);
+        energy += sample * sample;
+      }
+      if (energy < quietest) {
+        split = end;
+        quietest = energy;
+      }
+    }
+    segments.push(pcm.subarray(start, split));
+    start = split;
+  }
+  segments.push(pcm.subarray(start));
+  return segments;
+}
+
+export async function encodeSilkV3(pcm24kMono: Buffer): Promise<Buffer> {
+  const { encode } = await import('silk-wasm');
+  const { data } = await encode(pcm24kMono, QQ_PCM_SAMPLE_RATE);
+  const buffer = Buffer.from(data);
+  if (hasTencentSilkHeader(buffer)) return buffer;
+  if (buffer.subarray(0, SILK_V3.length).equals(SILK_V3)) {
+    return Buffer.concat([Buffer.from([0x02]), buffer]);
+  }
+  throw new TtsError('synthesis_failed', '无法生成腾讯兼容的 SILK v3 音频。');
+}
 
 function ffprobeFor(ffmpegPath: string): string {
   return path.dirname(ffmpegPath) === '.' ? 'ffprobe' : path.join(path.dirname(ffmpegPath), 'ffprobe');
@@ -124,6 +171,20 @@ export class AudioTranscoder {
 
   transcodeToMp3(audio: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal; probe?: boolean } = {}) {
     return this.encode([], 'mp3', { ...options, externalAudio: audio });
+  }
+
+  async transcodeMp3ToSilkSegments(mp3: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal } = {}): Promise<Buffer[]> {
+    const pcm = await this.decodeMp3ToPcm24k(mp3, options);
+    const output: Buffer[] = [];
+    for (const segment of splitQQVoicePcm(pcm)) {
+      options.signal?.throwIfAborted();
+      const silk = await encodeSilkV3(segment);
+      if (Math.ceil(silk.length / 3) * 4 > QQ_VOICE_UPLOAD_MAX_BYTES) {
+        throw new TtsError('invalid_audio', 'QQ 单条语音的上传数据不能超过 5 MB。');
+      }
+      output.push(silk);
+    }
+    return output;
   }
 
   async decodeMp3ToPcm24k(mp3: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal } = {}): Promise<Buffer> {

@@ -14,7 +14,7 @@ import { GoogleGeminiTtsProvider, parseRetryDelayMs } from '../../src/server/tts
 import { defaultTtsConfig, FLASH_TTS, LITE_TTS } from '../../src/server/tts/presets.js';
 import { sanitizeTextForSpeech, splitSpeechText } from '../../src/server/tts/sanitize.js';
 import { readTtsConfig, TtsService } from '../../src/server/tts/service.js';
-import { AudioTranscoder } from '../../src/server/tts/transcoder.js';
+import { AudioTranscoder, encodeSilkV3 } from '../../src/server/tts/transcoder.js';
 import { TtsError, type TtsProvider } from '../../src/server/tts/types.js';
 import { analyzePcm24k, extractRiffPcm, opusDurationMs } from '../../src/server/tts/waveform.js';
 
@@ -281,6 +281,33 @@ describe('Audio tools and spoken text', () => {
     const external = await fs.readFile(m4a);
     expect(external.indexOf('moov')).toBeGreaterThan(external.indexOf('mdat'));
     expect(sniffMimeFromBuffer(await tools.transcodeToMp3(external), 'file')).toBe('audio/mpeg');
+  });
+  it('loads real silk-wasm, encodes Tencent SILK and splits a 61 s MP3 into sequential segments under 58 s', async () => {
+    const { encode, getDuration } = await import('silk-wasm');
+    const tencentHeader = Buffer.from('02232153494c4b5f5633', 'hex');
+    const raw = await encode(pcm, 24_000);
+    expect(raw.duration).toBe(1000);
+    expect(Buffer.from(raw.data).subarray(0, 10)).toEqual(tencentHeader);
+    const wrapped = await encodeSilkV3(pcm);
+    expect(wrapped).toEqual(Buffer.from(raw.data));
+    expect(getDuration(wrapped)).toBe(1000);
+
+    const tools = new AudioTranscoder(await tempDir());
+    const longPcm = Buffer.concat(Array.from({ length: 61 }, () => pcm));
+    // Give the encoder a natural split point near, but not at, the hard 58 s bound.
+    longPcm.fill(0, 57 * 48_000, 57.5 * 48_000);
+    const mp3 = await tools.encodePcm24k(longPcm, 'mp3');
+    const segments = await tools.transcodeMp3ToSilkSegments(mp3);
+    expect(segments).toHaveLength(2);
+    for (const part of segments) {
+      expect(part.subarray(0, 10)).toEqual(tencentHeader);
+      expect(part.toString('base64').length).toBeLessThan(5_000_000);
+    }
+    const durations = segments.map((part) => getDuration(part));
+    expect(durations[0]).toBeGreaterThanOrEqual(57_000);
+    expect(durations[0]).toBeLessThanOrEqual(57_500);
+    expect(durations[1]).toBeGreaterThan(3000);
+    expect(Math.abs(durations.reduce((sum, duration) => sum + duration, 0) - 61_000)).toBeLessThanOrEqual(60);
   });
 });
 

@@ -139,7 +139,11 @@ EOF
 ngpa voice send "<上一步返回的 filePath>" --caption "语音小结"
 ```
 
-`generate` 也接受 `--text` 或 `--text-file`。默认草稿 24 小时后清理；需要保留时，用 `--out` 指定工作目录里的新 MP3 文件。`send` 也能发送自行剪辑的 WAV、MP3 等音频，当前呈现在 WebUI。用 `ngpa voice status` 看当前模式，或在 WebUI 和已绑定的 IM 会话中使用 `/voice always` 为没有主动发送语音的回复自动朗读。
+`generate` 也接受 `--text` 或 `--text-file`。默认草稿 24 小时后清理；需要保留时，用 `--out` 指定工作目录里的新 MP3 文件。
+
+`send` 也接受自行剪辑的 WAV、MP3 等音频。WebUI 始终保留 MP3；默认同时投递到当前 IM 来源及开启镜像的绑定。Telegram、飞书发送原生 Opus 语音，QQ 发送 SILK 语音（长音频分成每段最多 58 秒），微信发送原始 MP3 文件卡片。原生语音失败时，会尝试发 MP3 文件或口播摘要。`deliveredTo` 中的 IM 渠道表示已入队，可在 **设置 → 系统** 的 Outbox 查看投递状态；用 `--channel webui` 只发 WebUI。
+
+默认 `auto` 模式下，开启「收到 IM 语音时优先用语音回复」后，IM 语音来信会在文字回复之外收到朗读；`/voice always` 则为所有有正文的回复朗读。本轮已主动 `send` 时不再朗读；`/voice off` 关闭自动朗读。
 
 ### 环境变量
 

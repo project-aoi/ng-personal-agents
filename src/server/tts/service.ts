@@ -180,7 +180,7 @@ export class TtsService {
   }
 
   async prepareChannelVoice(channel: ChannelId, filePath: string): Promise<readonly Buffer[]> {
-    if (channel !== 'telegram' && channel !== 'feishu') throw new Error(`Unsupported voice channel: ${channel}`);
+    if (channel !== 'telegram' && channel !== 'feishu' && channel !== 'qq') throw new Error(`Unsupported voice channel: ${channel}`);
     const mp3 = await fs.readFile(filePath);
     const { ffmpegPath } = this.config();
     const key = `${channel}:${ffmpegPath ?? 'ffmpeg'}:${createHash('sha256').update(mp3).digest('hex')}`;
@@ -188,8 +188,10 @@ export class TtsService {
     if (existing) return existing;
 
     const options = { ffmpegPath, signal: this.shutdown.signal };
-    const render = this.transcoder.transcodeMp3ToOpus(mp3, channel === 'telegram' ? 'telegram-opus' : 'feishu-opus', options)
-      .then((opus) => [opus]);
+    const render = channel === 'qq'
+      ? this.transcoder.transcodeMp3ToSilkSegments(mp3, options)
+      : this.transcoder.transcodeMp3ToOpus(mp3, channel === 'telegram' ? 'telegram-opus' : 'feishu-opus', options)
+        .then((opus) => [opus]);
     // Cache only recent derivatives, including in-flight work from mirrored targets.
     if (this.channelAudio.size >= 8) this.channelAudio.delete(this.channelAudio.keys().next().value!);
     this.channelAudio.set(key, render);

@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { fetchBounded, MAX_INBOUND_MEDIA_BYTES } from '../media.js';
 
+export const WECHAT_ERRCODE_SESSION_EXPIRED = -14;
 export const DEFAULT_WECHAT_CDN_BASE = 'https://novac2c.cdn.weixin.qq.com/c2c';
+
+export function randomWechatUin(): string {
+  const uint32 = crypto.randomBytes(4).readUInt32BE(0);
+  return Buffer.from(String(uint32), 'utf-8').toString('base64');
+}
 
 /** AES-128-ECB encrypt with PKCS7 padding. */
 export function encryptAesEcb(plaintext: Buffer, key: Buffer): Buffer {
@@ -89,6 +94,7 @@ export async function downloadAndDecryptMedia(
 export async function uploadBufferToCdn(params: {
   buf: Buffer;
   uploadParam: string;
+  uploadFullUrl?: string;
   filekey: string;
   cdnBaseUrl?: string;
   aeskey: Buffer;
@@ -96,7 +102,7 @@ export async function uploadBufferToCdn(params: {
 }): Promise<{ downloadParam: string }> {
   const fetchFn = params.fetchImpl ?? fetch;
   const encrypted = encryptAesEcb(params.buf, params.aeskey);
-  const url = buildCdnUploadUrl({
+  const url = params.uploadFullUrl || buildCdnUploadUrl({
     cdnBaseUrl: params.cdnBaseUrl,
     uploadParam: params.uploadParam,
     filekey: params.filekey,
@@ -112,7 +118,8 @@ export async function uploadBufferToCdn(params: {
         signal: AbortSignal.timeout(120_000),
       });
       if (!resp.ok) {
-        throw new Error(`CDN upload failed: HTTP ${resp.status} ${resp.statusText}`);
+        const permanent = resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429;
+        throw Object.assign(new Error(`CDN upload failed: HTTP ${resp.status}`), { permanent });
       }
       const downloadParam = resp.headers.get('x-encrypted-param');
       if (!downloadParam) {
@@ -120,6 +127,7 @@ export async function uploadBufferToCdn(params: {
       }
       return { downloadParam };
     } catch (err) {
+      if ((err as { permanent?: boolean } | null)?.permanent) throw err;
       lastError = err instanceof Error ? err : new Error(String(err));
       if (attempt < 2) {
         await new Promise((resolve) => setTimeout(resolve, 1_000 * (attempt + 1)));
@@ -140,10 +148,10 @@ export async function getUploadUrl(params: {
   filesize: number;
   aeskey: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ uploadParam: string }> {
+}): Promise<{ uploadParam: string; uploadFullUrl?: string }> {
   const fetchFn = params.fetchImpl ?? fetch;
   const url = `${params.baseUrl.replace(/\/+$/, '')}/ilink/bot/getuploadurl`;
-  const xWechatUin = crypto.randomBytes(16).toString('base64');
+  const xWechatUin = randomWechatUin();
   const resp = await fetchFn(url, {
     method: 'POST',
     headers: {
@@ -165,16 +173,16 @@ export async function getUploadUrl(params: {
     }),
     signal: AbortSignal.timeout(15_000),
   });
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
-    throw new Error(`getUploadUrl failed: HTTP ${resp.status} ${text}`);
+  const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (data?.ret === WECHAT_ERRCODE_SESSION_EXPIRED || data?.errcode === WECHAT_ERRCODE_SESSION_EXPIRED) {
+    throw Object.assign(new Error('WeChat session expired (errcode -14)'), { code: WECHAT_ERRCODE_SESSION_EXPIRED, permanent: true });
   }
-  const data = (await resp.json()) as Record<string, unknown>;
-  const uploadParam = typeof data.upload_param === 'string' ? data.upload_param : '';
-  if (!uploadParam) {
-    throw new Error(`getUploadUrl missing upload_param: ${JSON.stringify(data)}`);
-  }
-  return { uploadParam };
+  if (!resp.ok) throw new Error(`WeChat getUploadUrl failed: HTTP ${resp.status}`);
+  const uploadParam = typeof data?.upload_param === 'string' ? data.upload_param : '';
+  const uploadFullUrl = typeof data?.upload_full_url === 'string' && /^https:\/\//i.test(data.upload_full_url)
+    ? data.upload_full_url : undefined;
+  if (!uploadParam && !uploadFullUrl) throw new Error('WeChat getUploadUrl returned no upload URL');
+  return { uploadParam, uploadFullUrl };
 }
 
 export async function uploadMediaFile(params: {
@@ -198,9 +206,9 @@ export async function uploadMediaFile(params: {
   const aeskey = crypto.randomBytes(16);
   const aeskeyHex = aeskey.toString('hex');
   const filesize = aesEcbPaddedSize(rawsize);
-  const filekey = `${Date.now()}_${path.basename(params.filePath)}`;
+  const filekey = crypto.randomBytes(16).toString('hex');
 
-  const { uploadParam } = await getUploadUrl({
+  const { uploadParam, uploadFullUrl } = await getUploadUrl({
     baseUrl: params.baseUrl,
     token: params.token,
     filekey,
@@ -216,6 +224,7 @@ export async function uploadMediaFile(params: {
   const { downloadParam } = await uploadBufferToCdn({
     buf,
     uploadParam,
+    uploadFullUrl,
     filekey,
     cdnBaseUrl: params.cdnBaseUrl,
     aeskey,

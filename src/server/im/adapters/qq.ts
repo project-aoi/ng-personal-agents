@@ -6,7 +6,9 @@ import type {
   InboundEvent,
   InboundMediaItem,
   OutboundTarget,
+  VoiceOutboxPayload,
 } from '../types.js';
+import { hasTencentSilkHeader, QQ_VOICE_UPLOAD_MAX_BYTES } from '../../tts/transcoder.js';
 import { fetchBounded } from '../media.js';
 
 const QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
@@ -172,6 +174,7 @@ export class QQAdapter implements IMChannelAdapter {
     threads: false,
     images: false,
     files: false,
+    voice: true,
     cards: false,
     liveStream: false,
     liveProgress: false,
@@ -314,7 +317,7 @@ export class QQAdapter implements IMChannelAdapter {
 
       // Proactive fallback (omits `msg_id`)
       try {
-        const proactiveSeq = 1 + (crypto.randomBytes(2).readUInt16BE(0) % 60_000);
+        const proactiveSeq = this.proactiveSeq();
         const res = await this.apiRequest<{ id?: string }>('POST', endpoint, {
           content: chunk,
           msg_type: 0,
@@ -327,6 +330,48 @@ export class QQAdapter implements IMChannelAdapter {
     }
 
     return firstMsgId;
+  }
+
+  async sendVoice(target: OutboundTarget, _voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void> {
+    const parsed = parseQQChatId(target.chatId);
+    if (!parsed) throw new Error(`Invalid QQ chat ID: ${target.chatId}`);
+    if (!media.length || media.some((part) => !hasTencentSilkHeader(part) ||
+        Math.ceil(part.length / 3) * 4 > QQ_VOICE_UPLOAD_MAX_BYTES)) {
+      throw new Error('QQ voice requires Tencent SILK v3 and at most 5 MB per upload');
+    }
+
+    const msgId = target.replyToMessageId;
+    const ensurePassiveCapacity = (parts: number) => {
+      if (!msgId) return; // An explicit push without an inbound anchor uses QQ's proactive path.
+      if (!this.canAttemptPassive(msgId, target.replyAnchorReceivedAtMs) ||
+          (this.passiveUsage.get(msgId)?.count ?? 0) + parts > MAX_PASSIVE_REPLIES_PER_MSG_ID) {
+        throw new Error('QQ passive voice reply quota exhausted or expired');
+      }
+    };
+    ensurePassiveCapacity(media.length);
+
+    const endpoint = `/v2/${parsed.type === 'c2c' ? 'users' : 'groups'}/${encodeURIComponent(parsed.openid)}`;
+    for (const part of media) {
+      const { file_info } = await this.apiRequest<{ file_info?: string }>('POST', endpoint + '/files', {
+        file_type: 3, file_data: part.toString('base64'), srv_send_msg: false,
+      });
+      if (!file_info) throw new Error('QQ voice upload returned no file_info');
+      // Upload is asynchronous: recheck the window and shared text/voice budget before sending.
+      ensurePassiveCapacity(1);
+      const seq = msgId ? this.allocatePassiveSeq(msgId) : this.proactiveSeq();
+      try {
+        await this.apiRequest('POST', endpoint + '/messages', {
+          msg_type: 7, media: { file_info }, msg_seq: seq, ...(msgId ? { msg_id: msgId } : {}),
+        });
+      } catch (error) {
+        if (msgId && isPassiveExpiredOrLimitError(error)) this.markPassiveExhausted(msgId);
+        throw this.maybeClassifyPermanent(error); // Outbox falls back to text, never retries a partial clip.
+      }
+    }
+  }
+
+  private proactiveSeq(): number {
+    return 1 + (crypto.randomBytes(2).readUInt16BE(0) % 60_000);
   }
 
   // ─── Passive Window Tracking ─────────────────────────────────
@@ -756,16 +801,15 @@ export class QQAdapter implements IMChannelAdapter {
         : `https://${rawUrl.replace(/^\/+/, '')}`;
       const contentType =
         typeof att?.content_type === 'string' ? att.content_type : '';
-      const isImage =
-        !contentType || contentType.toLowerCase().startsWith('image/');
-      const fileName =
-        typeof att?.filename === 'string' && att.filename
-          ? att.filename
-          : `qq_${isImage ? 'img' : 'file'}_${msgId.slice(-6)}_${idx}${isImage ? '.jpg' : ''}`;
+      const type = contentType.trim().toLowerCase();
+      const name = typeof att?.filename === 'string' ? att.filename : '';
+      const isAudio = type === 'voice' || type.startsWith('audio/') ||
+        ((!type || type === 'application/octet-stream') && /\.(silk|amr|mp3|wav|ogg|opus|m4a|aac|flac)$/i.test(name));
+      const kind = isAudio ? 'audio' : !type || type === 'image' || type.startsWith('image/') ? 'image' : 'file';
       media.push({
-        kind: isImage ? 'image' : 'file',
-        fileName,
-        mimeType: contentType || undefined,
+        kind,
+        fileName: name || `qq_${kind}_${msgId.slice(-6)}_${idx}${kind === 'image' ? '.jpg' : ''}`,
+        mimeType: type.includes('/') ? contentType : undefined,
         sizeBytes: typeof att?.size === 'number' ? att.size : undefined,
         download: (maxBytes: number) =>
           fetchBounded(url, {

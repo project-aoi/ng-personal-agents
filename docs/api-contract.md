@@ -124,7 +124,7 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
 - `POST /api/tts/test` accepts `{ text, config? }` and returns `TtsTestResultDto` (base64 MP3 and audio metadata). The optional patch is used only for the audition; nothing is added to the session or saved to settings.
 - `GET /api/tts/voices?languageCode=zh-CN` → `{ voices: TtsVoiceDto[] }`; omit the filter to query all languages.
 - `POST /api/sessions/:id/messages/:messageId/tts` reads a finished assistant message and returns `{ message, attachment, cached }`. It appends an audio attachment to the existing message, without creating a turn or sending to IM. Matching audio is reused only within the same session.
-- `message_voice_state` reports `synthesizing`, `ready`, or `error`; new attachments arrive via `message_updated`. `tts_config_updated` carries the new public summary. The Web and IM command `/voice [status|off|auto|always|voice <name>|preset <id>]` updates the bound session. In `always`, the completed text reply is read asynchronously unless the turn sent an audio message explicitly.
+- `message_voice_state` reports `synthesizing`, `ready`, or `error`; new attachments arrive via `message_updated`. `tts_config_updated` carries the new public summary. The Web and IM command `/voice [status|off|auto|always|voice <name>|preset <id>]` updates the bound session. The completed text reply is read asynchronously in `always`, or in `auto` for an inbound IM voice message when `autoReplyInboundVoice` is enabled. A turn that explicitly sent audio is not auto-read. Voice synthesis failure leaves the text reply intact.
 
 ### Daemon-local voice commands
 
@@ -132,5 +132,10 @@ The CLI uses a private `runtime/voice.sock` (mode `0600`). If Unix sockets are u
 
 - `GET /v1/status` and `GET /v1/voices` return public settings/presets and voices. Both accept `sessionId`; voices may also use `languageCode`.
 - `POST /v1/generate` accepts `{ sessionId, text, override?, out? }`. It returns the MP3 path and metadata without creating a message or sending it. Managed drafts are kept for 24 hours; workspace output is not pruned.
-- `POST /v1/send` accepts `{ sessionId, file, caption?, transcript?, channel? }`. It creates an assistant message immediately and returns its IDs, duration, and `deliveredTo`. WebUI delivery is available now; native IM voice delivery requires a gateway implementation. Use the session draft directory, workspace or system temp directory; sends require a recognized audio file up to 25 MiB.
+- `POST /v1/send` accepts `{ sessionId, file, caption?, transcript?, channel? }`. It creates an assistant message immediately and returns its IDs, duration, and `deliveredTo`. `deliveredTo` confirms the WebUI message and lists IM channels queued in the durable Outbox, not remote receipts. By default, IM routing uses the current turn’s origin and enabled mirror bindings; `channel: "webui"` skips IM. Use the session draft directory, workspace or system temp directory; sends require a recognized audio file up to 25 MiB.
 - CLI results are JSON; failures use `{ ok: false, code, error }` and exit status 1. The daemon enforces per-turn generation/send limits and at most 15 CLI write operations per session in five minutes.
+
+### IM delivery
+
+- Telegram and Feishu use native Opus bubbles. QQ uses Tencent SILK v3 with segments of at most 58 seconds and a 5 MB limit on each Base64 upload. When a QQ passive reply budget (five replies per inbound message, 4.5-minute local cutoff) cannot accommodate the clip, delivery falls back to text.
+- WeChat sends the original MP3 as an iLink file card. Other native delivery failures fall back to the original MP3 on channels that accept files, then to a text summary. The WebUI archive remains MP3 regardless of the delivery format.
