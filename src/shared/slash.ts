@@ -19,6 +19,7 @@ export const KNOWN_SLASH_COMMANDS = [
   'mention',
   'pair',
   'agents',
+  'voice',
 ] as const;
 
 export type KnownSlashCommand = (typeof KNOWN_SLASH_COMMANDS)[number];

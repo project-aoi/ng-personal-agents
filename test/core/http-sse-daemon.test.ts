@@ -637,6 +637,42 @@ describe('Voice settings, manual reads and byte-range delivery', () => {
     expect((await api(file)).status).toBe(404);
   });
 
+  it('validates session voice overrides and applies /voice without starting a runner turn', async () => {
+    const cwd = makeTempDir('ngpa-voice-mode-');
+    const daemon = await createDaemon({ dataDir: cwd, defaultCwd: cwd, runnerRegistry: makeMockRegistry(),
+      disableAutoIM: true, skipSignals: true, requireAuthEnv: false, host: '127.0.0.1', port: 0 });
+    daemons.push(daemon);
+    const { url } = await daemon.start();
+    const session = daemon.store.createSession({ title: 'Voice modes', cwd, runner: 'claude' });
+    await daemon.tts.updateConfig({ defaultMode: 'off' });
+    const method = (route: string, verb: string, body: object) => fetch(url + route, {
+      method: verb, body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
+    });
+    const events: string[] = [];
+    const off = daemon.bus.subscribe(({ event }) => {
+      if (event.type === 'session_upsert' && event.session.id === session.id) events.push(event.session.voiceMode ?? 'inherit');
+    });
+    try {
+      const route = '/api/sessions/' + session.id;
+      const patch = (body: object) => method(route, 'PATCH', body);
+      const command = async (content: string) => (await method(route + '/messages', 'POST', { content })).json();
+      expect((await patch({ voiceMode: 'sometimes' })).status).toBe(400);
+      expect((await patch({ voiceOverride: { apiKey: 'not-a-valid-field', voice: 'Puck' } })).status).toBe(400);
+      const updated = await patch({ voiceMode: 'always', voiceOverride: { voice: 'Kore', languageCode: null, seed: 102 } });
+      expect(await updated.json()).toMatchObject({ session: { voiceMode: 'always', voiceOverride: { voice: 'Kore', languageCode: null, seed: 102 } } });
+      expect(await command('/voice status')).toMatchObject({ action: 'command', commandReply: expect.stringContaining('Kore') });
+      expect(await command('/voice auto')).toMatchObject({ action: 'command', commandReply: expect.stringContaining('auto') });
+      expect(await command('/voice preset 04-leda-sunny-smile')).toMatchObject({ action: 'command', commandReply: expect.stringContaining('Leda') });
+      expect(await command('/voice voice Zephyr')).toMatchObject({ action: 'command', commandReply: expect.stringContaining('Zephyr') });
+      const dto = daemon.store.toSessionDto(daemon.store.getSessionRow(session.id)!);
+      expect(dto.voiceOverride).toMatchObject({ voice: 'Zephyr', model: 'gemini-3.8-flash-tts', seed: 202 });
+      expect((await patch({ voiceMode: null, voiceOverride: null })).status).toBe(200);
+      expect(await command('/voice')).toMatchObject({ action: 'command', commandReply: expect.stringContaining('off') });
+      expect(events).toEqual(['always', 'auto', 'auto', 'auto', 'inherit']);
+      expect(daemon.store.listMessages(session.id).messages).toEqual([]);
+    } finally { off(); }
+  });
+
   it('refuses to delete another session through an attachment-directory alias', async () => {
     const dataDir = makeTempDir('ngpa-delete-alias-');
     const daemon = await createDaemon({ dataDir, disableAutoIM: true, runnerRegistry: makeMockRegistry(), skipSignals: true });

@@ -1,4 +1,4 @@
-import type { TtsConfigDto, TtsGoogleConfigDto, TtsModel, TtsVoiceDto } from '../../shared/protocol.js';
+import type { AudioAttachmentMeta, TtsConfigDto, TtsGoogleConfigDto, TtsModel, TtsVoiceDto } from '../../shared/protocol.js';
 
 export type { TtsVoiceMode } from '../../shared/protocol.js';
 
@@ -7,6 +7,11 @@ export type TtsConfigStored = Pick<TtsConfigDto,
   'enabled' | 'provider' | 'defaultMode' | 'autoReplyInboundVoice' | 'maxCharsPerTurn' |
   'segmentTargetChars' | 'maxConcurrentJobs' | 'maxCliGeneratesPerTurn' | 'maxCliSendsPerTurn' | 'ffmpegPath'
 > & { google: TtsGoogleConfig };
+
+export interface VoiceDraftMeta {
+  draftId: string;
+  audio: AudioAttachmentMeta;
+}
 
 export type ChannelAudioProfile = 'mp3' | 'telegram-opus' | 'feishu-opus';
 
@@ -18,7 +23,7 @@ export interface TtsProvider {
 export class TtsError extends Error {
   constructor(
     public readonly code: 'invalid_request' | 'tts_disabled' | 'not_configured' | 'not_found' |
-      'ffmpeg_unavailable' | 'rate_limited' | 'synthesis_failed' | 'cancelled',
+      'ffmpeg_unavailable' | 'invalid_audio' | 'invalid_path' | 'daemon_unreachable' | 'rate_limited' | 'synthesis_failed' | 'cancelled',
     message: string,
   ) {
     super(message);

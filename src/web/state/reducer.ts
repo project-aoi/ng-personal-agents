@@ -636,7 +636,8 @@ export function applyLiveEvent(
             isRunning: !shouldClearActive,
             activeTurnId: shouldClearActive ? undefined : existingSession.activeTurnId,
             lastMessagePreview: event.message
-              ? event.message.content.slice(0, 140)
+              ? event.message.content.slice(0, 140) ||
+                (event.message.attachments.some((attachment) => attachment.audio) ? '🎙 语音消息' : '')
               : existingSession.lastMessagePreview,
             updatedAt: Math.max(
               existingSession.updatedAt,

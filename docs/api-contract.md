@@ -26,7 +26,8 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string, modelProvider?: string, effort?: string, backendVariant?: BackendVariant }`
   - Resp: `{ session: SessionDto }`
 - `PATCH /api/sessions/:id`
-  - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string | null, modelProvider?: string | null, effort?: string | null, backendVariant?: BackendVariant | null, pinned?: boolean, archived?: boolean }`
+  - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string | null, modelProvider?: string | null, effort?: string | null, backendVariant?: BackendVariant | null, pinned?: boolean, archived?: boolean, voiceMode?: TtsVoiceMode | null, voiceOverride?: TtsVoiceOverride | null }`
+  - Voice modes are `off`, `auto`, and `always`. An override replaces the previous voice override; only model, voice, languageCode, style and seed are accepted. Send `null` for either field to inherit from global settings. Changes publish `session_upsert`.
   - Resp: `{ session: SessionDto }`
 - `DELETE /api/sessions/:id`
   - Aborts running turns and synthesis first, then deletes the session attachment directory and DB session. The workspace (`cwd`) is never removed.
@@ -38,7 +39,7 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Resp: `SessionHistoryResponse` (`{ session, messages, hasMore, activeTurn, queuedMessages, synthesizingMessageIds?, eventSeq }`, `messages` ordered ascending by `seq`)
 - `POST /api/sessions/:id/messages`
   - Body: `{ content: string, clientId?: string, attachmentIds?: string[], mode?: 'auto' | 'steer' | 'queue' }`
-  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/agents ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
+  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/agents ...`, `/voice ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
 - `DELETE /api/sessions/:id/messages/:messageId`
   - Cancels a single `status === 'queued'` user message (`status = 'interrupted'`, broadcasts `message_updated`); returns `409` if not `'queued'`, `404` if missing.
   - Resp: `{ ok: true, message: MessageDto }`
@@ -123,4 +124,13 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
 - `POST /api/tts/test` accepts `{ text, config? }` and returns `TtsTestResultDto` (base64 MP3 and audio metadata). The optional patch is used only for the audition; nothing is added to the session or saved to settings.
 - `GET /api/tts/voices?languageCode=zh-CN` → `{ voices: TtsVoiceDto[] }`; omit the filter to query all languages.
 - `POST /api/sessions/:id/messages/:messageId/tts` reads a finished assistant message and returns `{ message, attachment, cached }`. It appends an audio attachment to the existing message, without creating a turn or sending to IM. Matching audio is reused only within the same session.
-- `message_voice_state` reports `synthesizing`, `ready`, or `error`; new attachments arrive via `message_updated`. `tts_config_updated` carries the new public summary. Session voice mode and overrides are stored separately from the global config; changing them from the Web API is reserved for the CLI/automation milestone.
+- `message_voice_state` reports `synthesizing`, `ready`, or `error`; new attachments arrive via `message_updated`. `tts_config_updated` carries the new public summary. The Web and IM command `/voice [status|off|auto|always|voice <name>|preset <id>]` updates the bound session. In `always`, the completed text reply is read asynchronously unless the turn sent an audio message explicitly.
+
+### Daemon-local voice commands
+
+The CLI uses a private `runtime/voice.sock` (mode `0600`). If Unix sockets are unavailable, it uses a random loopback port with a private `runtime/voice.token` locator and bearer token. Neither transport exposes the encrypted configuration or main HTTP routes.
+
+- `GET /v1/status` and `GET /v1/voices` return public settings/presets and voices. Both accept `sessionId`; voices may also use `languageCode`.
+- `POST /v1/generate` accepts `{ sessionId, text, override?, out? }`. It returns the MP3 path and metadata without creating a message or sending it. Managed drafts are kept for 24 hours; workspace output is not pruned.
+- `POST /v1/send` accepts `{ sessionId, file, caption?, transcript?, channel? }`. It creates an assistant message immediately and returns its IDs, duration, and `deliveredTo`. WebUI delivery is available now; native IM voice delivery requires a gateway implementation. Use the session draft directory, workspace or system temp directory; sends require a recognized audio file up to 25 MiB.
+- CLI results are JSON; failures use `{ ok: false, code, error }` and exit status 1. The daemon enforces per-turn generation/send limits and at most 15 CLI write operations per session in five minutes.

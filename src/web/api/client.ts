@@ -216,6 +216,8 @@ export const api = {
       backendVariant?: BackendVariant | null;
       pinned?: boolean;
       archived?: boolean;
+      voiceMode?: SessionDto['voiceMode'] | null;
+      voiceOverride?: SessionDto['voiceOverride'] | null;
     },
   ) =>
     request<{ session: SessionDto }>(`/api/sessions/${encodeURIComponent(id)}`, {

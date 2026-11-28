@@ -166,6 +166,9 @@ export const MessageTurn = memo(function MessageTurn({
     (trimmedContent === trace?.error?.trim() || trimmedContent === `Error: ${trace?.error?.trim()}`);
   const showProse = trimmedContent.length > 0 && !isDuplicateErrorProse;
 
+  const audioOnly = !trimmedContent && message.attachments.some((attachment) => attachment.audio);
+  const attachmentList = <AttachmentsList attachments={message.attachments} onImageClick={onImageClick} playback={playback} />;
+
   return (
     <article className="turn-ai">
       <div className="turn-ai-head">
@@ -206,6 +209,7 @@ export const MessageTurn = memo(function MessageTurn({
         )}
       </div>
 
+      {audioOnly && attachmentList}
       {trace && (
         <TurnTrace
           thinkingText={trace.thinkingText}
@@ -224,7 +228,7 @@ export const MessageTurn = memo(function MessageTurn({
         />
       )}
 
-      <AttachmentsList attachments={message.attachments} onImageClick={onImageClick} playback={playback} />
+      {!audioOnly && attachmentList}
       {displayVoiceState && <VoiceSynthesisState state={displayVoiceState} onRetry={onReadAloud ? readAloud : undefined} />}
 
       {trace?.error && (

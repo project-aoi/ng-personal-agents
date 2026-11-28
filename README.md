@@ -116,6 +116,7 @@ ngpa doctor  [--data-dir <dir>]
 ngpa token   [custom-token] [--data-dir <dir>]
 ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # alias: ngpa schedule
+ngpa voice   <generate|send|status|voices> [options] [--data-dir <dir>]
 ```
 
 | 命令 | 说明 |
@@ -125,6 +126,20 @@ ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # a
 | `ngpa token [custom]` | 生成随机高熵访问令牌（或写入自定义 >=8 位令牌）到加密凭据库，同时使所有旧登录 Cookie 立即失效 |
 | `ngpa pair <code>` | 通过本地 API 批准一条待确认的 IM 配对码 |
 | `ngpa cron ...` | 管理常驻守护进程的持久化定时提醒（支持 `--in 30m`、`--at <ISO>`、`--cron <5-field>`），自动继承当前会话 `$NGPA_SESSION_ID` 与绑定 IM 渠道推送 |
+
+### 先生成音频，再决定是否发送
+
+在 WebUI **设置 → 语音**启用合成并配置 Gemini API Key；宿主机需要 FFmpeg 和 FFprobe。会话内执行命令时会自动继承 `NGPA_SESSION_ID` 和 `NGPA_DATA_DIR`；在会话外执行时可用 `--session`、`--data-dir` 指定。
+
+```bash
+ngpa voice generate <<'EOF'
+这是一段只生成、不发送的口播。满意后再发给用户。
+EOF
+
+ngpa voice send "<上一步返回的 filePath>" --caption "语音小结"
+```
+
+`generate` 也接受 `--text` 或 `--text-file`。默认草稿 24 小时后清理；需要保留时，用 `--out` 指定工作目录里的新 MP3 文件。`send` 也能发送自行剪辑的 WAV、MP3 等音频，当前呈现在 WebUI。用 `ngpa voice status` 看当前模式，或在 WebUI 和已绑定的 IM 会话中使用 `/voice always` 为没有主动发送语音的回复自动朗读。
 
 ### 环境变量
 

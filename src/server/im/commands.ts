@@ -16,6 +16,7 @@ import {
   appendAgentsMdRule,
   EMPTY_AGENTS_MD_HEADER,
 } from '../agents-md/manager.js';
+import { executeVoiceCommand } from '../tts/voice-settings.js';
 import type { CardActionResponse, IMHostServices } from './types.js';
 import {
   buildModelConfigCard,
@@ -109,6 +110,7 @@ export function formatHelpText(): string {
     '  /bind <id-or-title>        Bind this chat to an existing session',
     '  /unbind                    Unbind this chat from its current session',
     '  /mention [on|off]          Toggle group @mention requirement',
+    '  /voice [status|off|auto|always|voice <name>|preset <id>]  Set voice mode or voice',
     '  /agents [show|add|clear]   View or update cross-agent memory & rules (AGENTS.md)',
     '  /pair <code>               Pair an unauthorized chat using an owner code',
   ].join('\n');
@@ -495,6 +497,12 @@ export async function executeImCommand(
 
     case 'pair':
       return { text: '✅ This chat is already paired and authorized.' };
+
+    case 'voice': {
+      const session = ctx.session;
+      if (!session) return { text: '此频道尚未绑定会话。请先发送一条消息或使用 /bind。' };
+      return { text: executeVoiceCommand(cmd.args, session, (patch) => host.updateSession(session.id, patch), host.getVoiceSettings?.()) };
+    }
 
     case 'stop': {
       if (!ctx.session) return { text: 'No session bound to this chat.' };

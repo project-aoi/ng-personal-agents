@@ -12,6 +12,13 @@ export interface AudioToolCapabilities {
 
 export const canEncodeMp3 = (tools: AudioToolCapabilities) => tools.ffmpeg && tools.libmp3lame;
 
+const EXTERNAL_FORMATS = 'mp3,ogg,wav,mov,mp4,m4a,flac,aac,amr,matroska,webm,aiff,asf';
+const MAX_EXTERNAL_SECONDS = 600;
+
+function ffprobeFor(ffmpegPath: string): string {
+  return path.dirname(ffmpegPath) === '.' ? 'ffprobe' : path.join(path.dirname(ffmpegPath), 'ffprobe');
+}
+
 function run(file: string, args: string[], options: { input?: Buffer; signal?: AbortSignal; timeout?: number } = {}): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = execFile(file, args, {
@@ -28,7 +35,7 @@ function run(file: string, args: string[], options: { input?: Buffer; signal?: A
 }
 
 export async function probeAudioTools(ffmpegPath = 'ffmpeg'): Promise<AudioToolCapabilities> {
-  const ffprobePath = path.dirname(ffmpegPath) === '.' ? 'ffprobe' : path.join(path.dirname(ffmpegPath), 'ffprobe');
+  const ffprobePath = ffprobeFor(ffmpegPath);
   const [encoders, ffprobe] = await Promise.all([
     run(ffmpegPath, ['-hide_banner', '-encoders'], { timeout: 5000 }).then((output) => output.toString(), () => null),
     run(ffprobePath, ['-version'], { timeout: 5000 }).then(() => true, () => false),
@@ -61,7 +68,7 @@ export class AudioTranscoder {
   }
 
   private async encode(inputArgs: string[], profile: ChannelAudioProfile, options: {
-    ffmpegPath?: string; signal?: AbortSignal; input?: Buffer; externalAudio?: Buffer;
+    ffmpegPath?: string; signal?: AbortSignal; input?: Buffer; externalAudio?: Buffer; probe?: boolean;
   }): Promise<Buffer> {
     const file = options.ffmpegPath ?? 'ffmpeg';
     const caps = await this.capabilities(file);
@@ -81,16 +88,26 @@ export class AudioTranscoder {
         // Some M4A files put the MOOV metadata at EOF and cannot be decoded from a pipe.
         const input = path.join(scratch, 'input');
         await fs.writeFile(input, options.externalAudio, { signal: options.signal });
-        inputArgs = [
-          '-protocol_whitelist', 'file', '-format_whitelist', 'mp3,ogg,wav,mov,mp4,m4a,flac,aac,amr,matroska,webm,aiff,asf',
-          '-i', input,
-        ];
+        const restrictions = ['-protocol_whitelist', 'file', '-format_whitelist', EXTERNAL_FORMATS];
+        if (options.probe) {
+          if (!caps.ffprobe) throw new TtsError('ffmpeg_unavailable', '导入音频需要与 FFmpeg 配套的 FFprobe。');
+          const info = await run(ffprobeFor(file), ['-v', 'error', ...restrictions, '-select_streams', 'a:0',
+            '-show_entries', 'stream=codec_type:format=duration', '-of', 'json', input], { signal: options.signal, timeout: 10_000 });
+          const parsed = JSON.parse(info.toString()) as { streams?: { codec_type?: string }[]; format?: { duration?: string } };
+          const duration = Number(parsed.format?.duration);
+          if (parsed.streams?.[0]?.codec_type !== 'audio' || duration > MAX_EXTERNAL_SECONDS) {
+            throw new TtsError('invalid_audio', '请选择有效的音频文件，长度不能超过 10 分钟。');
+          }
+        }
+        inputArgs = [...restrictions, '-i', input, '-t', String(MAX_EXTERNAL_SECONDS + 1)];
       }
       const output = path.join(scratch, 'voice.mp3');
       await run(file, [...args, ...inputArgs, ...outputArgs, output], options);
       return await fs.readFile(output, { signal: options.signal });
-    } catch {
+    } catch (error) {
       options.signal?.throwIfAborted();
+      if (error instanceof TtsError) throw error;
+      if (options.probe) throw new TtsError('invalid_audio', '无法读取该音频，请检查文件格式。');
       throw new TtsError('synthesis_failed', 'FFmpeg 无法转码此音频，请检查输入格式与磁盘空间。');
     } finally {
       if (scratch) await fs.rm(scratch, { recursive: true, force: true });
@@ -101,8 +118,17 @@ export class AudioTranscoder {
     return this.encode(['-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0'], profile, { ...options, input: pcm });
   }
 
-  /** For M2's local-audio path after its containment and size checks. */
-  transcodeToMp3(audio: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal } = {}) {
+  transcodeToMp3(audio: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal; probe?: boolean } = {}) {
     return this.encode([], 'mp3', { ...options, externalAudio: audio });
   }
+
+  async decodeMp3ToPcm24k(mp3: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal } = {}): Promise<Buffer> {
+    const pcm = await run(options.ffmpegPath ?? 'ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-f', 'mp3', '-i', 'pipe:0', '-f', 's16le', '-ar', '24000', '-ac', '1', 'pipe:1'], { ...options, input: mp3 });
+    if (!pcm.length || pcm.length > MAX_EXTERNAL_SECONDS * 48_000) {
+      throw new TtsError('invalid_audio', '请选择有效的音频文件，长度不能超过 10 分钟。');
+    }
+    return pcm;
+  }
+
 }

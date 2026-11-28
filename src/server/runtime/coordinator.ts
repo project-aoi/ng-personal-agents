@@ -22,6 +22,7 @@ import { mapMessageRow } from '../db/store.js';
 import type { EventBus } from '../events/bus.js';
 import type {
   IMGatewayLike,
+  OutboundVoiceInput,
   OutboundTarget,
   TurnObserver,
   TurnProgressSnapshot,
@@ -35,6 +36,8 @@ import type {
   TurnResult,
 } from '../runners/types.js';
 import type { TranscriptManager } from '../transcripts/manager.js';
+import { buildMidSessionVoiceNotice, buildStaticVoicePromptHint } from '../tts/prompt.js';
+import type { TtsService } from '../tts/service.js';
 import {
   buildMidSessionSchedulingNotice,
   buildStaticSchedulingPromptHint,
@@ -100,6 +103,8 @@ interface ActiveTurnState {
   userMessages: MessageRow[];
   steeredPrompts: SteeredPromptEntry[];
   observer: TurnObserver | null;
+  voiceSentCount: number;
+  lastVoiceMessageId?: string;
   donePromise: Promise<void>;
   resolveDone: () => void;
 }
@@ -224,12 +229,23 @@ class DynamicSemaphore {
   }
 }
 
+export interface ActiveTurnDeliveryContext {
+  turnId: string;
+  signal: AbortSignal;
+  acceptingVoice: boolean;
+  voiceSentCount: number;
+  sourceChannel: MessageSource;
+  replyTarget?: OutboundTarget;
+  notifyBindingKey?: string;
+}
+
 export interface TurnCoordinatorDeps {
   config: DaemonConfig;
   store: AppStore;
   bus: EventBus;
   transcripts: TranscriptManager;
   agentsMd?: AgentsMdManager;
+  tts?: TtsService;
   runnerRegistry: RunnerRegistryLike;
   getIMGateway: () => IMGatewayLike | null;
   getPreferences: () => SystemPreferencesDto;
@@ -262,6 +278,78 @@ export class TurnCoordinator {
 
   getActiveTurnId(sessionId: string): string | undefined {
     return this.activeTurns.get(sessionId)?.turnId;
+  }
+
+  getActiveTurnDeliveryContext(sessionId: string): ActiveTurnDeliveryContext | undefined {
+    const active = this.activeTurns.get(sessionId);
+    if (!active) return;
+    return {
+      turnId: active.turnId,
+      signal: active.abortController.signal,
+      acceptingVoice: !active.finishing && !active.abortController.signal.aborted && !this.shuttingDown,
+      voiceSentCount: active.voiceSentCount,
+      sourceChannel: active.sourceChannel,
+      replyTarget: active.replyTarget,
+      notifyBindingKey: this.resolveTurnNotifyBindingKey(sessionId, active),
+    };
+  }
+
+  recordVoiceSent(sessionId: string, messageId: string, turnId: string): void {
+    const current = this.activeTurns.get(sessionId);
+    if (!current || current.turnId !== turnId) return;
+    current.voiceSentCount++;
+    current.lastVoiceMessageId = messageId;
+  }
+
+  publishVoiceMessage(sessionId: string, attachment: AttachmentMeta, caption: string | undefined, turn?: ActiveTurnDeliveryContext): MessageDto {
+    const message = mapMessageRow(this.deps.store.insertMessage({
+      sessionId, turnId: turn?.turnId, role: 'assistant', status: 'done',
+      sourceChannel: turn?.sourceChannel ?? 'web', content: caption ?? '', attachments: [attachment],
+    }));
+    if (turn) this.recordVoiceSent(sessionId, message.id, turn.turnId);
+    if (!caption) this.deps.store.recordTurnCompletionMeta(sessionId, { lastMessagePreview: '🎙 语音消息' });
+    this.deps.bus.publish({ type: 'message_created', sessionId, message });
+    if (!turn) {
+      try { this.deps.transcripts.flushSessionMessages(sessionId); }
+      catch (error) { console.warn('[ngpa] Could not archive voice message:', error); }
+    }
+    this.emitSessionUpsert(sessionId);
+    return message;
+  }
+
+  hasVoiceDelivery(): boolean {
+    return Boolean(this.deps.getIMGateway()?.enqueueVoice);
+  }
+
+  async enqueueVoice(input: OutboundVoiceInput) {
+    try {
+      return await this.deps.getIMGateway()?.enqueueVoice?.(input) ?? [];
+    } catch {
+      // The canonical WebUI message has already been delivered; report only queued destinations.
+      return [];
+    }
+  }
+
+  private finalizeAssistant(active: ActiveTurnState, text: string, status: MessageRow['status'], trace: TurnTrace): MessageRow {
+    const voice = active.voiceSentCount > 0 && !text.trim() && active.lastVoiceMessageId
+      ? this.deps.store.updateMessage(active.lastVoiceMessageId, { trace }) : null;
+    if (voice) return voice;
+    return this.deps.store.insertMessage({
+      sessionId: active.sessionId, turnId: active.turnId, role: 'assistant', status,
+      sourceChannel: active.sourceChannel, content: text || (trace.error ? `Error: ${trace.error}` : ''), trace,
+    });
+  }
+
+  private autoRead(active: ActiveTurnState, session: SessionRow, message: MessageDto): void {
+    const tts = this.deps.tts;
+    if (!tts || active.voiceSentCount > 0 || this.shuttingDown || this.suppressDrainSessions.has(session.id)) return;
+    const settings = tts.getVoiceSettings();
+    if (!settings.enabled || !settings.configured || (session.voice_mode ?? settings.defaultMode) !== 'always') return;
+    const notifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
+    void tts.synthesizeMessage(session.id, message.id).then(async ({ attachment }) => {
+      await this.enqueueVoice({ sessionId: session.id, messageId: message.id, attachment, sourceChannel: active.sourceChannel,
+        replyTarget: active.replyTarget, notifyBindingKey });
+    }).catch(() => { /* TTS failure does not affect the already finalized text reply. */ });
   }
 
   getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
@@ -584,6 +672,7 @@ export class TurnCoordinator {
           new Promise<void>((resolve) => setTimeout(resolve, 5000)),
         ]);
       }
+      await this.deps.tts?.abortSession(sessionId);
       await this.disposeWarmHandle(sessionId);
     } finally {
       if (!opts?.forDelete) {
@@ -704,6 +793,7 @@ export class TurnCoordinator {
       userMessages: [...userRows],
       steeredPrompts: [],
       observer: null,
+      voiceSentCount: 0,
       donePromise,
       resolveDone,
     };
@@ -984,11 +1074,16 @@ export class TurnCoordinator {
       const schedulingHint = buildStaticSchedulingPromptHint(this.deps.config.cliPath);
       preTurnGlobalAgentsHash = agentsSection.globalHash;
       active.agentsMdHash = agentsSection.effectiveHash;
-      active.systemHintHash = schedulingHint.hash;
+      const voiceSettings = this.deps.tts?.getVoiceSettings();
+      const voiceEnabled = Boolean(voiceSettings?.enabled && voiceSettings.configured);
+      const voiceHint = buildStaticVoicePromptHint(this.deps.config.cliPath);
+      const voiceHash = crypto.createHash('sha256').update(schedulingHint.hash + '\n' + voiceHint).digest('hex');
+      active.systemHintHash = voiceEnabled ? voiceHash : schedulingHint.hash;
 
       const combinedSystemPrompt = [
         this.deps.transcripts.getStaticSystemPromptHint(),
         schedulingHint.text,
+        voiceEnabled ? voiceHint : '',
         agentsSection.text,
       ]
         .filter(Boolean)
@@ -1010,10 +1105,14 @@ export class TurnCoordinator {
       if (
         runnerEntry?.sessionId &&
         runnerEntry.agentsMdHash &&
-        runnerEntry.systemHintHash !== schedulingHint.hash
+        runnerEntry.systemHintHash !== schedulingHint.hash &&
+        runnerEntry.systemHintHash !== voiceHash
       ) {
         schedulingUpdatePrefix = buildMidSessionSchedulingNotice(this.deps.config.cliPath);
       }
+
+      const voiceUpdatePrefix = voiceEnabled && runnerEntry?.sessionId && runnerEntry.systemHintHash !== voiceHash
+        ? buildMidSessionVoiceNotice(this.deps.config.cliPath) : '';
 
       const turnNotifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
       const turnEnv: Record<string, string> = {
@@ -1035,6 +1134,7 @@ export class TurnCoordinator {
         if (bridgePrefix) promptParts.push(bridgePrefix);
         if (attempt === 0 && agentsUpdatePrefix) promptParts.push(agentsUpdatePrefix);
         if (attempt === 0 && schedulingUpdatePrefix) promptParts.push(schedulingUpdatePrefix);
+        if (attempt === 0 && voiceUpdatePrefix) promptParts.push(voiceUpdatePrefix);
         if (basePromptText) promptParts.push(basePromptText);
         if (attempt > 0 && active.steeredPrompts.length > 0) {
           for (const sp of active.steeredPrompts) {
@@ -1169,15 +1269,7 @@ export class TurnCoordinator {
           error: finalError,
         };
 
-        const assistantRow = this.deps.store.insertMessage({
-          sessionId: active.sessionId,
-          turnId: active.turnId,
-          role: 'assistant',
-          status: finalStatus,
-          sourceChannel: active.sourceChannel,
-          content: finalText || (finalError ? `Error: ${finalError}` : ''),
-          trace,
-        });
+        const assistantRow = this.finalizeAssistant(active, finalText, finalStatus, trace);
         const assistantDto = mapMessageRow(assistantRow);
 
         // Save native provider session + latest message seq + agentsMdHash for cross-runner bridge & rule sync.
@@ -1205,7 +1297,7 @@ export class TurnCoordinator {
           if (resultingProviderId) {
             this.deps.store.setRunnerSession(active.sessionId, active.runner, {
               sessionId: resultingProviderId,
-              lastMsgSeq: assistantRow.seq,
+              lastMsgSeq: Math.max(assistantRow.seq, ...active.userMessages.map((msg) => msg.seq)),
               agentsMdHash: active.agentsMdHash,
               systemHintHash: active.systemHintHash,
             });
@@ -1214,7 +1306,7 @@ export class TurnCoordinator {
 
         this.deps.store.recordTurnCompletionMeta(active.sessionId, {
           incrementTurn: true,
-          lastMessagePreview: finalText || finalError || undefined,
+          lastMessagePreview: finalText.trim() || finalError || (active.voiceSentCount ? assistantDto.content || '🎙 语音消息' : undefined),
         });
 
         // Append newly finalized turns (user + steered + assistant) to Markdown transcript.
@@ -1231,6 +1323,7 @@ export class TurnCoordinator {
           message: assistantDto,
           error: finalError,
         });
+        if (finalStatus === 'done' && finalText.trim()) this.autoRead(active, stillExists, assistantDto);
       } else {
         publishAgentsMdIfChanged();
         this.deps.bus.publish({
@@ -1266,23 +1359,15 @@ export class TurnCoordinator {
             }
           }
         }
-        const assistantRow = this.deps.store.insertMessage({
-          sessionId: active.sessionId,
-          turnId: active.turnId,
-          role: 'assistant',
-          status: finalStatus,
-          sourceChannel: active.sourceChannel,
-          content: active.partialText || (finalError ? `Error: ${finalError}` : ''),
-          trace: {
-            runner: active.runner,
-            model: active.model,
-            modelProvider: active.modelProvider,
-            effort: active.effort,
-            thinkingText: active.thinkingText || undefined,
-            tools: active.tools,
-            usage: active.usage,
-            error: finalError,
-          },
+        const assistantRow = this.finalizeAssistant(active, finalText, finalStatus, {
+          runner: active.runner,
+          model: active.model,
+          modelProvider: active.modelProvider,
+          effort: active.effort,
+          thinkingText: active.thinkingText || undefined,
+          tools: active.tools,
+          usage: active.usage,
+          error: finalError,
         });
         this.deps.transcripts.flushSessionMessages(active.sessionId);
         this.deps.bus.publish({

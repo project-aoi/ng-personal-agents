@@ -367,6 +367,8 @@ function createMockHost(rootDir: string) {
         s.modelProvider = patch.modelProvider ?? undefined;
       }
       if (patch.effort !== undefined) s.effort = patch.effort ?? undefined;
+      if (patch.voiceMode !== undefined) s.voiceMode = patch.voiceMode ?? undefined;
+      if (patch.voiceOverride !== undefined) s.voiceOverride = patch.voiceOverride ?? undefined;
       if (patch.backendVariant !== undefined) {
         s.backendVariant = patch.backendVariant ?? undefined;
       }
@@ -655,6 +657,24 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     expect(topicSession.cwd).toBe(parentSess.cwd);
     expect(topicSession.runner).toBe('codex');
     expect(submitted[0]?.replyTarget.replyInThread).toBe(true);
+
+    // /voice is local to the bound topic and does not submit a prompt to the runner.
+    for (const [i, command, reply] of [
+      ['/voice always', 'always'],
+      ['/voice preset 04-leda-sunny-smile', 'Leda'],
+      ['/voice voice Zephyr', 'Zephyr'],
+      ['/voice status', 'Zephyr'],
+    ].map(([command, reply], i) => [i, command, reply] as const)) {
+      await fsAdapter.emit({
+        kind: 'message', channel: 'feishu', chatId: 'oc_team', chatType: 'group',
+        externalMessageId: 'om_voice_' + i, text: '@Happy Claw ' + command,
+        mentions: [{ name: 'Happy Claw', isBot: true }], thread: { threadId: 'omt_topic_1' }, timestampMs: Date.now(),
+      });
+      expect(fsAdapter.sentTexts.at(-1)?.text).toContain(reply);
+    }
+    expect(topicSession).toMatchObject({ voiceMode: 'always', voiceOverride: { voice: 'Zephyr', seed: 202 } });
+    expect(parentSess.voiceMode).toBeUndefined();
+    expect(submitted).toHaveLength(1);
 
     // Space-in-mention `/model` command inside topic returns interactive Feishu card!
     await fsAdapter.emit({

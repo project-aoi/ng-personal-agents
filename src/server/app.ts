@@ -45,6 +45,7 @@ import {
 } from './security.js';
 import type { TranscriptManager } from './transcripts/manager.js';
 import { TtsError, type TtsService } from './tts/index.js';
+import { executeVoiceCommand, parseVoiceMode, parseVoiceOverride } from './tts/voice-settings.js';
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 const SSE_PING_INTERVAL_MS = 20_000;
@@ -72,6 +73,7 @@ export interface AppDeps {
   resolveAttachmentsByIds: (sessionId: string, ids: string[]) => AttachmentMeta[];
   webDistDir?: string;
   tts?: TtsService;
+  onSessionDeleted?(sessionId: string): void;
 }
 
 const VALID_RUNNERS = new Set<string>(RUNNER_IDS);
@@ -103,7 +105,7 @@ const AUDIO_EXTENSIONS: Record<string, string> = {
   '.amr': 'audio/amr', '.awb': 'audio/amr-wb',
 };
 
-function sniffAudioMagic(buf: Buffer, ext: string): string | undefined {
+export function sniffAudioMagic(buf: Buffer, ext: string): string | undefined {
   const ascii = (start: number, end: number) => buf.toString('latin1', start, end);
   if (ascii(0, 3) === 'ID3' ||
       (buf.length >= 4 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0 &&
@@ -294,13 +296,13 @@ export function sanitizeAttachmentFilename(raw: string): string {
 }
 
 export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
-  const saveAttachmentBuffer = async (
+  const saveAttachmentBufferSync = (
     sessionId: string,
     fileName: string,
     data: Buffer,
     mimeTypeHint?: string,
     audio?: AudioAttachmentMeta,
-  ): Promise<AttachmentMeta> => {
+  ): AttachmentMeta => {
     if (data.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Attachment exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes`);
     }
@@ -316,7 +318,12 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
       config.attachmentsDir,
       path.join(config.attachmentsDir, sessionId),
     );
+    const attachmentRoot = assertPathWithin(config.attachmentsDir, config.attachmentsDir);
     const targetPath = assertPathWithin(sessionRoot, path.join(sessionRoot, dateSeg, storedName));
+    if (sessionRoot !== path.join(attachmentRoot, sessionId) ||
+        targetPath !== path.join(sessionRoot, dateSeg, storedName)) {
+      throw new Error('Invalid attachment storage path');
+    }
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.writeFileSync(targetPath, data);
 
@@ -347,7 +354,8 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
     return out;
   };
 
-  return { saveAttachmentBuffer, resolveAttachmentsByIds };
+  const saveAttachmentBuffer = async (...args: Parameters<typeof saveAttachmentBufferSync>) => saveAttachmentBufferSync(...args);
+  return { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds };
 }
 
 export function createHttpApp(deps: AppDeps): Hono {
@@ -667,8 +675,18 @@ export function createHttpApp(deps: AppDeps): Hono {
     const prev = deps.store.getSessionRow(id);
     if (!prev) return c.json({ error: 'Session not found' }, 404);
 
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (deletingAttachments.has(id)) return c.json({ error: 'Session deletion in progress' }, 409);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Invalid session settings' }, 400);
+    if (deletingAttachments.has(id) || !deps.store.getSessionRow(id)) return c.json({ error: 'Session not found' }, 404);
     const patch: Parameters<AppStore['updateSession']>[1] = {};
+    try {
+      if (body.voiceMode !== undefined) patch.voiceMode = parseVoiceMode(body.voiceMode);
+      if (body.voiceOverride !== undefined) patch.voiceOverride = parseVoiceOverride(body.voiceOverride);
+    } catch (error) {
+      if (error instanceof TtsError) return c.json({ error: error.message, code: error.code }, 400);
+      throw error;
+    }
 
     if (typeof body.title === 'string') {
       const trimmed = body.title.trim().slice(0, 120);
@@ -776,6 +794,7 @@ export function createHttpApp(deps: AppDeps): Hono {
         return c.json({ error: 'Unable to safely remove session attachments' }, 409);
       }
       deps.store.deleteSession(id);
+      deps.onSessionDeleted?.(id);
       deps.transcripts.deleteSessionFile(existing);
       deps.transcripts.rebuildIndex();
       deps.bus.publish({ type: 'session_deleted', sessionId: id });
@@ -1764,9 +1783,20 @@ async function executeWebSlashCommand(
           '- `/sessions` — List recent non-archived sessions',
           '- `/model [list|reset|<runner> [model]|<model>|effort:<lvl>|variant:<standard|max>]` — Inspect or switch runner/model',
           '- `/effort <low|medium|high|xhigh|max|ultra|default>` — Switch reasoning effort level',
+          '- `/voice [status|off|auto|always|voice <name>|preset <id>]` — 查看或切换语音模式与音色',
           '- `/agents [show|add <rule>|clear]` — View or update cross-runner carry-on memory & global rules (AGENTS.md)',
         ].join('\n'),
       };
+    }
+    case 'voice': {
+      const commandReply = executeVoiceCommand(cmd.args, deps.store.toSessionDto(session), (patch) => {
+        const updated = deps.store.updateSession(sessionId, patch);
+        if (!updated) return null;
+        const dto = deps.store.toSessionDto(updated, { activeTurnId: deps.coordinator.getActiveTurnId(sessionId) });
+        deps.bus.publish({ type: 'session_upsert', session: dto });
+        return dto;
+      }, deps.tts?.getVoiceSettings());
+      return { action: 'command', commandReply };
     }
     case 'stop': {
       const res = await deps.coordinator.interruptSession(sessionId, {

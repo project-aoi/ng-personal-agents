@@ -72,6 +72,7 @@ export interface MessageRow {
   content: string;
   attachments_json: string;
   trace_json: string | null;
+  transcript_flushed: number;
   created_at: number;
 }
 

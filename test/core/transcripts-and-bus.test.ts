@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SequencedLiveEvent } from '../../src/shared/protocol.js';
+import type { AttachmentMeta, SequencedLiveEvent } from '../../src/shared/protocol.js';
 import { AppStore } from '../../src/server/db/store.js';
 import { EventBus } from '../../src/server/events/bus.js';
 import { TranscriptManager } from '../../src/server/transcripts/manager.js';
@@ -119,6 +119,33 @@ describe('TranscriptManager', () => {
     } finally {
       store.checkpointAndClose();
     }
+  });
+  it('archives a pure voice message and appends a late attachment under its original message ID', () => {
+    const dir = makeTempDir('ngpa-tr-voice-');
+    const store = new AppStore(path.join(dir, 'ngpa.db'));
+    const tm = new TranscriptManager(store, path.join(dir, 'transcripts'));
+    try {
+      const s = store.createSession({ title: 'Voice transcript', cwd: dir, runner: 'claude' });
+      const audio: AttachmentMeta = {
+        id: 'att_pure', name: 'voice.mp3', path: path.join(dir, 'voice.mp3'), url: '/api/attachments/voice.mp3',
+        isImage: false, kind: 'audio', mimeType: 'audio/mpeg', sizeBytes: 8800,
+        audio: { origin: 'tts', durationMs: 7350, waveform: [1, 2], transcript: '晚安。\n明天见。',
+          tts: { provider: 'google-gemini', model: 'gemini-3.8-flash-tts', voice: 'Leda' } },
+      };
+      const voice = store.insertMessage({ sessionId: s.id, role: 'assistant', content: '', sourceChannel: 'web', attachments: [audio] });
+      tm.appendVoiceTranscriptNote(s.id, voice.id, audio); // not yet archived: normal flush owns it
+      const text = store.insertMessage({ sessionId: s.id, role: 'assistant', content: '补充正文', sourceChannel: 'web' });
+      expect(tm.flushSessionMessages(s.id)).toBe(2);
+      const later = { ...audio, id: 'att_later', audio: { ...audio.audio!, transcript: '朗读正文' } };
+      store.appendMessageAttachments(text.id, [later]);
+      tm.appendVoiceTranscriptNote(s.id, text.id, later);
+      const markdown = tm.readDetail(s.id)!.content;
+      expect(markdown).toContain('7.35 s · Leda / gemini-3.8-flash-tts');
+      expect(markdown).toContain(audio.path);
+      expect(markdown.match(/晚安。 明天见。/g)).toHaveLength(1);
+      expect(markdown).toContain('语音附件 · `' + text.id + '`');
+      expect(markdown).toContain('朗读正文');
+    } finally { store.checkpointAndClose(); }
   });
 });
 

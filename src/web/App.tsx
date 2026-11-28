@@ -451,6 +451,7 @@ function AppShell({
             }
             onHydrate={actions.hydrateSession}
             onLoadEarlier={actions.loadEarlierMessages}
+            voiceDefaultMode={state.ttsSummary?.enabled && state.ttsSummary.configured ? state.ttsSummary.defaultMode : undefined}
             onUpdateSession={actions.updateSession}
             onClearSession={actions.clearSession}
             onRefreshRunner={actions.refreshRunner}

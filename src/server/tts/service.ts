@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
-  AttachmentMeta, AudioAttachmentMeta, TtsConfigDto, TtsMessageResultDto, TtsSummaryDto, TtsTestResultDto,
+  AttachmentMeta, AudioAttachmentMeta, TtsConfigDto, TtsMessageResultDto, TtsSummaryDto, TtsTestResultDto, TtsVoiceOverride,
 } from '../../shared/protocol.js';
 import type { SecretStore } from '../config.js';
 import { mapMessageRow, type AppStore } from '../db/store.js';
@@ -126,6 +126,10 @@ function friendlyFailure(error: unknown, signal: AbortSignal): TtsError {
   return error instanceof TtsError ? error : new TtsError('synthesis_failed', '语音合成失败，请重试。');
 }
 
+type VoiceSettings = Pick<TtsConfigStored,
+  'enabled' | 'defaultMode' | 'maxCharsPerTurn' | 'maxCliGeneratesPerTurn' | 'maxCliSendsPerTurn'
+> & { configured: boolean; voice: string; model: TtsConfigStored['google']['model'] };
+
 interface TtsServiceOptions {
   dataDir: string;
   secrets: SecretStore;
@@ -133,6 +137,7 @@ interface TtsServiceOptions {
   bus: EventBus;
   saveAttachmentBuffer(sessionId: string, name: string, data: Buffer, mime: string, audio?: AudioAttachmentMeta): Promise<AttachmentMeta>;
   provider?: TtsProvider;
+  onMessageAttachment?(sessionId: string, messageId: string, attachment: AttachmentMeta): void;
 }
 
 interface MessageJob {
@@ -156,6 +161,7 @@ export class TtsService {
   private readonly shutdown = new AbortController();
   private running = 0;
   private queue: Array<() => void> = [];
+  private readonly sessionOperations = new Map<string, Set<{ controller: AbortController; result: Promise<unknown> }>>();
   private readonly deletingSessions = new Set<string>();
 
   constructor(private readonly opts: TtsServiceOptions) {
@@ -165,6 +171,57 @@ export class TtsService {
   }
 
   private config() { return readTtsConfig(this.opts.secrets); }
+
+  getVoiceSettings(override?: TtsVoiceOverride): VoiceSettings {
+    const { enabled, defaultMode, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn, google } = this.config();
+    return { enabled, defaultMode, maxCharsPerTurn, maxCliGeneratesPerTurn, maxCliSendsPerTurn,
+      configured: Boolean(google.apiKey), voice: override?.voice ?? google.voice, model: override?.model ?? google.model };
+  }
+
+  /** Track draft work through its final storage step so shutdown and deletion can drain it. */
+  runSessionOperation<T>(sessionId: string, callerSignal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.deletingSessions.has(sessionId) || !this.opts.store.getSessionRow(sessionId)) {
+      throw new TtsError('not_found', '找不到会话。');
+    }
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.shutdown.signal, controller.signal, AbortSignal.timeout(TIMEOUT_MS),
+      ...(callerSignal ? [callerSignal] : [])]);
+    let operations = this.sessionOperations.get(sessionId);
+    if (!operations) this.sessionOperations.set(sessionId, operations = new Set());
+    const result = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return run(signal);
+    }).catch((error) => { throw friendlyFailure(error, signal); });
+    const operation = { controller, result };
+    operations.add(operation);
+    return this.track(result.finally(() => {
+      operations.delete(operation);
+      if (!operations.size) this.sessionOperations.delete(sessionId);
+    }));
+  }
+
+  async renderDraft(text: unknown, sessionOverride: TtsVoiceOverride | undefined, override: TtsVoiceOverride | null, signal: AbortSignal) {
+    const config = this.config();
+    if (!config.enabled) throw new TtsError('tts_disabled', '请先在语音合成设置中启用朗读。');
+    this.requireKey(config);
+    config.google = applyConfigPatch(config, { google: { ...sessionOverride, ...override } }).google;
+    return this.render(this.prepare(text, config.maxCharsPerTurn), config, signal);
+  }
+
+  async importAudio(file: Buffer, transcript: string | undefined, signal: AbortSignal) {
+    const { ffmpegPath } = this.config();
+    await this.acquire(signal);
+    try {
+      const options = { ffmpegPath, signal };
+      const mp3 = await this.transcoder.transcodeToMp3(file, { ...options, probe: true });
+      const pcm = await this.transcoder.decodeMp3ToPcm24k(mp3, options);
+      const audio: AudioAttachmentMeta = { ...analyzePcm24k(pcm), transcript, origin: 'upload' };
+      return { mp3, audio };
+    } finally {
+      this.running--;
+      this.drainQueue();
+    }
+  }
 
   private summary(config: TtsConfigStored, ffmpegAvailable: boolean): TtsSummaryDto {
     return {
@@ -377,15 +434,27 @@ export class TtsService {
     if (message.attachments.some((item) => item.id === attachment.id)) return { message, attachment, cached };
     const updated = mapMessageRow(this.opts.store.appendMessageAttachments(messageId, [attachment])!);
     this.opts.bus.publish({ type: 'message_updated', sessionId, message: updated });
+    try { this.opts.onMessageAttachment?.(sessionId, messageId, attachment); }
+    catch (error) { console.warn('[ngpa] Could not archive voice attachment:', error); }
     return { message: updated, attachment, cached };
   }
 
   async beginSessionDelete(sessionId: string): Promise<void> {
     this.deletingSessions.add(sessionId);
+    await this.abortSession(sessionId);
+  }
+
+  async abortSession(sessionId: string): Promise<void> {
+    const reason = new TtsError('cancelled', '会话的语音操作已取消。');
     for (const job of this.attachments.values()) {
-      if (job.sessionId === sessionId) job.controller.abort(new TtsError('cancelled', '会话正在删除。'));
+      if (job.sessionId === sessionId) job.controller.abort(reason);
     }
-    await Promise.allSettled([...this.messages.values()].filter((job) => job.sessionId === sessionId).map((job) => job.result));
+    const operations = [...(this.sessionOperations.get(sessionId) ?? [])];
+    for (const job of operations) job.controller.abort(reason);
+    await Promise.allSettled([
+      ...operations.map((job) => job.result),
+      ...[...this.messages.values()].filter((job) => job.sessionId === sessionId).map((job) => job.result),
+    ]);
   }
 
   finishSessionDelete(sessionId: string) { this.deletingSessions.delete(sessionId); }

@@ -22,6 +22,7 @@ const SLASH_HINTS: readonly SlashCommandHint[] = [
     webPrimary: true,
   },
   { name: 'new', usage: '/new [标题]', description: '新建并切换到一个独立会话', webPrimary: true },
+  { name: 'voice', usage: '/voice [status|off|auto|always|voice <音色>|preset <ID>]', description: '查看或更改会话语音模式与音色', webPrimary: true },
   { name: 'status', usage: '/status', description: '查看当前会话与 Runner 状态', webPrimary: true },
   { name: 'help', usage: '/help', description: '查看所有可用命令', webPrimary: true },
 ];

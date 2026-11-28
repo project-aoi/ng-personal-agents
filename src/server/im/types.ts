@@ -14,6 +14,8 @@ import type {
   RunnerInfoDto,
   SessionDto,
   ToolTraceStep,
+  TtsVoiceMode,
+  TtsVoiceOverride,
   TurnUsage,
 } from '../../shared/protocol.js';
 
@@ -27,6 +29,16 @@ export interface OutboundTarget {
   replyInThread?: boolean;
   idempotencyKey?: string;
   urgentUserIds?: string[];
+}
+
+/** Delivery context is resolved by the daemon at send time, never passed through a runner's environment. */
+export interface OutboundVoiceInput {
+  sessionId: string;
+  messageId: string;
+  attachment: AttachmentMeta;
+  sourceChannel: 'web' | 'cron' | ChannelId;
+  replyTarget?: OutboundTarget;
+  notifyBindingKey?: string;
 }
 
 export interface CardActionResponse {
@@ -201,8 +213,11 @@ export interface IMHostServices {
       modelProvider?: string | null;
       effort?: string | null;
       backendVariant?: BackendVariant | null;
+      voiceMode?: TtsVoiceMode | null;
+      voiceOverride?: TtsVoiceOverride | null;
     },
   ): SessionDto | null;
+  getVoiceSettings?(): { enabled: boolean; configured: boolean; defaultMode: TtsVoiceMode; voice: string };
   clearSessionContext(sessionId: string): Promise<boolean>;
 
   getBinding(bindingKey: string): (LinkedChannelSummary & { sessionId: string }) | null;
@@ -268,6 +283,8 @@ export interface IMGatewayLike {
     replyTarget?: OutboundTarget;
     notifyBindingKey?: string;
   }): TurnObserver | null;
+  /** Return channels successfully queued; native adapters are supplied in the IM voice milestone. */
+  enqueueVoice?(input: OutboundVoiceInput): Promise<ChannelId[]>;
   enqueueText(target: OutboundTarget, text: string, sessionId?: string): OutboxRecordDto;
   flushOutboxNow(): Promise<void>;
 }

@@ -78,6 +78,10 @@ function parseBoolEnv(value: string | undefined): boolean {
   return norm === '1' || norm === 'true' || norm === 'yes';
 }
 
+export function resolveDataDir(override?: string): string {
+  return path.resolve(override ?? process.env.NGPA_DATA_DIR ?? path.join(os.homedir(), '.ng-personal-agents'));
+}
+
 export function resolveConfig(overrides: ConfigOverrides = {}): DaemonConfig {
   const host = (overrides.host ?? process.env.NGPA_HOST ?? '127.0.0.1').trim() || '127.0.0.1';
   const rawPort =
@@ -86,11 +90,7 @@ export function resolveConfig(overrides: ConfigOverrides = {}): DaemonConfig {
       : Number.parseInt(process.env.NGPA_PORT ?? '3090', 10);
   const port = Number.isFinite(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 3090;
 
-  const dataDir = path.resolve(
-    overrides.dataDir ??
-      process.env.NGPA_DATA_DIR ??
-      path.join(os.homedir(), '.ng-personal-agents'),
-  );
+  const dataDir = resolveDataDir(overrides.dataDir);
   const configDir = path.join(dataDir, 'config');
   const defaultCwd = path.resolve(
     overrides.defaultCwd ?? process.env.NGPA_DEFAULT_CWD ?? os.homedir(),
