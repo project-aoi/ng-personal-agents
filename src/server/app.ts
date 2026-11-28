@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
@@ -9,6 +10,7 @@ import {
   CHANNEL_IDS,
   RUNNER_IDS,
   type AttachmentMeta,
+  type AudioAttachmentMeta,
   type BackendVariant,
   type ChannelId,
   type ChannelStatusDto,
@@ -42,6 +44,7 @@ import {
   type AuthManager,
 } from './security.js';
 import type { TranscriptManager } from './transcripts/manager.js';
+import { TtsError, type TtsService } from './tts/index.js';
 
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50MB
 const SSE_PING_INTERVAL_MS = 20_000;
@@ -64,9 +67,11 @@ export interface AppDeps {
     fileName: string,
     data: Buffer,
     mimeTypeHint?: string,
+    audio?: AudioAttachmentMeta,
   ) => Promise<AttachmentMeta>;
   resolveAttachmentsByIds: (sessionId: string, ids: string[]) => AttachmentMeta[];
   webDistDir?: string;
+  tts?: TtsService;
 }
 
 const VALID_RUNNERS = new Set<string>(RUNNER_IDS);
@@ -88,6 +93,56 @@ const INLINE_SAFE_IMAGE_MIMES = new Set([
   'image/bmp',
   'image/avif',
 ]);
+
+export const INLINE_SAFE_AUDIO_MIMES = new Set([
+  'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/mp4', 'audio/flac', 'audio/silk', 'audio/amr', 'audio/amr-wb',
+]);
+const AUDIO_EXTENSIONS: Record<string, string> = {
+  '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg',
+  '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.flac': 'audio/flac', '.silk': 'audio/silk',
+  '.amr': 'audio/amr', '.awb': 'audio/amr-wb',
+};
+
+function sniffAudioMagic(buf: Buffer, ext: string): string | undefined {
+  const ascii = (start: number, end: number) => buf.toString('latin1', start, end);
+  if (ascii(0, 3) === 'ID3' ||
+      (buf.length >= 4 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0 &&
+        (buf[1]! & 0x18) !== 0x08 && (buf[1]! & 0x06) !== 0 &&
+        (buf[2]! & 0xf0) !== 0xf0 && (buf[2]! & 0x0c) !== 0x0c)) return 'audio/mpeg';
+  if (ascii(0, 4) === 'OggS' && buf[4] === 0) return 'audio/ogg';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return 'audio/wav';
+  if (ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12);
+    if (brand === 'M4A ' || brand === 'M4B ' || (ext === '.m4a' && ['isom', 'mp42', 'mp41'].includes(brand))) return 'audio/mp4';
+  }
+  if (ascii(0, 4) === 'fLaC') return 'audio/flac';
+  if (ascii(0, 9) === '#!SILK_V3' || (buf[0] === 2 && ascii(1, 10) === '#!SILK_V3')) return 'audio/silk';
+  if (ascii(0, 9) === '#!AMR-WB\n') return 'audio/amr-wb';
+  if (ascii(0, 6) === '#!AMR\n') return 'audio/amr';
+  return undefined;
+}
+
+/** Supports one byte range, including open and suffix forms. */
+function parseAttachmentRange(value: string, size: number): { start: number; end: number } | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
+  if (!match || (!match[1] && !match[2]) || size === 0) return null;
+  const first = match[1] ? Number(match[1]) : null;
+  const last = match[2] ? Number(match[2]) : null;
+  if (first === null) return last ? { start: Math.max(0, size - last), end: size - 1 } : null;
+  const end = Math.min(last ?? size - 1, size - 1);
+  return first < size && first <= end ? { start: first, end } : null;
+}
+
+function ttsHttpStatus(error: TtsError) {
+  switch (error.code) {
+    case 'invalid_request': return 400;
+    case 'not_found': return 404;
+    case 'rate_limited': return 429;
+    case 'ffmpeg_unavailable': return 503;
+    case 'synthesis_failed': return 502;
+    default: return 409;
+  }
+}
 
 const RASTER_IMAGE_EXTENSIONS = new Set([
   '.png',
@@ -154,6 +209,10 @@ export function sniffMimeFromBuffer(buf: Buffer, fallbackName: string, hint?: st
   }
 
   const ext = path.extname(fallbackName).toLowerCase();
+  const audio = sniffAudioMagic(buf, ext);
+  if (audio) return audio;
+  // Extensions identify uploaded files for display; the serving route requires audio magic for inline.
+  if (AUDIO_EXTENSIONS[ext]) return AUDIO_EXTENSIONS[ext]!;
   // Never trust a spoofed raster image extension when magic bytes failed to match.
   if (RASTER_IMAGE_EXTENSIONS.has(ext)) {
     return 'application/octet-stream';
@@ -240,6 +299,7 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
     fileName: string,
     data: Buffer,
     mimeTypeHint?: string,
+    audio?: AudioAttachmentMeta,
   ): Promise<AttachmentMeta> => {
     if (data.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Attachment exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes`);
@@ -268,6 +328,8 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
       mimeType,
       sizeBytes: data.length,
       isImage,
+      kind: isImage ? 'image' : INLINE_SAFE_AUDIO_MIMES.has(mimeType) ? 'audio' : 'file',
+      ...(audio ? { audio } : {}),
     };
 
     store.setKv(`att:${sessionId}:${id}`, meta);
@@ -290,6 +352,7 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
 
 export function createHttpApp(deps: AppDeps): Hono {
   const app = new Hono();
+  const deletingAttachments = new Set<string>();
   const loginLimiter = new LoginRateLimiter();
   const agentsMd = deps.agentsMd ?? new AgentsMdManager(deps.config.agentsMdPath);
 
@@ -683,11 +746,35 @@ export function createHttpApp(deps: AppDeps): Hono {
     const id = c.req.param('id');
     const existing = deps.store.getSessionRow(id);
     if (!existing) return c.json({ error: 'Session not found' }, 404);
+    if (deletingAttachments.has(id)) return c.json({ error: 'Session deletion already in progress' }, 409);
 
-    // Abort & await any active turn BEFORE deleting DB row to prevent FK/transcript/drain races.
-    // P-SAFE-1: NEVER touch `existing.cwd` on disk!
+    const logical = path.join(deps.config.attachmentsDir, id);
+    const checkAttachmentRoot = (cwd: string) => {
+      const root = assertPathWithin(deps.config.attachmentsDir, logical);
+      const base = assertPathWithin(deps.config.attachmentsDir, deps.config.attachmentsDir);
+      const insideRoot = (candidate: string) => candidate === root || candidate.startsWith(root + path.sep);
+      // Don't follow a session-directory alias to another session, or remove the workspace itself.
+      if (!/^[a-zA-Z0-9_-]+$/.test(id) || root !== path.join(base, id) ||
+          path.resolve(cwd) === logical || path.resolve(cwd).startsWith(logical + path.sep) ||
+          insideRoot(fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd))) {
+        throw new Error('Protected attachment path');
+      }
+    };
+    try { checkAttachmentRoot(existing.cwd); }
+    catch { return c.json({ error: 'Unable to safely remove session attachments' }, 409); }
+
+    deletingAttachments.add(id);
     try {
-      await deps.coordinator.abortAndDisposeSession(id, { forDelete: true });
+      await Promise.all([
+        deps.coordinator.abortAndDisposeSession(id, { forDelete: true }),
+        deps.tts?.beginSessionDelete(id),
+      ]);
+      try {
+        checkAttachmentRoot(deps.store.getSessionRow(id)?.cwd ?? existing.cwd);
+        fs.rmSync(logical, { recursive: true, force: true });
+      } catch {
+        return c.json({ error: 'Unable to safely remove session attachments' }, 409);
+      }
       deps.store.deleteSession(id);
       deps.transcripts.deleteSessionFile(existing);
       deps.transcripts.rebuildIndex();
@@ -695,6 +782,8 @@ export function createHttpApp(deps: AppDeps): Hono {
       return c.json({ ok: true });
     } finally {
       deps.coordinator.finishSessionDelete(id);
+      deps.tts?.finishSessionDelete(id);
+      deletingAttachments.delete(id);
     }
   });
 
@@ -749,6 +838,7 @@ export function createHttpApp(deps: AppDeps): Hono {
       hasMore,
       activeTurn,
       queuedMessages,
+      synthesizingMessageIds: deps.tts?.getSynthesizingMessageIds(id),
       eventSeq,
     };
     return c.json(payload);
@@ -801,6 +891,16 @@ export function createHttpApp(deps: AppDeps): Hono {
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+    }
+  });
+
+  app.post('/api/sessions/:id/messages/:messageId/tts', async (c) => {
+    if (!deps.tts) return c.json({ error: '语音合成不可用' }, 503);
+    try {
+      return c.json(await deps.tts.synthesizeMessage(c.req.param('id'), c.req.param('messageId')));
+    } catch (error) {
+      if (error instanceof TtsError) return c.json({ error: error.message, code: error.code }, ttsHttpStatus(error));
+      throw error;
     }
   });
 
@@ -872,44 +972,68 @@ export function createHttpApp(deps: AppDeps): Hono {
         );
       }
       const buf = Buffer.from(await file.arrayBuffer());
+      if (deletingAttachments.has(id) || !deps.store.getSessionRow(id)) {
+        return c.json({ error: 'Session not found' }, 404);
+      }
       const meta = await deps.saveAttachmentBuffer(id, file.name, buf, file.type);
       saved.push(meta);
     }
     return c.json({ attachments: saved }, 201);
   });
 
-  app.get('/api/attachments/:sessionId/:date/:filename', (c) => {
-    const sessionId = c.req.param('sessionId');
-    const date = c.req.param('date');
-    const filename = c.req.param('filename');
-
+  app.on(['GET', 'HEAD'], '/api/attachments/:sessionId/:date/:filename', (c) => {
+    const { sessionId, date, filename } = c.req.param();
     let resolvedPath: string;
     try {
-      resolvedPath = assertSafeAttachmentServePath(
-        deps.config.attachmentsDir,
-        sessionId,
-        date,
-        filename,
-      );
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'Invalid path' }, 400);
+      resolvedPath = assertSafeAttachmentServePath(deps.config.attachmentsDir, sessionId, date, filename);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : 'Invalid path' }, 400);
     }
 
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-      return c.json({ error: 'Attachment not found' }, 404);
-    }
+    let fd: number | undefined;
+    try {
+      if (!fs.statSync(resolvedPath).isFile()) return c.json({ error: 'Attachment not found' }, 404);
+      fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return c.json({ error: 'Attachment not found' }, 404);
 
-    const buf = fs.readFileSync(resolvedPath);
-    const mimeType = sniffMimeFromBuffer(buf, filename);
-    const headers: Record<string, string> = {
-      'Content-Type': mimeType,
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'private, max-age=31536000, immutable',
-    };
-    if (!INLINE_SAFE_IMAGE_MIMES.has(mimeType)) {
-      headers['Content-Disposition'] = `attachment; filename="${sanitizeAttachmentFilename(filename)}"`;
+      const sample = Buffer.alloc(Math.min(64, stat.size));
+      const prefix = sample.subarray(0, fs.readSync(fd, sample, 0, sample.length, 0));
+      const mimeType = sniffMimeFromBuffer(prefix, filename);
+      const inline = INLINE_SAFE_IMAGE_MIMES.has(mimeType) ||
+        (INLINE_SAFE_AUDIO_MIMES.has(mimeType) && sniffAudioMagic(prefix, path.extname(filename).toLowerCase()) !== undefined);
+      const headers: Record<string, string> = {
+        'Content-Type': mimeType,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Accept-Ranges': 'bytes',
+      };
+      if (!inline || c.req.query('download') === '1') {
+        const name = sanitizeAttachmentFilename(filename);
+        headers['Content-Disposition'] = `attachment; filename="${name.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+      }
+
+      const requested = c.req.header('Range');
+      const range = requested === undefined ? undefined : parseAttachmentRange(requested, stat.size);
+      if (range === null) return new Response(null, {
+        status: 416, headers: { ...headers, 'Content-Range': `bytes */${stat.size}`, 'Content-Length': '0' },
+      });
+      if (range) headers['Content-Range'] = `bytes ${range.start}-${range.end}/${stat.size}`;
+      headers['Content-Length'] = String(range ? range.end - range.start + 1 : stat.size);
+      const status = range ? 206 : 200;
+      if (c.req.method === 'HEAD' || stat.size === 0) return new Response(null, { status, headers });
+
+      const stream = fs.createReadStream(resolvedPath, { fd, ...range });
+      fd = undefined; // The stream owns the descriptor, including on HTTP cancel.
+      return new Response(Readable.toWeb(stream) as ReadableStream, { status, headers });
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        return c.json({ error: 'Attachment not found' }, 404);
+      }
+      throw error;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
-    return new Response(buf, { status: 200, headers });
   });
 
   // ===================== 4. Filesystem Directory Helper =====================
@@ -1441,6 +1565,27 @@ export function createHttpApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  if (deps.tts) {
+    const tts = deps.tts;
+    const handleTts = async <T,>(run: () => Promise<T>) => {
+      try { return Response.json(await run(), { headers: { 'Cache-Control': 'no-store' } }); }
+      catch (error) {
+        if (error instanceof TtsError) return Response.json({ error: error.message, code: error.code }, { status: ttsHttpStatus(error) });
+        throw error;
+      }
+    };
+    app.get('/api/tts/config', () => handleTts(() => tts.getConfig()));
+    app.put('/api/tts/config', async (c) => {
+      const body = await c.req.json().catch(() => null);
+      return handleTts(() => tts.updateConfig(body));
+    });
+    app.post('/api/tts/test', async (c) => {
+      const body = await c.req.json().catch(() => null);
+      return handleTts(() => tts.testSynthesize(body?.text, body?.config));
+    });
+    app.get('/api/tts/voices', (c) => handleTts(async () => ({ voices: await tts.listVoices(c.req.query('languageCode')) })));
+  }
+
   app.get('/api/system/status', async (c) => {
     const outboxCounts = deps.store.outbox.counts();
     const runners = await deps.runnerRegistry.listAll();
@@ -1461,6 +1606,7 @@ export function createHttpApp(deps: AppDeps): Hono {
       activeTurns: deps.coordinator.getActiveTurnCount(),
       outboxPending: outboxCounts.pending,
       outboxFailed: outboxCounts.failed,
+      tts: await deps.tts?.getSummary(),
       preferences: deps.getPreferences(),
       channels,
       runners,

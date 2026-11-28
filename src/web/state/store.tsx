@@ -17,6 +17,8 @@ import type {
   RunnerId,
   SessionDto,
   SystemPreferencesDto,
+  TtsConfigDto,
+  TtsConfigUpdateDto,
 } from '../../shared/protocol';
 import {
   api,
@@ -58,6 +60,8 @@ export interface StoreActions {
   deleteSession: (id: string) => Promise<void>;
   clearSession: (id: string) => Promise<SessionDto>;
   hydrateSession: (id: string) => Promise<void>;
+  requestMessageVoice: typeof api.synthesizeMessage;
+  saveTtsConfig: (patch: TtsConfigUpdateDto) => Promise<TtsConfigDto>;
   loadEarlierMessages: (id: string) => Promise<boolean>;
   sendMessage: (
     id: string,
@@ -166,6 +170,7 @@ export function StoreProvider({
   }, []);
 
   const loadBootstrap = useCallback(async () => {
+    const startedAtSeq = lastSeqRef.current;
     const [sessionsRes, statusRes, pairingRes, agentsMdRes] = await Promise.all([
       api.listSessions({ archived: false }),
       api.getSystemStatus(),
@@ -176,6 +181,7 @@ export function StoreProvider({
     dispatch({ type: 'RUNNERS_SET', runners: statusRes.runners });
     dispatch({ type: 'CHANNELS_SET', channels: statusRes.channels });
     dispatch({ type: 'PREFERENCES_SET', preferences: statusRes.preferences });
+    dispatch({ type: 'TTS_SUMMARY_SET', summary: statusRes.tts ?? null, startedAtSeq });
     dispatch({
       type: 'OUTBOX_COUNTS_SET',
       pending: statusRes.outboxPending,
@@ -292,6 +298,20 @@ export function StoreProvider({
     },
     [hydrateSession],
   );
+
+  const requestMessageVoice = useCallback(async (sessionId: string, messageId: string) => {
+    const result = await api.synthesizeMessage(sessionId, messageId);
+    if (stateRef.current.sessions[sessionId]) dispatch({ type: 'MESSAGE_UPSERT', sessionId, message: result.message });
+    return result;
+  }, []);
+
+  const saveTtsConfig = useCallback(async (patch: TtsConfigUpdateDto) => {
+    const startedAtSeq = lastSeqRef.current;
+    const config = await api.updateTtsConfig(patch);
+    const { enabled, configured, provider, model, voice, defaultMode, ffmpegAvailable } = config;
+    dispatch({ type: 'TTS_SUMMARY_SET', startedAtSeq, summary: { enabled, configured, provider, model, voice, defaultMode, ffmpegAvailable } });
+    return config;
+  }, []);
 
   const loadEarlierMessages = useCallback(async (id: string) => {
     const history = stateRef.current.histories[id];
@@ -433,6 +453,8 @@ export function StoreProvider({
       clearSession,
       hydrateSession,
       loadEarlierMessages,
+      requestMessageVoice,
+      saveTtsConfig,
       sendMessage,
       cancelQueuedMessage,
       clearCommandOutput,
@@ -461,6 +483,8 @@ export function StoreProvider({
       clearSession,
       hydrateSession,
       loadEarlierMessages,
+      requestMessageVoice,
+      saveTtsConfig,
       sendMessage,
       cancelQueuedMessage,
       clearCommandOutput,

@@ -896,3 +896,37 @@ describe('WebUI pure state reducer & SSE overlap-dedup', () => {
     expect(state.lastEventSeq).toBe(42);
   });
 });
+
+describe('Voice synthesis SSE and history hydration', () => {
+  it('carries active IDs on reload and replays in-flight failure and retry transitions after the watermark', () => {
+    const session = makeSession();
+    const voice = (state: ReturnType<typeof createInitialState>, seq: number, event: SequencedLiveEvent['event']) =>
+      appReducer(state, { type: 'LIVE_EVENT', envelope: { seq, timestamp: seq, event } });
+    const data = {
+      session, messages: [makeMessage({ id: 'm1', role: 'assistant' })], hasMore: false, activeTurn: null,
+      queuedMessages: [], eventSeq: 10, synthesizingMessageIds: ['m1'],
+    };
+    const failed = voice(createInitialState(), 11, {
+      type: 'message_voice_state', sessionId: session.id, messageId: 'm1', status: 'error', error: '稍后重试',
+    });
+    const hydrated = appReducer(failed, { type: 'HISTORY_HYDRATED', sessionId: session.id, data });
+    expect(hydrated.histories[session.id]?.voiceStates?.m1).toEqual({ status: 'error', error: '稍后重试' });
+    const active = voice(hydrated, 12, { type: 'message_voice_state', sessionId: session.id, messageId: 'm1', status: 'synthesizing' });
+    expect(active.histories[session.id]?.voiceStates?.m1).toEqual({ status: 'synthesizing' });
+    const ready = voice(active, 13, { type: 'message_voice_state', sessionId: session.id, messageId: 'm1', status: 'ready' });
+    expect(ready.histories[session.id]?.voiceStates?.m1).toBeUndefined();
+    const overlap = voice(ready, 9, { type: 'message_voice_state', sessionId: session.id, messageId: 'm1', status: 'synthesizing' });
+    expect(overlap.histories[session.id]?.voiceStates?.m1).toBeUndefined();
+  });
+
+  it('does not overwrite a newer live TTS configuration with a stale bootstrap snapshot', () => {
+    const summary = { enabled: true, configured: true, provider: 'google-gemini', model: 'gemini-3.8-flash-tts', voice: 'Leda', defaultMode: 'auto', ffmpegAvailable: true } as const;
+    const live = appReducer(createInitialState(), { type: 'LIVE_EVENT', envelope: {
+      seq: 17, timestamp: 17, event: { type: 'tts_config_updated', summary },
+    } });
+    const stale = appReducer(live, { type: 'TTS_SUMMARY_SET', startedAtSeq: 16, summary: { ...summary, enabled: false } });
+    expect(stale.ttsSummary).toEqual(summary);
+    const fresh = appReducer(stale, { type: 'TTS_SUMMARY_SET', startedAtSeq: 17, summary: { ...summary, enabled: false } });
+    expect(fresh.ttsSummary?.enabled).toBe(false);
+  });
+});

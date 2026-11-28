@@ -15,6 +15,8 @@ import type {
   RunnerSessionEntry,
   SessionDto,
   TurnTrace,
+  TtsVoiceMode,
+  TtsVoiceOverride,
 } from '../../shared/protocol.js';
 import type { OutboundTarget, OutboxPayload, OutboxStoreLike } from '../im/types.js';
 import { openDatabase } from './schema.js';
@@ -41,6 +43,8 @@ export interface SessionRow {
   model_provider: string | null;
   effort: string | null;
   backend_variant: BackendVariant | null;
+  voice_mode: TtsVoiceMode | null;
+  voice_override_json: string | null;
   runner_sessions_json: string;
   transcript_rel_path: string;
   context_reset_seq: number;
@@ -474,6 +478,8 @@ export class AppStore {
       modelProvider: row.model_provider ?? undefined,
       effort: row.effort ?? undefined,
       backendVariant: row.backend_variant ?? undefined,
+      voiceMode: row.voice_mode ?? undefined,
+      voiceOverride: safeParseJson<TtsVoiceOverride | undefined>(row.voice_override_json, undefined),
       transcriptRelPath: row.transcript_rel_path,
       pinned: row.pinned === 1,
       archived: row.archived === 1,
@@ -582,6 +588,8 @@ export class AppStore {
       modelProvider?: string | null;
       effort?: string | null;
       backendVariant?: BackendVariant | null;
+      voiceMode?: TtsVoiceMode | null;
+      voiceOverride?: TtsVoiceOverride | null;
       pinned?: boolean;
       archived?: boolean;
     },
@@ -619,6 +627,14 @@ export class AppStore {
     if (patch.backendVariant !== undefined) {
       sets.push('backend_variant = ?');
       params.push(patch.backendVariant);
+    }
+    if (patch.voiceMode !== undefined) {
+      sets.push('voice_mode = ?');
+      params.push(patch.voiceMode);
+    }
+    if (patch.voiceOverride !== undefined) {
+      sets.push('voice_override_json = ?');
+      params.push(patch.voiceOverride === null ? null : JSON.stringify(patch.voiceOverride));
     }
     if (patch.pinned !== undefined) {
       sets.push('pinned = ?');
@@ -815,6 +831,7 @@ export class AppStore {
       status?: MessageStatus;
       content?: string;
       trace?: TurnTrace;
+      attachments?: AttachmentMeta[];
     },
   ): MessageRow | null {
     const sets: string[] = [];
@@ -835,10 +852,36 @@ export class AppStore {
       sets.push('trace_json = ?');
       params.push(JSON.stringify(patch.trace));
     }
+    if (patch.attachments !== undefined) {
+      sets.push('attachments_json = ?');
+      params.push(JSON.stringify(patch.attachments));
+    }
     if (sets.length === 0) return this.getMessageById(id);
     params.push(id);
     this.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     return this.getMessageById(id);
+  }
+
+  findTtsAttachment(sessionId: string, contentHash: string): AttachmentMeta | null {
+    const row = this.db.prepare(`
+      SELECT attachment.value AS meta FROM messages, json_each(messages.attachments_json) AS attachment
+      WHERE messages.session_id = ? AND json_extract(attachment.value, '$.audio.tts.contentHash') = ?
+      ORDER BY messages.seq DESC, attachment.key DESC LIMIT 1
+    `).get(sessionId, contentHash);
+    return typeof row?.meta === 'string' ? safeParseJson<AttachmentMeta | null>(row.meta, null) : null;
+  }
+
+  appendMessageAttachments(id: string, attachments: AttachmentMeta[]): MessageRow | null {
+    return this.withTransaction(() => {
+      const row = this.getMessageById(id);
+      if (!row || !attachments.length) return row;
+      const existing = safeParseJson<AttachmentMeta[]>(row.attachments_json, []);
+      const byId = new Map(existing.map((attachment) => [attachment.id, attachment]));
+      for (const attachment of attachments) {
+        if (!byId.has(attachment.id)) byId.set(attachment.id, attachment);
+      }
+      return this.updateMessage(id, { attachments: [...byId.values()] });
+    });
   }
 
   listMessages(

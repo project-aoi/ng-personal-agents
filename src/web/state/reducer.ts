@@ -13,6 +13,7 @@ import type {
   ChannelStatusDto,
   LiveEvent,
   MessageDto,
+  MessageVoiceState,
   PairingRequestDto,
   RunnerInfoDto,
   SequencedLiveEvent,
@@ -20,6 +21,7 @@ import type {
   SessionHistoryResponse,
   SystemPreferencesDto,
   ToolTraceStep,
+  TtsSummaryDto,
 } from '../../shared/protocol';
 
 const RECENT_LIVE_EVENTS_LIMIT = 160;
@@ -39,6 +41,7 @@ export interface SessionHistoryState {
   queuedMessages: MessageDto[];
   /** Watermark EventBus seq from REST hydration; SSE streaming events <= this seq are skipped. */
   hydratedEventSeq: number;
+  voiceStates?: Record<string, MessageVoiceState>;
   /** Most recently completed/cleared turnId so stale SESSIONS_LOADED cannot resurrect it. */
   lastCompletedTurnId?: string;
   /** Ephemeral inline reply from Web slash commands like `/help` or `/status`. */
@@ -81,6 +84,8 @@ export interface AppState {
   outboxCounts: { pending: number; failed: number };
   wechatQr: WechatQrState;
   preferences: SystemPreferencesDto | null;
+  ttsSummary: TtsSummaryDto | null;
+  ttsEventSeq: number;
   agentsMd: AgentsMdDto | null;
   drafts: Record<string, string>;
   toasts: ToastItem[];
@@ -106,6 +111,8 @@ export function createInitialState(): AppState {
     outboxCounts: { pending: 0, failed: 0 },
     wechatQr: { state: 'idle' },
     preferences: null,
+    ttsSummary: null,
+    ttsEventSeq: 0,
     agentsMd: null,
     drafts: {},
     toasts: [],
@@ -185,6 +192,7 @@ function getReplayableSessionId(event: LiveEvent): string | null {
   switch (event.type) {
     case 'message_created':
     case 'message_updated':
+    case 'message_voice_state':
     case 'turn_started':
     case 'turn_delta':
     case 'turn_tool':
@@ -218,6 +226,7 @@ function resetHistoriesForEpoch(
       ...hist,
       loaded: false,
       hydratedEventSeq: 0,
+      voiceStates: undefined,
       activeTurn: runningSet && runningSet.has(sid) ? hist.activeTurn : null,
     };
   }
@@ -261,6 +270,7 @@ export type AppAction =
   | { type: 'PAIRING_SET'; pending: PairingRequestDto[]; allowlist: AllowlistEntryDto[] }
   | { type: 'OUTBOX_COUNTS_SET'; pending: number; failed: number }
   | { type: 'WECHAT_QR_SET'; qr: WechatQrState }
+  | { type: 'TTS_SUMMARY_SET'; summary: TtsSummaryDto | null; startedAtSeq: number }
   | { type: 'PREFERENCES_SET'; preferences: SystemPreferencesDto }
   | { type: 'AGENTS_MD_SET'; agentsMd: AgentsMdDto }
   | { type: 'DRAFT_SET'; sessionId: string; text: string }
@@ -326,6 +336,8 @@ export function applyLiveEvent(
           ? resetHistoriesForEpoch(state.histories, runningSet)
           : state.histories,
         recentLiveEvents: epochChanged ? [] : recentLiveEvents,
+        ttsEventSeq: epochChanged ? 0 : state.ttsEventSeq,
+        ttsSummary: epochChanged ? null : state.ttsSummary,
         resyncNeeded: state.resyncNeeded || epochChanged,
       };
     }
@@ -339,6 +351,8 @@ export function applyLiveEvent(
         lastEventSeq: epochChanged ? event.latestSeq : Math.max(nextSeq, event.latestSeq),
         histories: epochChanged ? resetHistoriesForEpoch(state.histories) : state.histories,
         recentLiveEvents: epochChanged ? [] : recentLiveEvents,
+        ttsEventSeq: epochChanged ? 0 : state.ttsEventSeq,
+        ttsSummary: epochChanged ? null : state.ttsSummary,
         resyncNeeded: true,
       };
     }
@@ -405,6 +419,24 @@ export function applyLiveEvent(
         histories: { ...state.histories, [event.sessionId]: updatedHistory },
       };
     }
+
+    case 'message_voice_state': {
+      const history = state.histories[event.sessionId] ?? emptyHistory();
+      if (seq <= history.hydratedEventSeq) return { ...state, lastEventSeq: nextSeq, recentLiveEvents };
+      const voiceStates = { ...history.voiceStates };
+      if (event.status === 'ready') delete voiceStates[event.messageId];
+      else voiceStates[event.messageId] = event.status === 'error'
+        ? { status: 'error', error: event.error }
+        : { status: 'synthesizing' };
+      return {
+        ...state, lastEventSeq: nextSeq, recentLiveEvents,
+        histories: { ...state.histories, [event.sessionId]: { ...history, voiceStates } },
+      };
+    }
+
+    case 'tts_config_updated':
+      if (seq < state.ttsEventSeq) return state;
+      return { ...state, lastEventSeq: nextSeq, ttsEventSeq: seq, ttsSummary: event.summary };
 
     case 'turn_started': {
       const history = state.histories[event.sessionId] ?? emptyHistory();
@@ -780,6 +812,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
             activeTurn: data.activeTurn,
             queuedMessages: data.queuedMessages,
             hydratedEventSeq: watermark,
+            voiceStates: Object.fromEntries(
+              (data.synthesizingMessageIds ?? []).map((id) => [id, { status: 'synthesizing' as const }]),
+            ),
             lastCompletedTurnId: prevLastCompletedTurnId,
             commandOutput: prevCommandOutput,
           },
@@ -930,6 +965,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 
     case 'WECHAT_QR_SET':
       return { ...state, wechatQr: action.qr };
+
+    case 'TTS_SUMMARY_SET':
+      return action.startedAtSeq < state.ttsEventSeq ? state : { ...state, ttsSummary: action.summary };
 
     case 'PREFERENCES_SET':
       return { ...state, preferences: action.preferences };

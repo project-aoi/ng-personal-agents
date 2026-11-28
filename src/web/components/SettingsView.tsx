@@ -1,6 +1,6 @@
-// Surface 3 — Settings (/settings): 3 crisp tabs only (Runners & 模型 / IM 渠道与路由 / 系统与定时任务).
+// Settings sections share a single scroll surface.
 
-import { Cpu, MessageSquare, PanelLeftOpen, SlidersHorizontal } from 'lucide-react';
+import { AudioLines, Cpu, MessageSquare, PanelLeftOpen, SlidersHorizontal } from 'lucide-react';
 import type {
   AllowlistEntryDto,
   ChannelStatusDto,
@@ -9,6 +9,8 @@ import type {
   RunnerInfoDto,
   SessionDto,
   SystemPreferencesDto,
+  TtsConfigDto,
+  TtsConfigUpdateDto,
 } from '../../shared/protocol';
 import type { SystemPreferencesPatch } from '../api/client';
 import type { WechatQrState } from '../state/reducer';
@@ -16,8 +18,9 @@ import type { ThemePreference } from '../utils/theme';
 import { SettingsChannels } from './SettingsChannels';
 import { SettingsRunners } from './SettingsRunners';
 import { SettingsSystem } from './SettingsSystem';
+import { SettingsVoice } from './SettingsVoice';
 
-export type SettingsTabKey = 'runners' | 'channels' | 'system';
+export type SettingsTabKey = 'runners' | 'channels' | 'system' | 'voice';
 
 export interface SettingsViewProps {
   tab: SettingsTabKey;
@@ -39,6 +42,7 @@ export interface SettingsViewProps {
   onRefreshPairing: () => Promise<void>;
   onSetWechatQr: (qr: WechatQrState) => void;
   onSavePreferences: (patch: SystemPreferencesPatch) => Promise<SystemPreferencesDto>;
+  onSaveTtsConfig: (patch: TtsConfigUpdateDto) => Promise<TtsConfigDto>;
   onOpenAgentsMd: () => void;
   onLogout: () => Promise<void>;
   onToast: (text: string, tone?: 'info' | 'ok' | 'warn' | 'err') => void;
@@ -107,6 +111,11 @@ export function SettingsView(props: SettingsViewProps) {
               <span className="badge err tabular">{props.outboxFailed}</span>
             )}
           </button>
+          <button type="button" role="tab" aria-selected={props.tab === 'voice'}
+            className={`settings-tab${props.tab === 'voice' ? ' active' : ''}`} onClick={() => props.onTabChange('voice')}>
+            <AudioLines size={14} />
+            <span>语音合成</span>
+          </button>
         </nav>
       </header>
 
@@ -135,6 +144,8 @@ export function SettingsView(props: SettingsViewProps) {
               onToast={props.onToast}
             />
           )}
+
+          {props.tab === 'voice' && <SettingsVoice onSave={props.onSaveTtsConfig} onToast={props.onToast} />}
 
           {props.tab === 'system' && (
             <SettingsSystem

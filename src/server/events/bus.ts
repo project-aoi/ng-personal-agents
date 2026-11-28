@@ -213,6 +213,7 @@ function extractSessionId(event: LiveEvent): string | null {
     case 'session_deleted':
     case 'message_created':
     case 'message_updated':
+    case 'message_voice_state':
     case 'turn_started':
     case 'turn_delta':
     case 'turn_tool':

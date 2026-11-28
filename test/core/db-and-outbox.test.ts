@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AppStore } from '../../src/server/db/store.js';
+import { mapMessageRow, AppStore } from '../../src/server/db/store.js';
 
 const tempDirs: string[] = [];
 
@@ -30,7 +30,7 @@ describe('AppStore & SQLite/FTS5 invariants', () => {
 
       expect(mode.toLowerCase()).toBe('wal');
       expect(fk).toBe(1);
-      expect(ver).toBe(1);
+      expect(ver).toBe(2);
 
       const session = store.createSession({
         title: 'Test Session',
@@ -42,6 +42,45 @@ describe('AppStore & SQLite/FTS5 invariants', () => {
     } finally {
       store.checkpointAndClose();
     }
+  });
+
+  it('migrates v1 to v2 without changing previous sessions and reopens idempotently', () => {
+    const { store, dbPath } = createTempStore();
+    const old = store.createSession({ title: 'old data', cwd: os.tmpdir(), runner: 'codex' });
+    store.db.exec('ALTER TABLE sessions DROP COLUMN voice_mode; ALTER TABLE sessions DROP COLUMN voice_override_json; PRAGMA user_version = 1;');
+    store.checkpointAndClose();
+
+    const upgraded = new AppStore(dbPath);
+    try {
+      const session = upgraded.getSessionRow(old.id)!;
+      expect(upgraded.toSessionDto(session)).toMatchObject({ id: old.id, title: 'old data', voiceMode: undefined, voiceOverride: undefined });
+      const saved = upgraded.updateSession(old.id, { voiceMode: 'off', voiceOverride: { voice: 'Leda', seed: 202 } })!;
+      expect(upgraded.toSessionDto(saved)).toMatchObject({ voiceMode: 'off', voiceOverride: { voice: 'Leda', seed: 202 } });
+    } finally { upgraded.checkpointAndClose(); }
+    const reopened = new AppStore(dbPath);
+    try {
+      expect(reopened.db.prepare('PRAGMA user_version').get()?.user_version).toBe(2);
+      expect(reopened.getSessionRow(old.id)?.voice_mode).toBe('off');
+      const cleared = reopened.updateSession(old.id, { voiceMode: null, voiceOverride: null })!;
+      expect(reopened.toSessionDto(cleared).voiceOverride).toBeUndefined();
+    } finally { reopened.checkpointAndClose(); }
+  });
+
+  it('atomically appends attachments without duplicating or replacing previous items', () => {
+    const { store } = createTempStore();
+    try {
+      const s = store.createSession({ title: 'Voice test', cwd: os.tmpdir(), runner: 'claude' });
+      const a = { id: 'file', name: 'file', path: '/tmp/file', url: '/file', isImage: false, sizeBytes: 100, mimeType: 'text/plain' };
+      const b = { ...a, id: 'voice', mimeType: 'audio/mpeg' };
+      const m = store.insertMessage({ sessionId: s.id, role: 'assistant', sourceChannel: 'web', content: 'untouched', attachments: [a] });
+      expect(mapMessageRow(store.appendMessageAttachments(m.id, [b, b])!)).toMatchObject({ content: 'untouched', attachments: [a, b] });
+      expect(() => store.withTransaction(() => {
+        store.appendMessageAttachments(m.id, [{ ...b, id: 'rolledback' }]);
+        throw new Error('rollback');
+      })).toThrow('rollback');
+      expect(mapMessageRow(store.getMessageById(m.id)!).attachments).toEqual([a, b]);
+      expect(store.appendMessageAttachments('missing', [a])).toBeNull();
+    } finally { store.checkpointAndClose(); }
   });
 
   it('supports withTransaction commit, rollback, and nested savepoints', () => {

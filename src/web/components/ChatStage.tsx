@@ -21,7 +21,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { BackendVariant, RunnerId, RunnerInfoDto, SessionDto } from '../../shared/protocol';
+import type { BackendVariant, RunnerId, RunnerInfoDto, SessionDto, TtsMessageResultDto } from '../../shared/protocol';
 import { parseSlashCommand } from '../../shared/slash';
 import type { CommandOutputState, SessionHistoryState } from '../state/reducer';
 import { copyTextToClipboard } from '../utils/clipboard';
@@ -100,6 +100,7 @@ function CommandOutputCard({
 export interface ChatStageProps {
   session: SessionDto | null;
   history: SessionHistoryState | undefined;
+  onReadAloud?: (sessionId: string, messageId: string) => Promise<TtsMessageResultDto>;
   runners: RunnerInfoDto[];
   draft: string;
   sidebarCollapsed: boolean;
@@ -151,6 +152,7 @@ export interface ChatStageProps {
 export function ChatStage({
   session,
   history,
+  onReadAloud,
   runners,
   draft,
   sidebarCollapsed,
@@ -816,7 +818,8 @@ export function ChatStage({
               )}
 
               {messages.map((msg) => (
-                <MessageTurn key={msg.id} message={msg} onImageClick={handleImageClick} />
+                <MessageTurn key={msg.id} message={msg} onImageClick={handleImageClick}
+                  onReadAloud={onReadAloud} voiceState={history?.voiceStates?.[msg.id]} />
               ))}
 
               {activeTurn && (

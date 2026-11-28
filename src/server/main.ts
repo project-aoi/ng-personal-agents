@@ -26,6 +26,7 @@ import { TurnCoordinator } from './runtime/coordinator.js';
 import { CronScheduler, executeCronCli } from './runtime/cron.js';
 import { assertStartupSecurity, AuthManager } from './security.js';
 import { TranscriptManager } from './transcripts/manager.js';
+import { TtsService, canEncodeMp3, probeAudioTools, readTtsConfig, type TtsProvider } from './tts/index.js';
 
 const PREFERENCES_KV_KEY = 'system.preferences';
 const DEDUP_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -40,6 +41,7 @@ export interface CreateDaemonOptions extends ConfigOverrides {
   skipLockfile?: boolean;
   skipSignals?: boolean;
   webDistDir?: string;
+  ttsProvider?: TtsProvider;
 }
 
 export interface DaemonInstance {
@@ -54,6 +56,7 @@ export interface DaemonInstance {
   cron: CronScheduler;
   runnerRegistry: RunnerRegistryLike;
   imGateway: IMGatewayLike | null;
+  tts: TtsService;
   app: ReturnType<typeof createHttpApp>;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -258,7 +261,9 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     imGateway = createIMGateway(imHost, opts.imGatewayOptions);
   }
 
+  const tts = new TtsService({ dataDir: config.dataDir, secrets, store, bus, saveAttachmentBuffer, provider: opts.ttsProvider });
   const app = createHttpApp({
+    tts,
     config,
     store,
     auth,
@@ -303,6 +308,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
 
     // 1. Stop Cron scheduler & close all SSE clients before closing HTTP server.
     cron.stop();
+    const stoppingTts = tts.abortAll();
     bus.closeAll();
 
     if (server) {
@@ -321,7 +327,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     }
 
     // 2. Abort active turns (triggers observer.onComplete to finalize live IM cards) & dispose warm handles.
-    await coordinator.shutdown();
+    await Promise.all([coordinator.shutdown(), stoppingTts]);
 
     // 3. Stop IM adapters & outbox worker after active turns finalized their live IM cards.
     if (imGateway) {
@@ -351,10 +357,12 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     // 2. Ordered startup recovery BEFORE exposing HTTP, IM, or Cron.
     store.outbox.resetSendingToPending();
     store.pruneInboundDedup();
+    void tts.pruneTemp().catch(() => undefined);
     transcripts.rebuildIndex();
     coordinator.recoverOnStartup();
 
     dedupPruneTimer = setInterval(() => {
+      void tts.pruneTemp().catch(() => undefined);
       try {
         store.pruneInboundDedup();
       } catch {
@@ -421,6 +429,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     cron,
     runnerRegistry,
     imGateway,
+    tts,
     app,
     start,
     stop,
@@ -583,6 +592,11 @@ async function runCli(argv: string[]): Promise<void> {
     console.log(`  SQLite:      ${sqliteVer}`);
     console.log(`  Data dir:    ${config.dataDir}`);
     console.log(`  Lockfile:    ${fs.existsSync(config.lockPath) ? 'present' : 'not locked'}`);
+    const tts = readTtsConfig(new SecretStore(config.secretsFile, config.secretsKeyFile));
+    const audioTools = await probeAudioTools(tts.ffmpegPath);
+    console.log(`  FFmpeg:      ${audioTools.ffmpeg ? `ready (libmp3lame: ${audioTools.libmp3lame ? 'yes' : 'no'}, libopus: ${audioTools.libopus ? 'yes' : 'no'})` : 'not found'}`);
+    console.log(`  FFprobe:     ${audioTools.ffprobe ? 'ready' : 'not found'}`);
+    console.log(`  TTS:         ${!tts.enabled ? 'disabled' : !tts.google.apiKey ? 'missing API Key' : !canEncodeMp3(audioTools) ? 'FFmpeg/libmp3lame required' : `ready (${tts.google.model}, ${tts.google.voice})`}`);
     console.log(`  Runners:`);
     for (const r of runners) {
       const state =

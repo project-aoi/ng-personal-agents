@@ -10,6 +10,10 @@ import type {
   PairingRequestDto,
   RunnerId,
   RunnerInfoDto,
+  SessionHistoryResponse,
+  SystemStatusDto,
+  TtsConfigDto,
+  TtsMessageResultDto,
 } from '../../src/shared/protocol.js';
 import type { IMGatewayLike } from '../../src/server/im/types.js';
 import { createDaemon, parseCliArgs, type DaemonInstance } from '../../src/server/main.js';
@@ -503,5 +507,150 @@ describe('Full Daemon HTTP, Auth, Attachments, SSE & CLI', () => {
       encoding: 'utf-8',
     });
     expect(out).toContain('ng-personal-agents (ngpa)');
+  });
+});
+
+describe('Voice settings, manual reads and byte-range delivery', () => {
+  it('streams authenticated audio, exposes job state, reuses the attachment and removes it with the session', async () => {
+    const dataDir = makeTempDir('ngpa-voice-daemon-');
+    const cwd = makeTempDir('ngpa-voice-workspace-');
+    fs.writeFileSync(path.join(cwd, 'keep.txt'), 'not a daemon attachment');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let called = 0;
+    const daemon = await createDaemon({
+      host: '127.0.0.1', port: 0, dataDir, defaultCwd: cwd, requireAuthEnv: true,
+      authTokenEnv: 'mock-owner-token-for-voice',
+      runnerRegistry: makeMockRegistry(), disableAutoIM: true, skipSignals: true,
+      ttsProvider: {
+        async synthesize(_text, config, signal) {
+          // Only the message request (not Settings audition) waits so history can be observed.
+          if (++called === 2) await new Promise<void>((resolve, reject) => {
+            const abort = () => reject(signal.reason);
+            signal.addEventListener('abort', abort, { once: true });
+            void gate.then(() => { signal.removeEventListener('abort', abort); resolve(); });
+          });
+          return { pcm: Buffer.alloc(48_000), model: config.model };
+        },
+        async listVoices(_config, language) { return [{ name: 'Leda', languageCodes: [language!] }]; },
+      },
+    });
+    daemons.push(daemon);
+    const { url } = await daemon.start();
+    const login = await fetch(`${url}/api/auth/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'mock-owner-token-for-voice' }),
+    });
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const api = (route: string, options: RequestInit = {}) => fetch(url + route, {
+      ...options, headers: { cookie, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
+    });
+    expect((await fetch(url + '/api/tts/config')).status).toBe(401);
+    const defaults = await (await api('/api/tts/config')).json() as TtsConfigDto;
+    expect(defaults).toMatchObject({ enabled: false, configured: false, voice: 'Leda', ffmpegAvailable: true, defaultMode: 'auto' });
+    expect(defaults.presets).toHaveLength(6);
+    expect((await api('/api/tts/config', { method: 'PUT', body: '{"maxCharsPerTurn":4001}' })).status).toBe(400);
+    const settings = { enabled: true, google: { apiKey: 'mock-gemini-key-for-http' } };
+    const saved = await api('/api/tts/config', { method: 'PUT', body: JSON.stringify(settings) });
+    expect(saved.status).toBe(200);
+    expect(await saved.text()).not.toContain(settings.google.apiKey);
+    const system = await (await api('/api/system/status')).json() as SystemStatusDto;
+    expect(system.tts).toMatchObject({ enabled: true, configured: true, voice: 'Leda' });
+    expect(await (await api('/api/tts/voices?languageCode=zh-CN')).json()).toEqual({ voices: [{ name: 'Leda', languageCodes: ['zh-CN'] }] });
+    const sample = await api('/api/tts/test', { method: 'POST', body: '{"text":"试听"}' });
+    expect(await sample.json()).toMatchObject({ mimeType: 'audio/mpeg', audio: { durationMs: 1000, transcript: '试听' } });
+
+    const session = daemon.store.createSession({ title: 'Voice test', cwd, runner: 'claude' });
+    const other = daemon.store.createSession({ title: 'Voice test', cwd, runner: 'claude' });
+    const message = daemon.store.insertMessage({ sessionId: session.id, role: 'assistant', content: '已经合并 PR #142。', sourceChannel: 'web' });
+    const history = `/api/sessions/${session.id}/messages`;
+    const getHistory = async () => await (await api(history)).json() as SessionHistoryResponse;
+    const route = `${history}/${message.id}/tts`;
+    expect((await api(`/api/sessions/${other.id}/messages/${message.id}/tts`, { method: 'POST' })).status).toBe(404);
+    let started!: () => void;
+    const startEvent = new Promise<void>((resolve) => { started = resolve; });
+    const states: string[] = [];
+    const unsub = daemon.bus.subscribe(({ event }) => {
+      if (event.type === 'message_voice_state') {
+        states.push(event.status);
+        if (event.status === 'synthesizing') started();
+      }
+    });
+    const request = api(route, { method: 'POST' });
+    try {
+      await startEvent;
+      expect((await getHistory()).synthesizingMessageIds).toEqual([message.id]);
+    } finally { release(); }
+    const response = await request;
+    expect(response.status).toBe(200);
+    const read = await response.json() as TtsMessageResultDto;
+    expect(read).toMatchObject({ cached: false, attachment: { kind: 'audio', audio: { durationMs: 1000, transcript: '已经合并 PR 142。' } } });
+    expect(states).toEqual(['synthesizing', 'ready']);
+    unsub();
+    expect((await getHistory()).synthesizingMessageIds).toEqual([]);
+    expect(await (await api(route, { method: 'POST' })).json()).toEqual({ ...read, cached: true });
+    expect(called).toBe(2);
+
+    const file = read.attachment.url;
+    const size = read.attachment.sizeBytes;
+    const data = fs.readFileSync(read.attachment.path);
+    expect((await fetch(url + file, { method: 'HEAD' })).status).toBe(401);
+    expect((await fetch(url + file, { headers: { Range: 'bytes=0-1' } })).status).toBe(401);
+    const head = await api(file, { method: 'HEAD' });
+    expect(head.status).toBe(200);
+    expect(head.headers.get('accept-ranges')).toBe('bytes');
+    expect(head.headers.get('content-length')).toBe(String(size));
+    expect(head.headers.get('content-disposition')).toBeNull();
+    expect(head.headers.get('content-type')).toBe('audio/mpeg');
+    expect((await head.arrayBuffer()).byteLength).toBe(0);
+    for (const [range, expected, bytes] of [
+      ['bytes=0-1', `bytes 0-1/${size}`, data.subarray(0, 2)],
+      ['bytes=5-9', `bytes 5-9/${size}`, data.subarray(5, 10)],
+      ['bytes=2-', `bytes 2-${size - 1}/${size}`, data.subarray(2)],
+      ['bytes=-7', `bytes ${size - 7}-${size - 1}/${size}`, data.subarray(-7)],
+      ['bytes=3-9999999', `bytes 3-${size - 1}/${size}`, data.subarray(3)],
+    ] as const) {
+      const partial = await api(file, { headers: { Range: range } });
+      expect(partial.status).toBe(206);
+      expect(partial.headers.get('content-range')).toBe(expected);
+      expect(partial.headers.get('content-length')).toBe(String(bytes.length));
+      expect(Buffer.from(await partial.arrayBuffer())).toEqual(bytes);
+    }
+    const headRange = await api(file, { method: 'HEAD', headers: { Range: 'bytes=0-1' } });
+    expect(headRange.status).toBe(206);
+    expect(headRange.headers.get('content-length')).toBe('2');
+    expect(await headRange.text()).toBe('');
+    for (const range of [`bytes=${size}-`, 'bytes=3-2', 'bytes=-0', 'bytes=0-1,4-7']) {
+      const invalid = await api(file, { headers: { Range: range } });
+      expect(invalid.status).toBe(416);
+      expect(invalid.headers.get('content-range')).toBe(`bytes */${size}`);
+    }
+    const download = await api(file + '?download=1');
+    expect(download.headers.get('content-disposition')).toContain('attachment');
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(data);
+
+    const sessionDir = path.join(daemon.config.attachmentsDir, session.id);
+    fs.mkdirSync(path.join(sessionDir, '.voice-drafts'));
+    fs.writeFileSync(path.join(sessionDir, '.voice-drafts', 'future.mp3'), 'draft');
+    expect((await api(`/api/sessions/${session.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect(fs.existsSync(sessionDir)).toBe(false);
+    expect(fs.readFileSync(path.join(cwd, 'keep.txt'), 'utf8')).toBe('not a daemon attachment');
+    expect((await api(file)).status).toBe(404);
+  });
+
+  it('refuses to delete another session through an attachment-directory alias', async () => {
+    const dataDir = makeTempDir('ngpa-delete-alias-');
+    const daemon = await createDaemon({ dataDir, disableAutoIM: true, runnerRegistry: makeMockRegistry(), skipSignals: true });
+    daemons.push(daemon);
+    const a = daemon.store.createSession({ title: 'Voice test', cwd: dataDir, runner: 'claude' });
+    const b = daemon.store.createSession({ title: 'Voice test', cwd: dataDir, runner: 'claude' });
+    const link = path.join(daemon.config.attachmentsDir, a.id);
+    const target = path.join(daemon.config.attachmentsDir, b.id);
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'keep.txt'), 'another session');
+    fs.symlinkSync(target, link);
+    const denied = await daemon.app.request(`/api/sessions/${a.id}`, { method: 'DELETE' });
+    expect(denied.status).toBe(409);
+    expect(daemon.store.getSessionRow(a.id)).not.toBeNull();
+    expect(fs.readFileSync(path.join(target, 'keep.txt'), 'utf8')).toBe('another session');
   });
 });

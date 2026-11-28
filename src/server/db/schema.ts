@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
@@ -171,5 +171,14 @@ export function applySchema(db: DatabaseSync): void {
     );
   `);
 
-  db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((row) => row.name));
+    if (!columns.has('voice_mode')) db.exec('ALTER TABLE sessions ADD COLUMN voice_mode TEXT');
+    if (!columns.has('voice_override_json')) db.exec('ALTER TABLE sessions ADD COLUMN voice_override_json TEXT');
+    db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}; COMMIT;`);
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
