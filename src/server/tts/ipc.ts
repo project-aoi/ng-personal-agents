@@ -93,7 +93,11 @@ export class VoiceIpcServer {
   private async listen(options: { path: string } | { host: string; port: number }) {
     await new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
-      const onListening = () => { this.server.off('error', reject); resolve(); };
+      const onListening = () => {
+        this.server.on('error', (error) => console.warn('[ngpa:voice-ipc] server error:', error));
+        this.server.off('error', reject);
+        resolve();
+      };
       if ('path' in options) {
         // Bind the Unix socket without granting access before the final chmod.
         const previous = process.umask(0o177);

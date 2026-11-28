@@ -147,7 +147,7 @@ export function SettingsVoice({ onSave, onToast }: {
               </label>
               <label className="field"><span className="field-label">音色</span>
                 <input className="input" value={google.voice ?? ''} maxLength={128} required list="gemini-tts-voices" onChange={(event) => patchGoogle({ voice: event.target.value })} />
-                <datalist id="gemini-tts-voices">{voices.map(({ name }) => <option key={name} value={name} />)}</datalist>
+                <datalist id="gemini-tts-voices">{voices.map(({ name, displayName }) => <option key={name} value={name} label={displayName} />)}</datalist>
               </label>
               <label className="field"><span className="field-label">语言代码</span>
                 <input className="input" value={google.languageCode ?? ''} placeholder="自动识别" maxLength={35} onChange={(event) => patchGoogle({ languageCode: event.target.value || null })} />

@@ -338,7 +338,7 @@ export class TurnCoordinator {
 
   private finalizeAssistant(active: ActiveTurnState, text: string, status: MessageRow['status'], trace: TurnTrace): MessageRow {
     const voice = active.voiceSentCount > 0 && !text.trim() && active.lastVoiceMessageId
-      ? this.deps.store.updateMessage(active.lastVoiceMessageId, { trace }) : null;
+      ? this.deps.store.updateMessage(active.lastVoiceMessageId, { trace, status }) : null;
     if (voice) return voice;
     return this.deps.store.insertMessage({
       sessionId: active.sessionId, turnId: active.turnId, role: 'assistant', status,

@@ -612,6 +612,12 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
         sessionId: binding?.sessionId, preferVoiceReply: true,
         attachments: [{ mimeType: 'audio/ogg' }], replyTarget: { threadId: '8', replyToMessageId: '5' },
       });
+      await handlers.get('message:audio')!({ chat, message: {
+        message_id: 6, caption: '@mybot', caption_entities: [{ type: 'mention', offset: 0, length: 6 }],
+        audio: { file_id: 'music-1', file_name: 'song.mp3', mime_type: 'audio/mpeg' },
+      } });
+      expect(submitted).toHaveLength(3);
+      expect(submitted[2]).toMatchObject({ preferVoiceReply: false, attachments: [{ name: 'song.mp3' }] });
       expect(sendMessage).toHaveBeenCalledTimes(1);
     } finally {
       await gw.stop();

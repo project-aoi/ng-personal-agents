@@ -88,12 +88,17 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
     const handle = new TelegramStreamHandle({
       api,
       chatIdNum: 42,
+      replyToMsgId: 6,
+      threadId: 4,
       throttleMs: 10,
     });
 
     handle.pushText('Step 1');
     await new Promise((r) => setTimeout(r, 25));
     expect(sent).toHaveLength(1);
+    expect(sent[0]?.opts).toMatchObject({
+      reply_parameters: { message_id: 6, allow_sending_without_reply: true }, message_thread_id: 4,
+    });
 
     // Simulate 429 retry_after followed by entity parse error on finish
     vi.mocked(api.editMessageText)
@@ -163,7 +168,7 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
         fileName: 'voice.mp3', mimeType: 'audio/mpeg', durationMs: 2800, caption: '小结' },
       [Buffer.from('OggS test fixture')]);
     expect(mockBot.api.sendVoice).toHaveBeenCalledExactlyOnceWith(-42, expect.objectContaining({ filename: 'voice.ogg' }),
-      { reply_parameters: { message_id: 22 }, message_thread_id: 8, duration: 3, caption: '小结' });
+      { reply_parameters: { message_id: 22, allow_sending_without_reply: true }, message_thread_id: 8, duration: 3, caption: '小结' });
 
     // Oversized >20MB document should NOT enqueue a downloader, just include a note
     await handlers.get('message:document')!({
@@ -319,14 +324,15 @@ describe('qq.ts — OAuth singleflight, WS Gateway v2 opcodes & passive/proactiv
             { url: 'https://cdn.qq.test/2.pdf', content_type: 'application/pdf', filename: '2.pdf' },
             { url: 'https://cdn.qq.test/audio.silk', content_type: 'audio/silk', filename: 'audio.silk' },
             { url: 'https://cdn.qq.test/voice', content_type: 'voice', filename: 'voice.amr' },
+            { url: 'https://cdn.qq.test/song.mp3', content_type: 'audio/mpeg', filename: 'song.mp3' },
           ],
         },
       }),
     );
     await new Promise((r) => setTimeout(r, 15));
     expect(events).toHaveLength(1);
-    expect(events[0]?.text).toBe('check these');
-    expect(events[0]?.media?.map((item) => item.kind)).toEqual(['image', 'file', 'audio', 'audio']);
+    expect(events[0]).toMatchObject({ text: 'check these', hasInboundVoice: true });
+    expect(events[0]?.media?.map((item) => item.kind)).toEqual(['image', 'file', 'audio', 'audio', 'audio']);
     expect(await events[0]?.media?.[2]?.download(1024)).toEqual(Buffer.from('att-bytes'));
 
     // 1. Fresh passive reply (<4.5m) includes msg_id
@@ -371,7 +377,7 @@ describe('qq.ts — OAuth singleflight, WS Gateway v2 opcodes & passive/proactiv
 });
 
 describe('QQ voice Outbox', () => {
-  it('uploads and sends SILK in order, shares passive text quota and falls back without uploading when exhausted', async () => {
+  it('sends SILK in order without pushing proactive text or replaying a partially sent clip', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngpa-qq-voice-'));
     const store = new AppStore(path.join(dir, 'ngpa.db'));
     const calls: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
@@ -386,6 +392,9 @@ describe('QQ voice Outbox', () => {
         calls.push({ endpoint: pathname, body });
         if (body.msg_type === 7 && body.msg_id === 'voice-expired-on-server') {
           return Response.json({ code: 40034005, message: 'msg_id expired' }, { status: 400 });
+        }
+        if (body.msg_type === 7 && body.msg_id === 'partial' && (body.media as { file_info: string }).file_info === 'part-4') {
+          return Response.json({ message: 'temporary failure on second part' }, { status: 503 });
         }
         return Response.json(pathname.endsWith('/files') ? { file_info: 'part-' + ++uploads } : { id: 'message' });
       },
@@ -419,23 +428,42 @@ describe('QQ voice Outbox', () => {
       enqueue({ ...target, chatId: 'c2c:u1', replyToMessageId: 'old-anchor', replyAnchorReceivedAtMs: now - 270_000 });
       await worker.flushOnce();
       expect(uploads).toBe(2);
-      expect(calls.slice(7)).toEqual(expect.arrayContaining([
-        { endpoint: '/v2/groups/g1/messages', body: { content: '🎙️ 小结\n语音正文', msg_type: 0, msg_seq: expect.any(Number) } },
-        { endpoint: '/v2/users/u1/messages', body: { content: '🎙️ 小结\n语音正文', msg_type: 0, msg_seq: expect.any(Number) } },
-      ]));
+      expect(calls).toHaveLength(7);
+      expect(store.outbox.list('failed')).toHaveLength(2);
 
+      // With exactly one remaining passive reply, the summary fits while the clip does not.
+      const oneLeft = { ...target, replyToMessageId: 'one-left' };
+      for (let i = 0; i < 4; i++) await adapter.sendText(oneLeft, 'ordinary text');
+      enqueue(oneLeft);
+      await worker.flushOnce();
+      expect(calls.at(-1)).toEqual({ endpoint: '/v2/groups/g1/messages',
+        body: { content: '🎙️ 小结\n语音正文', msg_type: 0, msg_id: 'one-left', msg_seq: expect.any(Number) } });
+      expect(uploads).toBe(2);
+
+      const partial = enqueue({ ...target, replyToMessageId: 'partial' });
+      const beforePartial = calls.length;
+      await worker.flushOnce();
+      expect(calls.slice(beforePartial).map(({ body }) => body.file_type ?? body.msg_type)).toEqual([3, 7, 3, 7]);
+      expect(store.outbox.list('failed').find((row) => row.id === partial.id)?.lastError).toContain('1/2 segments');
+      expect(await worker.flushOnce()).toBe(0);
+      // An explicit push can still send voice; only the implicit fallback text is passive-only.
       enqueue({ channel: 'qq', chatId: 'c2c:u1' });
       await worker.flushOnce();
       expect(calls.at(-4)?.endpoint).toBe('/v2/users/u1/files');
       expect(calls.at(-1)).toEqual({ endpoint: '/v2/users/u1/messages',
-        body: { msg_type: 7, media: { file_info: 'part-4' }, msg_seq: expect.any(Number) } });
+        body: { msg_type: 7, media: { file_info: 'part-6' }, msg_seq: expect.any(Number) } });
       const beforeServerRejection = calls.length;
       enqueue({ ...target, replyToMessageId: 'voice-expired-on-server' });
       await worker.flushOnce();
-      expect(calls.slice(beforeServerRejection).map(({ body }) => body.file_type ?? body.msg_type)).toEqual([3, 7, 0]);
-      expect(calls.at(-1)?.body.msg_id).toBeUndefined();
-      expect(uploads).toBe(5); // do not upload a second part or try proactive voice
-      expect(store.outbox.list('sent')).toHaveLength(5);
+      expect(calls.slice(beforeServerRejection).map(({ body }) => body.file_type ?? body.msg_type)).toEqual([3, 7]);
+      expect(uploads).toBe(7);
+      const beforeUnanchored = calls.length;
+      const withoutAnchor = enqueue({ channel: 'qq', chatId: 'c2c:u1' });
+      await new OutboxWorker({ store: store.outbox, getAdapter: () => adapter,
+        prepareVoice: async () => [Buffer.from('not SILK')] }).flushOnce();
+      expect(calls).toHaveLength(beforeUnanchored);
+      expect(store.outbox.list('failed').find((row) => row.id === withoutAnchor.id)?.lastError).toContain('no usable passive reply anchor');
+      expect(store.outbox.list('sent')).toHaveLength(3);
     } finally {
       store.checkpointAndClose();
       await fs.rm(dir, { recursive: true, force: true });

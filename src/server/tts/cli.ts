@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { parseArgs } from 'node:util';
 import { isSensitiveFilePath } from '../security.js';
 import { voiceIpcPaths } from './ipc-address.js';
@@ -8,10 +9,12 @@ import { FLASH_TTS, LITE_TTS } from './presets.js';
 import { TtsError } from './types.js';
 
 const MAX_TEXT_BYTES = 32 * 1024;
+const IMPLICIT_STDIN_TIMEOUT_MS = 2500;
 const MAX_REPLY_BYTES = 2 * 1024 * 1024;
 const invalid = (message: string) => new TtsError('invalid_request', message);
 const unreachable = () => new TtsError('daemon_unreachable', '无法连接语音代理；请确认 ngpa 已启动且 --data-dir 正确。');
 
+type CliInput = Readable & { isTTY?: boolean };
 type CliResult = { ok: boolean; code?: string; error?: string } & Record<string, unknown>;
 const common = { session: { type: 'string', short: 's' }, json: { type: 'boolean' } } as const;
 const generateFlags = {
@@ -50,15 +53,22 @@ function textFile(file: string): string {
   }
 }
 
-async function readStdin(stdin: NodeJS.ReadStream): Promise<string> {
+async function readStdin(stdin: CliInput, explicit: boolean): Promise<string> {
   const parts: Buffer[] = [];
   let size = 0;
-  for await (const chunk of stdin) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if ((size += buf.length) > MAX_TEXT_BYTES) throw invalid('stdin 文稿不能超过 32 KiB。');
-    parts.push(buf);
-  }
-  return Buffer.concat(parts, size).toString('utf8');
+  const timer = explicit ? undefined : setTimeout(() => {
+    stdin.destroy(invalid('stdin 未收到口播稿，请传入 --text 或 --text-file。'));
+  }, IMPLICIT_STDIN_TIMEOUT_MS);
+  try {
+    for await (const chunk of stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (!buf.length) continue;
+      clearTimeout(timer);
+      if ((size += buf.length) > MAX_TEXT_BYTES) throw invalid('stdin 文稿不能超过 32 KiB。');
+      parts.push(buf);
+    }
+    return Buffer.concat(parts, size).toString('utf8');
+  } finally { clearTimeout(timer); }
 }
 
 function callProxy(dataDir: string, route: string, body?: object): Promise<CliResult> {
@@ -109,7 +119,7 @@ function callProxy(dataDir: string, route: string, body?: object): Promise<CliRe
 }
 
 export async function executeVoiceCli(
-  dataDir: string, args: string[], stdin = process.stdin, inheritedSession = process.env.NGPA_SESSION_ID,
+  dataDir: string, args: string[], stdin: CliInput = process.stdin, inheritedSession = process.env.NGPA_SESSION_ID,
 ): Promise<{ result: CliResult; exitCode: number }> {
   try {
     const [command, ...argv] = args;
@@ -125,7 +135,7 @@ export async function executeVoiceCli(
       if ([text !== undefined, file !== undefined, Boolean(values.stdin)].filter(Boolean).length > 1) {
         throw invalid('--text、--text-file 与 --stdin 只能选一个。');
       }
-      const content = text ?? (file !== undefined ? textFile(file) : values.stdin || !stdin.isTTY ? await readStdin(stdin) : '');
+      const content = text ?? (file !== undefined ? textFile(file) : values.stdin || !stdin.isTTY ? await readStdin(stdin, Boolean(values.stdin)) : '');
       if (!content.trim() || Buffer.byteLength(content) > MAX_TEXT_BYTES) throw invalid('请输入非空口播稿，文本不能超过 32 KiB。');
       const model = values.model === 'flash' ? FLASH_TTS : values.model === 'lite' ? LITE_TTS : values.model;
       const seed = values.seed === undefined ? undefined : Number(values.seed);

@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { TtsError, type ChannelAudioProfile } from './types.js';
 
@@ -51,15 +53,53 @@ function splitQQVoicePcm(pcm: Buffer): Buffer[] {
   return segments;
 }
 
-export async function encodeSilkV3(pcm24kMono: Buffer): Promise<Buffer> {
-  const { encode } = await import('silk-wasm');
-  const { data } = await encode(pcm24kMono, QQ_PCM_SAMPLE_RATE);
-  const buffer = Buffer.from(data);
-  if (hasTencentSilkHeader(buffer)) return buffer;
-  if (buffer.subarray(0, SILK_V3.length).equals(SILK_V3)) {
-    return Buffer.concat([Buffer.from([0x02]), buffer]);
+// One worker per clip; the inline script runs unchanged under Vitest, tsx and dist ESM.
+const SILK_WORKER = `
+  const { parentPort, workerData } = require('node:worker_threads');
+  const { encode } = require(workerData.module);
+  (async () => {
+    const output = [];
+    for (const pcm of workerData.segments) {
+      const { data } = await encode(pcm, workerData.sampleRate);
+      output.push(data);
+    }
+    parentPort.postMessage(output);
+  })().catch(() => parentPort.postMessage(null));
+`;
+
+async function encodeSilkSegments(segments: readonly Buffer[], signal?: AbortSignal): Promise<Buffer[]> {
+  signal?.throwIfAborted();
+  const worker = new Worker(SILK_WORKER, {
+    eval: true, execArgv: [], env: {},
+    workerData: { module: createRequire(import.meta.url).resolve('silk-wasm'), segments, sampleRate: QQ_PCM_SAMPLE_RATE },
+  });
+  let onAbort: (() => void) | undefined;
+  try {
+    const output = await new Promise<Uint8Array[]>((resolve, reject) => {
+      onAbort = () => reject(signal?.reason);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const failure = () => reject(new TtsError('synthesis_failed', 'SILK 编码失败。'));
+      worker.once('error', failure);
+      worker.once('exit', failure);
+      worker.once('message', (data: Uint8Array[] | null) => data ? resolve(data) : failure());
+    });
+    return output.map((data) => {
+      const buffer = Buffer.from(data);
+      if (hasTencentSilkHeader(buffer)) return buffer;
+      if (buffer.subarray(0, SILK_V3.length).equals(SILK_V3)) {
+        return Buffer.concat([Buffer.from([0x02]), buffer]);
+      }
+      throw new TtsError('synthesis_failed', '无法生成腾讯兼容的 SILK v3 音频。');
+    });
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+    await worker.terminate();
   }
-  throw new TtsError('synthesis_failed', '无法生成腾讯兼容的 SILK v3 音频。');
+}
+
+export async function encodeSilkV3(pcm24kMono: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  const [silk] = await encodeSilkSegments([pcm24kMono], signal);
+  return silk!;
 }
 
 function ffprobeFor(ffmpegPath: string): string {
@@ -175,14 +215,11 @@ export class AudioTranscoder {
 
   async transcodeMp3ToSilkSegments(mp3: Buffer, options: { ffmpegPath?: string; signal?: AbortSignal } = {}): Promise<Buffer[]> {
     const pcm = await this.decodeMp3ToPcm24k(mp3, options);
-    const output: Buffer[] = [];
-    for (const segment of splitQQVoicePcm(pcm)) {
-      options.signal?.throwIfAborted();
-      const silk = await encodeSilkV3(segment);
+    const output = await encodeSilkSegments(splitQQVoicePcm(pcm), options.signal);
+    for (const silk of output) {
       if (Math.ceil(silk.length / 3) * 4 > QQ_VOICE_UPLOAD_MAX_BYTES) {
         throw new TtsError('invalid_audio', 'QQ 单条语音的上传数据不能超过 5 MB。');
       }
-      output.push(silk);
     }
     return output;
   }

@@ -54,7 +54,11 @@ export interface TtsVoicePresetDto {
 
 export interface TtsVoiceDto {
   name: string;
+  displayName?: string;
   languageCodes?: string[];
+  regionCode?: string;
+  gender?: string;
+  accent?: string;
   description?: string;
 }
 

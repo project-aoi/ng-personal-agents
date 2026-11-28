@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import { MAX_OUTBOUND_FILE_BYTES } from './media.js';
+import { StopVoiceDelivery } from './types.js';
+import { TtsError } from '../tts/types.js';
 import type { ChannelId, OutboxRecordDto } from '../../shared/protocol.js';
 import type {
   IMChannelAdapter,
   OutboundTarget,
   OutboxPayload,
   OutboxStoreLike,
-  VoiceOutboxPayload,
 } from './types.js';
 
 export const DEFAULT_OUTBOX_RETRY_DELAYS_MS = [
@@ -223,13 +224,44 @@ export class OutboxWorker {
     };
 
     if (payload.kind === 'voice') {
-      if (await this.deliverVoice(adapter, target, payload)) return undefined;
+      const { filePath, fileName } = payload;
+      const useNative = !payload.skipNative && adapter.capabilities.voice && adapter.sendVoice && this.prepareVoice;
+      const useFile = adapter.capabilities.files && adapter.sendFile;
+      if ((useNative || useFile) && await this.canReadVoiceSource(filePath)) {
+        if (useNative) {
+          // Preparation is local; a failed encoder can still send the original master.
+          let media: readonly Buffer[] | undefined;
+          try {
+            media = await this.prepareVoice!(adapter.id, filePath);
+          } catch (error) {
+            if (error instanceof TtsError && error.code === 'cancelled') throw error;
+          }
+          if (media) {
+            try {
+              await adapter.sendVoice!(target, payload, media);
+              return undefined;
+            } catch (error) {
+              if (error instanceof StopVoiceDelivery || !isPermanentDeliveryError(error)) throw error;
+            }
+          }
+          record.payload = { ...payload, skipNative: true };
+        }
+        if (useFile) {
+          try {
+            await adapter.sendFile!(target, filePath, fileName);
+            return undefined;
+          } catch (error) {
+            if (!isPermanentDeliveryError(error)) throw error;
+          }
+        }
+      }
       const summary = [payload.caption?.trim(), payload.transcript?.trim()]
         .filter((part, index, parts) => part && parts.indexOf(part) === index).join('\n');
       const text = `🎙️ ${summary || '语音消息（音频无法发送）'}`.slice(0, adapter.capabilities.maxTextLength);
       // If text has a transient error, resume here instead of retrying failed uploads.
-      record.payload = { target, kind: 'text', text };
-      return adapter.sendText(target, text);
+      const textTarget = adapter.id === 'qq' ? { ...target, passiveOnly: true } : target;
+      record.payload = { target: textTarget, kind: 'text', text };
+      return adapter.sendText(textTarget, text);
     }
 
     if (payload.kind === 'text') {
@@ -292,28 +324,14 @@ export class OutboxWorker {
     throw err;
   }
 
-  private async deliverVoice(adapter: IMChannelAdapter, target: OutboundTarget, payload: VoiceOutboxPayload): Promise<boolean> {
-    if (!(adapter.capabilities.voice && adapter.sendVoice) && !(adapter.capabilities.files && adapter.sendFile)) return false;
-    const path = payload.filePath;
+  private async canReadVoiceSource(filePath: string): Promise<boolean> {
     try {
-      const stat = await fs.stat(path);
-      if (!stat.isFile() || stat.size > MAX_OUTBOUND_FILE_BYTES || (await fs.realpath(path)) !== path) return false;
-    } catch { return false; }
-
-    if (adapter.capabilities.voice && adapter.sendVoice && this.prepareVoice) {
-      try {
-        const media = await this.prepareVoice(adapter.id, path);
-        await adapter.sendVoice(target, payload, media);
-        return true;
-      } catch { /* fall through to the original MP3, not the channel derivative */ }
+      const stat = await fs.stat(filePath);
+      return stat.isFile() && stat.size <= MAX_OUTBOUND_FILE_BYTES && (await fs.realpath(filePath)) === filePath;
+    } catch (error) {
+      if (!isPermanentDeliveryError(error)) throw error;
+      return false;
     }
-    if (adapter.capabilities.files && adapter.sendFile) {
-      try {
-        await adapter.sendFile(target, path, payload.fileName);
-        return true;
-      } catch { /* the transcript still carries the content */ }
-    }
-    return false;
   }
 
   private async processRecord(

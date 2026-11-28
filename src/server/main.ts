@@ -115,7 +115,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   const runnerRegistry =
     opts.runnerRegistry ?? createRunnerRegistry({ runtimeDir: config.runtimeDir });
 
-  const { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds } = createAttachmentHelpers(
+  const { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds, deletingAttachments } = createAttachmentHelpers(
     config,
     store,
   );
@@ -290,6 +290,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     updatePreferences,
     saveAttachmentBuffer,
     resolveAttachmentsByIds,
+    deletingAttachments,
     webDistDir: opts.webDistDir,
   });
 

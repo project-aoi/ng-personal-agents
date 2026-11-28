@@ -28,6 +28,8 @@ export interface OutboundTarget {
   threadId?: string;
   replyInThread?: boolean;
   idempotencyKey?: string;
+  /** Voice fallback must never turn into a proactive QQ text push. */
+  passiveOnly?: boolean;
   urgentUserIds?: string[];
 }
 
@@ -142,6 +144,11 @@ export interface IMChannelAdapter {
   startStream?(target: OutboundTarget): LiveStreamHandle;
 }
 
+/** Stop the voice record instead of retrying or delivering a different format. */
+export class StopVoiceDelivery extends Error {
+  readonly permanent = true;
+}
+
 export interface VoiceOutboxPayload {
   kind: 'voice';
   target: OutboundTarget;
@@ -150,6 +157,8 @@ export interface VoiceOutboxPayload {
   fileName: string;
   mimeType: 'audio/mpeg';
   durationMs: number;
+  /** A permanently rejected native variant stays skipped if the MP3 attempt needs a retry. */
+  skipNative?: boolean;
   caption?: string;
   transcript?: string;
   waveform?: number[];

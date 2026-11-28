@@ -71,6 +71,7 @@ export interface AppDeps {
     audio?: AudioAttachmentMeta,
   ) => Promise<AttachmentMeta>;
   resolveAttachmentsByIds: (sessionId: string, ids: string[]) => AttachmentMeta[];
+  deletingAttachments: Set<string>;
   webDistDir?: string;
   tts?: TtsService;
   onSessionDeleted?(sessionId: string): void;
@@ -97,7 +98,7 @@ const INLINE_SAFE_IMAGE_MIMES = new Set([
 ]);
 
 export const INLINE_SAFE_AUDIO_MIMES = new Set([
-  'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/mp4', 'audio/flac', 'audio/silk', 'audio/amr', 'audio/amr-wb',
+  'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/mp4', 'audio/flac',
 ]);
 const AUDIO_EXTENSIONS: Record<string, string> = {
   '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.opus': 'audio/ogg',
@@ -296,6 +297,7 @@ export function sanitizeAttachmentFilename(raw: string): string {
 }
 
 export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
+  const deletingAttachments = new Set<string>();
   const saveAttachmentBufferSync = (
     sessionId: string,
     fileName: string,
@@ -303,6 +305,7 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
     mimeTypeHint?: string,
     audio?: AudioAttachmentMeta,
   ): AttachmentMeta => {
+    if (deletingAttachments.has(sessionId) || !store.getSessionRow(sessionId)) throw new Error('Session cannot accept attachments');
     if (data.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Attachment exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes`);
     }
@@ -355,12 +358,12 @@ export function createAttachmentHelpers(config: DaemonConfig, store: AppStore) {
   };
 
   const saveAttachmentBuffer = async (...args: Parameters<typeof saveAttachmentBufferSync>) => saveAttachmentBufferSync(...args);
-  return { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds };
+  return { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds, deletingAttachments };
 }
 
 export function createHttpApp(deps: AppDeps): Hono {
   const app = new Hono();
-  const deletingAttachments = new Set<string>();
+  const { deletingAttachments } = deps;
   const loginLimiter = new LoginRateLimiter();
   const agentsMd = deps.agentsMd ?? new AgentsMdManager(deps.config.agentsMdPath);
 
@@ -767,18 +770,18 @@ export function createHttpApp(deps: AppDeps): Hono {
     if (deletingAttachments.has(id)) return c.json({ error: 'Session deletion already in progress' }, 409);
 
     const logical = path.join(deps.config.attachmentsDir, id);
-    const checkAttachmentRoot = (cwd: string) => {
+    const checkAttachmentRoot = () => {
       const root = assertPathWithin(deps.config.attachmentsDir, logical);
       const base = assertPathWithin(deps.config.attachmentsDir, deps.config.attachmentsDir);
-      const insideRoot = (candidate: string) => candidate === root || candidate.startsWith(root + path.sep);
-      // Don't follow a session-directory alias to another session, or remove the workspace itself.
+      const inside = (dir: string, candidate: string) => candidate === dir || candidate.startsWith(dir + path.sep);
+      // Don't follow attachment aliases or remove any session's workspace (including archived sessions).
       if (!/^[a-zA-Z0-9_-]+$/.test(id) || root !== path.join(base, id) ||
-          path.resolve(cwd) === logical || path.resolve(cwd).startsWith(logical + path.sep) ||
-          insideRoot(fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd))) {
+          deps.store.listSessionRows().some(({ cwd }) =>
+            inside(logical, path.resolve(cwd)) || inside(root, assertPathWithin(cwd, cwd)))) {
         throw new Error('Protected attachment path');
       }
     };
-    try { checkAttachmentRoot(existing.cwd); }
+    try { checkAttachmentRoot(); }
     catch { return c.json({ error: 'Unable to safely remove session attachments' }, 409); }
 
     deletingAttachments.add(id);
@@ -788,7 +791,7 @@ export function createHttpApp(deps: AppDeps): Hono {
         deps.tts?.beginSessionDelete(id),
       ]);
       try {
-        checkAttachmentRoot(deps.store.getSessionRow(id)?.cwd ?? existing.cwd);
+        checkAttachmentRoot();
         fs.rmSync(logical, { recursive: true, force: true });
       } catch {
         return c.json({ error: 'Unable to safely remove session attachments' }, 409);

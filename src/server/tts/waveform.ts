@@ -40,7 +40,7 @@ export function analyzePcm24k(pcm: Buffer): { durationMs: number; waveform: numb
   });
   const peak = Math.max(...rms);
   return {
-    durationMs: samples * 1000 / PCM_SAMPLE_RATE,
+    durationMs: Math.round(samples * 1000 / PCM_SAMPLE_RATE),
     waveform: rms.map((value) => peak ? Math.round(value * 100 / peak) : 0),
   };
 }

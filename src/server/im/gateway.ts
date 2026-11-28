@@ -971,7 +971,7 @@ export function createIMGateway(
       }
     }
 
-    const preferVoiceReply = Boolean(event.hasInboundVoice || event.media?.some((item) => item.kind === 'audio'));
+    const preferVoiceReply = event.hasInboundVoice === true;
     const contentParts = [...mediaNotes];
     if (preferVoiceReply && !cleanedText && !mediaNotes.length) contentParts.push('[语音消息]');
     if (cleanedText) contentParts.push(cleanedText);

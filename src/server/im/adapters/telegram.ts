@@ -88,7 +88,7 @@ export interface TelegramApiLike {
 function telegramReplyOptions(target: OutboundTarget, reply = true): Record<string, unknown> {
   return {
     ...(reply && target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
-      ? { reply_parameters: { message_id: Number(target.replyToMessageId) } } : {}),
+      ? { reply_parameters: { message_id: Number(target.replyToMessageId), allow_sending_without_reply: true } } : {}),
     ...(target.threadId && /^\d+$/.test(target.threadId)
       ? { message_thread_id: Number(target.threadId) } : {}),
   };
@@ -487,7 +487,7 @@ export class TelegramStreamHandle implements LiveStreamHandle {
   ): Promise<number> {
     const html = markdownToTelegramHtml(md, { streaming });
     const baseOpts = {
-      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId } } : {}),
+      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
       ...(this.threadId ? { message_thread_id: this.threadId } : {}),
     };
     try {
@@ -876,6 +876,7 @@ export class TelegramAdapter implements IMChannelAdapter {
           ? { threadId: String(msg.message_thread_id), replyToId: replyTo?.message_id ? String(replyTo.message_id) : undefined }
           : replyTo?.message_id ? { replyToId: String(replyTo.message_id) } : undefined,
         media: media.length > 0 ? media : undefined,
+        hasInboundVoice: Boolean(voice?.file_id),
         timestampMs,
       };
 
@@ -1112,7 +1113,9 @@ export class TelegramAdapter implements IMChannelAdapter {
     const chatId = Number(target.chatId);
     if (!Number.isFinite(chatId)) throw new Error(`Invalid Telegram chat ID: ${target.chatId}`);
     const opus = media[0];
-    if (!opus?.length || opus.length > MAX_OUTBOUND_FILE_BYTES) throw new Error('Invalid Telegram voice size');
+    if (!opus?.length || opus.length > MAX_OUTBOUND_FILE_BYTES) {
+      throw Object.assign(new Error('Invalid Telegram voice size'), { permanent: true });
+    }
     await this.bot.api.sendVoice(chatId, new InputFile(opus, 'voice.ogg'), {
       ...telegramReplyOptions(target),
       duration: Math.max(1, Math.round(voice.durationMs / 1000)),

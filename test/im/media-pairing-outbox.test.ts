@@ -523,23 +523,35 @@ describe('outbox.ts — per-target FIFO, crash recovery, backoff retry & permane
       };
       const media = [Buffer.from('OggS')];
       const prepareVoice = vi.fn(async () => media);
-      const worker = new OutboxWorker({ store: store.outbox, getAdapter: () => adapter, prepareVoice, retryDelaysMs: [0] });
+      const worker = new OutboxWorker({ store: store.outbox, getAdapter: () => adapter, prepareVoice, retryDelaysMs: [0, 0, 0] });
 
+      sendVoice.mockRejectedValueOnce(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }))
+        .mockRejectedValueOnce({ status: 429 }).mockRejectedValueOnce({ status: 503 });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await worker.flushOnce();
+        expect(store.outbox.list('pending').find((row) => row.id === 'native')?.attempts).toBe(attempt + 1);
+        expect(sendText).not.toHaveBeenCalled();
+        expect(sendFile).not.toHaveBeenCalled();
+      }
       await worker.flushOnce();
-      expect(sendVoice).toHaveBeenCalledExactlyOnceWith({ ...target, idempotencyKey: 'native' },
+      expect(sendVoice).toHaveBeenLastCalledWith({ ...target, idempotencyKey: 'native' },
         expect.objectContaining({ kind: 'voice', filePath, transcript: '口播正文' }), media);
       expect(sendFile).not.toHaveBeenCalled();
 
       sendVoice.mockRejectedValue(new Error('VOICE_MESSAGES_FORBIDDEN'));
+      sendFile.mockRejectedValueOnce({ status: 503 });
       await worker.flushOnce();
       expect(sendFile).toHaveBeenCalledExactlyOnceWith({ ...target, idempotencyKey: 'file' }, filePath, 'voice.mp3');
       expect(sendText).not.toHaveBeenCalled();
+      await worker.flushOnce(); // retry the already-selected MP3, not native audio
+      expect(sendFile).toHaveBeenCalledTimes(2);
+      expect(sendVoice).toHaveBeenCalledTimes(5);
 
       sendFile.mockRejectedValue(new Error('does not support file'));
       await worker.flushOnce();
       await worker.flushOnce();
-      expect(sendVoice).toHaveBeenCalledTimes(3);
-      expect(sendFile).toHaveBeenCalledTimes(2);
+      expect(sendVoice).toHaveBeenCalledTimes(6);
+      expect(sendFile).toHaveBeenCalledTimes(3);
       expect(sendText).toHaveBeenCalledTimes(2);
       expect(sendText).toHaveBeenLastCalledWith({ ...target, idempotencyKey: 'text' }, '🎙️ 标题\n口播正文', undefined);
       expect(store.outbox.list('sent')).toHaveLength(3);

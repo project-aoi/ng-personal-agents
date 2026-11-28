@@ -178,11 +178,28 @@ describe('Gemini TTS wire contract', () => {
     const provider = new GoogleGeminiTtsProvider(fetch);
     expect((await provider.synthesize('使用 Lite', google(), signal())).model).toBe(LITE_TTS);
     expect(fetch.mock.calls[1]?.[0]).toContain(LITE_TTS);
-    const waiting = provider.synthesize('Flash 恢复后再试', google(), signal());
+    expect((await provider.synthesize('Flash 冷却期间继续用 Lite', google(), signal())).model).toBe(LITE_TTS);
+    const waiting = provider.synthesize('Flash 恢复后再试', { ...google(), fallbackToLiteOn429: false }, signal());
     await vi.advanceTimersByTimeAsync(4999);
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(1);
     expect((await waiting).model).toBe(FLASH_TTS);
+  });
+
+  it('routes the next request directly to Lite during a 900 s cooldown and fails fast without fallback', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (url) =>
+      String(url).includes(FLASH_TTS) ? busy('900s') : sse(pcm));
+    const provider = new GoogleGeminiTtsProvider(fetch);
+    expect((await provider.synthesize('第一条', google(), signal())).model).toBe(LITE_TTS);
+    expect((await provider.synthesize('第二条', google(), signal())).model).toBe(LITE_TTS);
+    const flashOnly = { ...google(), fallbackToLiteOn429: false };
+    await expect(provider.synthesize('禁止降级', flashOnly, signal())).rejects.toMatchObject({ code: 'rate_limited' });
+    expect(fetch.mock.calls.map(([url]) => String(url).includes(FLASH_TTS))).toEqual([true, false, false]);
+    await expect(new GoogleGeminiTtsProvider(fetch).synthesize('首次请求也要快速失败', flashOnly, signal()))
+      .rejects.toMatchObject({ code: 'rate_limited' });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('does not start an eleventh request within a rolling minute', async () => {
@@ -196,6 +213,25 @@ describe('Gemini TTS wire contract', () => {
     await vi.advanceTimersByTimeAsync(1);
     await pending;
     expect(fetch).toHaveBeenCalledTimes(11);
+  });
+
+  it('maps the live v1beta catalog and normalizes only the query; protobuf empty catalogs succeed', async () => {
+    const row = { id: 'zh-cn-techagent-1', type: 'STOCK', display_name: 'Tech Agent', language_code: 'zh-CN',
+      region_code: 'CN', accent: 'Mandarin', gender: 'FEMALE', description: '清晰普通话' };
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ voices: [null, { display_name: 'Missing ID' }, row] }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json({ voices: null }))
+      .mockResolvedValueOnce(Response.json({ voices: 'wrong shape' }));
+    const service = new GoogleGeminiTtsProvider(fetch);
+    expect(await service.listVoices(google(), 'CMN-cn', signal())).toEqual([{
+      name: row.id, displayName: row.display_name, languageCodes: ['zh-CN'],
+      regionCode: 'CN', accent: 'Mandarin', gender: 'FEMALE', description: '清晰普通话',
+    }]);
+    expect(fetch.mock.calls[0]?.[0]).toBe('https://generativelanguage.googleapis.com/v1beta/voices?languageCode=zh-CN');
+    expect(await service.listVoices(google(), 'xx-XX', signal())).toEqual([]);
+    expect(await service.listVoices(google(), undefined, signal())).toEqual([]);
+    await expect(service.listVoices(google(), 'en-US', signal())).rejects.toMatchObject({ code: 'synthesis_failed' });
   });
 
   it('lists voices with languageCode and caches only briefly per filter', async () => {
@@ -220,7 +256,8 @@ describe('Audio tools and spoken text', () => {
     const half = Buffer.alloc(pcm.length / 2);
     const sample = Buffer.concat([half, pcm.subarray(0, pcm.length / 2), Buffer.from([0, 0])]);
     const stats = analyzePcm24k(sample);
-    expect(stats.durationMs).toBe(1000 + 1 / 24);
+    expect(stats.durationMs).toBe(1000);
+    expect(analyzePcm24k(Buffer.alloc(24_000 * 2 + 26)).durationMs).toBe(1001);
     expect(stats.waveform).toHaveLength(48);
     expect(stats.waveform.slice(0, 24)).toEqual(Array(24).fill(0));
     expect(Math.max(...stats.waveform)).toBe(100);
@@ -288,7 +325,15 @@ describe('Audio tools and spoken text', () => {
     const raw = await encode(pcm, 24_000);
     expect(raw.duration).toBe(1000);
     expect(Buffer.from(raw.data).subarray(0, 10)).toEqual(tencentHeader);
-    const wrapped = await encodeSilkV3(pcm);
+    const controller = new AbortController();
+    const cancelled = encodeSilkV3(pcm, controller.signal);
+    controller.abort(new Error('cancelled by test'));
+    await expect(cancelled).rejects.toThrow('cancelled by test');
+
+    const encoded = encodeSilkV3(pcm);
+    expect(await Promise.race([encoded, new Promise<string>((resolve) => setImmediate(() => resolve('main thread responsive')))]))
+      .toBe('main thread responsive');
+    const wrapped = await encoded;
     expect(wrapped).toEqual(Buffer.from(raw.data));
     expect(getDuration(wrapped)).toBe(1000);
 
@@ -297,7 +342,12 @@ describe('Audio tools and spoken text', () => {
     // Give the encoder a natural split point near, but not at, the hard 58 s bound.
     longPcm.fill(0, 57 * 48_000, 57.5 * 48_000);
     const mp3 = await tools.encodePcm24k(longPcm, 'mp3');
-    const segments = await tools.transcodeMp3ToSilkSegments(mp3);
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 15);
+    let segments: Buffer[];
+    try { segments = await tools.transcodeMp3ToSilkSegments(mp3); }
+    finally { clearInterval(timer); }
+    expect(ticks).toBeGreaterThan(2);
     expect(segments).toHaveLength(2);
     for (const part of segments) {
       expect(part.subarray(0, 10)).toEqual(tencentHeader);

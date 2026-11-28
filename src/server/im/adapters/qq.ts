@@ -10,6 +10,7 @@ import type {
 } from '../types.js';
 import { hasTencentSilkHeader, QQ_VOICE_UPLOAD_MAX_BYTES } from '../../tts/transcoder.js';
 import { fetchBounded } from '../media.js';
+import { StopVoiceDelivery } from '../types.js';
 
 const QQ_TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
 const QQ_API_BASE = 'https://api.sgroup.qq.com';
@@ -315,6 +316,7 @@ export class QQAdapter implements IMChannelAdapter {
         }
       }
 
+      if (target.passiveOnly) throw new StopVoiceDelivery('QQ voice summary skipped: no usable passive reply anchor or quota');
       // Proactive fallback (omits `msg_id`)
       try {
         const proactiveSeq = this.proactiveSeq();
@@ -334,39 +336,48 @@ export class QQAdapter implements IMChannelAdapter {
 
   async sendVoice(target: OutboundTarget, _voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void> {
     const parsed = parseQQChatId(target.chatId);
-    if (!parsed) throw new Error(`Invalid QQ chat ID: ${target.chatId}`);
+    if (!parsed) throw new StopVoiceDelivery(`Invalid QQ chat ID: ${target.chatId}`);
     if (!media.length || media.some((part) => !hasTencentSilkHeader(part) ||
         Math.ceil(part.length / 3) * 4 > QQ_VOICE_UPLOAD_MAX_BYTES)) {
-      throw new Error('QQ voice requires Tencent SILK v3 and at most 5 MB per upload');
+      throw Object.assign(new Error('QQ voice requires Tencent SILK v3 and at most 5 MB per upload'), { permanent: true });
     }
 
     const msgId = target.replyToMessageId;
     const ensurePassiveCapacity = (parts: number) => {
       if (!msgId) return; // An explicit push without an inbound anchor uses QQ's proactive path.
-      if (!this.canAttemptPassive(msgId, target.replyAnchorReceivedAtMs) ||
-          (this.passiveUsage.get(msgId)?.count ?? 0) + parts > MAX_PASSIVE_REPLIES_PER_MSG_ID) {
-        throw new Error('QQ passive voice reply quota exhausted or expired');
+      if (!this.canAttemptPassive(msgId, target.replyAnchorReceivedAtMs)) {
+        throw new StopVoiceDelivery('QQ voice skipped: passive reply anchor expired or quota exhausted');
+      }
+      if ((this.passiveUsage.get(msgId)?.count ?? 0) + parts > MAX_PASSIVE_REPLIES_PER_MSG_ID) {
+        // A one-message summary may still fit in the passive budget.
+        throw Object.assign(new Error('QQ passive reply budget cannot fit all voice segments'), { permanent: true });
       }
     };
     ensurePassiveCapacity(media.length);
 
     const endpoint = `/v2/${parsed.type === 'c2c' ? 'users' : 'groups'}/${encodeURIComponent(parsed.openid)}`;
-    for (const part of media) {
-      const { file_info } = await this.apiRequest<{ file_info?: string }>('POST', endpoint + '/files', {
-        file_type: 3, file_data: part.toString('base64'), srv_send_msg: false,
-      });
-      if (!file_info) throw new Error('QQ voice upload returned no file_info');
-      // Upload is asynchronous: recheck the window and shared text/voice budget before sending.
-      ensurePassiveCapacity(1);
-      const seq = msgId ? this.allocatePassiveSeq(msgId) : this.proactiveSeq();
-      try {
+    let sent = 0;
+    try {
+      for (const part of media) {
+        ensurePassiveCapacity(1);
+        const { file_info } = await this.apiRequest<{ file_info?: string }>('POST', endpoint + '/files', {
+          file_type: 3, file_data: part.toString('base64'), srv_send_msg: false,
+        });
+        if (!file_info) throw new Error('QQ voice upload returned no file_info');
+        // Upload is asynchronous: recheck the window and shared text/voice budget before sending.
+        ensurePassiveCapacity(1);
+        const seq = msgId ? this.allocatePassiveSeq(msgId) : this.proactiveSeq();
         await this.apiRequest('POST', endpoint + '/messages', {
           msg_type: 7, media: { file_info }, msg_seq: seq, ...(msgId ? { msg_id: msgId } : {}),
         });
-      } catch (error) {
-        if (msgId && isPassiveExpiredOrLimitError(error)) this.markPassiveExhausted(msgId);
-        throw this.maybeClassifyPermanent(error); // Outbox falls back to text, never retries a partial clip.
+        sent++;
       }
+    } catch (error) {
+      const anchorRejected = msgId && isPassiveExpiredOrLimitError(error);
+      if (anchorRejected) this.markPassiveExhausted(msgId);
+      if (sent > 0) throw new StopVoiceDelivery(`QQ voice stopped after ${sent}/${media.length} segments; not replaying delivered audio`);
+      if (anchorRejected) throw new StopVoiceDelivery('QQ voice skipped: server rejected passive reply anchor or quota');
+      throw this.maybeClassifyPermanent(error);
     }
   }
 
@@ -789,6 +800,7 @@ export class QQAdapter implements IMChannelAdapter {
 
     // Multi-attachment inbound support
     const media: InboundMediaItem[] = [];
+    let hasInboundVoice = false;
     const attachments = Array.isArray(data.attachments)
       ? (data.attachments as Array<Record<string, unknown>>)
       : [];
@@ -802,6 +814,8 @@ export class QQAdapter implements IMChannelAdapter {
       const contentType =
         typeof att?.content_type === 'string' ? att.content_type : '';
       const type = contentType.trim().toLowerCase();
+      // QQ voice attachments can be tagged `voice` or arrive as AMR/SILK audio.
+      hasInboundVoice ||= type === 'voice' || /^(audio|application)\/(?:x-)?(?:amr(?:-wb)?|silk)(?:;|$)/.test(type);
       const name = typeof att?.filename === 'string' ? att.filename : '';
       const isAudio = type === 'voice' || type.startsWith('audio/') ||
         ((!type || type === 'application/octet-stream') && /\.(silk|amr|mp3|wav|ogg|opus|m4a|aac|flac)$/i.test(name));
@@ -839,6 +853,7 @@ export class QQAdapter implements IMChannelAdapter {
       // QQ only delivers GROUP_AT_MESSAGE_CREATE when bot was explicitly @mentioned
       mentions: chatType === 'group' ? [{ isBot: true }] : undefined,
       media: media.length > 0 ? media : undefined,
+      hasInboundVoice,
       timestampMs,
     });
   }

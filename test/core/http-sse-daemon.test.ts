@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   AllowlistEntryDto,
   ChannelId,
@@ -671,6 +671,63 @@ describe('Voice settings, manual reads and byte-range delivery', () => {
       expect(events).toEqual(['always', 'auto', 'auto', 'auto', 'inherit']);
       expect(daemon.store.listMessages(session.id).messages).toEqual([]);
     } finally { off(); }
+  });
+
+  it('keeps SILK and AMR as downloads without changing their recognized MIME', async () => {
+    const dataDir = makeTempDir('ngpa-voice-downloads-');
+    const daemon = await createDaemon({ dataDir, disableAutoIM: true, runnerRegistry: makeMockRegistry(), skipSignals: true });
+    daemons.push(daemon);
+    const { id } = daemon.store.createSession({ title: 'Voice downloads', cwd: dataDir, runner: 'claude' });
+    for (const [name, magic, mime] of [
+      ['voice.silk', '\x02#!SILK_V3', 'audio/silk'], ['voice.amr', '#!AMR\n', 'audio/amr'], ['voice.awb', '#!AMR-WB\n', 'audio/amr-wb'],
+    ] as const) {
+      const form = new FormData();
+      form.set('file', new File([magic], name));
+      const res = await daemon.app.request(`/api/sessions/${id}/attachments`, { method: 'POST', body: form });
+      expect(res.status).toBe(201);
+      const { attachments: [attachment] } = await res.json() as { attachments: Array<{ url: string; kind: string; mimeType: string }> };
+      expect(attachment).toMatchObject({ kind: 'file', mimeType: mime });
+      const head = await daemon.app.request(attachment!.url, { method: 'HEAD' });
+      expect(head.status).toBe(200);
+      expect(head.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(head.headers.get('content-type')).toBe(mime);
+    }
+  });
+
+  it('rechecks all workspaces after draining and rejects attachment writes during deletion', async () => {
+    const dataDir = makeTempDir('ngpa-delete-workspace-');
+    const daemon = await createDaemon({ dataDir, disableAutoIM: true, runnerRegistry: makeMockRegistry(), skipSignals: true });
+    daemons.push(daemon);
+    const a = daemon.store.createSession({ title: 'Owner', cwd: dataDir, runner: 'claude' });
+    const root = path.join(daemon.config.attachmentsDir, a.id);
+    const workspace = path.join(root, 'nested');
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'keep.txt'), 'another session cwd');
+    const alias = path.join(dataDir, 'work-alias');
+    fs.symlinkSync(workspace, alias);
+    const original = daemon.coordinator.abortAndDisposeSession.bind(daemon.coordinator);
+    let resume!: () => void;
+    const pause = new Promise<void>((resolve) => { resume = resolve; });
+    const dispose = vi.spyOn(daemon.coordinator, 'abortAndDisposeSession').mockImplementation(async (...args) => {
+      await pause;
+      await original(...args);
+    });
+    const route = `/api/sessions/${a.id}`;
+    const deleting = daemon.app.request(route, { method: 'DELETE' });
+    try {
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalled());
+      const form = new FormData();
+      form.set('file', new File(['blocked'], 'blocked.txt'));
+      expect((await daemon.app.request(route + '/attachments', { method: 'POST', body: form })).status).toBe(404);
+      const b = daemon.store.createSession({ title: 'Archived workspace', cwd: alias, runner: 'claude' });
+      daemon.store.updateSession(b.id, { archived: true });
+      resume();
+      expect((await deleting).status).toBe(409);
+      expect(daemon.store.getSessionRow(a.id)).not.toBeNull();
+      expect(fs.readFileSync(path.join(workspace, 'keep.txt'), 'utf8')).toBe('another session cwd');
+      expect((await daemon.app.request(route, { method: 'DELETE' })).status).toBe(409);
+      expect(dispose).toHaveBeenCalledTimes(1); // the second request fails even before draining
+    } finally { resume(); await deleting; dispose.mockRestore(); }
   });
 
   it('refuses to delete another session through an attachment-directory alias', async () => {

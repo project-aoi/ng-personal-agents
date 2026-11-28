@@ -51,7 +51,7 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Resp: `{ attachments: AttachmentMeta[] }`
 - `GET|HEAD /api/attachments/:sessionId/:date/:filename`
   - Streams an authenticated file with path containment, `Content-Length` and `Accept-Ranges: bytes`. A single byte range (closed, open-ended, or suffix) returns `206` with `Content-Range`; an invalid or unsatisfiable range returns `416` with `Content-Range: bytes */<size>`. HEAD returns the corresponding headers without a body.
-  - Recognized image and audio formats play inline. Use `?download=1` to force download; all other formats download by default.
+  - Recognized images and browser-playable audio formats play inline. SILK and AMR download as files. Use `?download=1` to force download; all other formats download by default.
 
 ## 4. Filesystem Directory Helper (for `cwd` Picker)
 - `GET /api/fs/dirs?path=<dirPath>`
@@ -137,5 +137,5 @@ The CLI uses a private `runtime/voice.sock` (mode `0600`). If Unix sockets are u
 
 ### IM delivery
 
-- Telegram and Feishu use native Opus bubbles. QQ uses Tencent SILK v3 with segments of at most 58 seconds and a 5 MB limit on each Base64 upload. When a QQ passive reply budget (five replies per inbound message, 4.5-minute local cutoff) cannot accommodate the clip, delivery falls back to text.
-- WeChat sends the original MP3 as an iLink file card. Other native delivery failures fall back to the original MP3 on channels that accept files, then to a text summary. The WebUI archive remains MP3 regardless of the delivery format.
+- Telegram and Feishu use native Opus bubbles. QQ uses Tencent SILK v3 with segments of at most 58 seconds and a 5 MB limit on each Base64 upload. When a QQ passive reply budget (five replies per inbound message, 4.5-minute local cutoff) cannot accommodate the clip, a summary may use a remaining passive reply; it never uses proactive text quota. A partially sent clip is recorded as failed without replay or a whole-clip summary.
+- WeChat sends the original MP3 as an iLink file card. Permanent native delivery failures fall back to the original MP3 on channels that accept files, then to a text summary. Transient send failures retry the same format. The WebUI archive remains MP3 regardless of the delivery format.

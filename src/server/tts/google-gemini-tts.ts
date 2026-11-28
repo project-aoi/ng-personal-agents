@@ -10,6 +10,7 @@ export const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta'
 const VERTEX_API_URL = 'https://aiplatform.googleapis.com/v1beta1/publishers/google';
 const RPM = 10;
 const WINDOW_MS = 60_000;
+const MAX_REMOTE_QUOTA_WAIT_MS = 8_000;
 const VOICES_TTL_MS = 5 * 60_000;
 const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
 
@@ -28,7 +29,7 @@ type GoogleReply = {
 };
 
 class GoogleResponseError extends Error {
-  constructor(readonly status: number, readonly retryMs: number) { super(`Gemini HTTP ${status}`); }
+  constructor(readonly status: number, readonly retryMs: number, readonly localCooldown = false) { super(`Gemini HTTP ${status}`); }
 }
 
 export function parseRetryDelayMs(value: unknown): number | undefined {
@@ -149,12 +150,14 @@ export class GoogleGeminiTtsProvider implements TtsProvider {
       const now = Date.now();
       quota.starts = quota.starts.filter((start) => now - start < WINDOW_MS);
       const allowed = Math.max(quota.blockedUntil, quota.starts.length >= RPM ? quota.starts[0]! + WINDOW_MS : 0);
+      const cooldown = quota.blockedUntil - now;
+      if (cooldown > MAX_REMOTE_QUOTA_WAIT_MS) throw new GoogleResponseError(429, cooldown, true);
       if (allowed <= now) {
         quota.starts.push(now);
         return;
       }
       // Recheck after waking; multiple requests may be waiting for the same permit.
-      await waitForQuota(Math.min(allowed - now, WINDOW_MS), signal);
+      await waitForQuota(Math.min(allowed - now, MAX_REMOTE_QUOTA_WAIT_MS), signal);
     }
   }
 
@@ -201,7 +204,8 @@ export class GoogleGeminiTtsProvider implements TtsProvider {
   }
 
   async synthesize(text: string, cfg: TtsGoogleConfig, signal: AbortSignal): Promise<{ pcm: Buffer; model: TtsModel }> {
-    let model = cfg.model;
+    let model = cfg.model === FLASH_TTS && cfg.fallbackToLiteOn429 &&
+      (this.quota.get(FLASH_TTS)?.blockedUntil ?? 0) > Date.now() ? LITE_TTS : cfg.model;
     for (let attempt = 0; ; attempt++) {
       try {
         let pcm: Buffer;
@@ -221,31 +225,50 @@ export class GoogleGeminiTtsProvider implements TtsProvider {
           const status = error instanceof GoogleResponseError ? `（HTTP ${error.status}）` : '';
           throw new TtsError('synthesis_failed', `Gemini 合成失败${status}。请检查端点、API Key、音色及网络设置。`);
         }
-        const quota = this.quota.get(model)!;
-        quota.blockedUntil = Math.max(quota.blockedUntil, Date.now() + Math.min(error.retryMs, Number.MAX_SAFE_INTEGER - Date.now()));
-        if (attempt >= 2) throw new TtsError('rate_limited', 'Gemini 合成已达配额，请稍后重试。');
-        // Lite has a separate quota. Honor Flash's retryDelay for subsequent Flash calls.
-        if (model === FLASH_TTS && cfg.fallbackToLiteOn429) model = LITE_TTS;
+        if (!error.localCooldown) {
+          const quota = this.quota.get(model)!;
+          const now = Date.now();
+          quota.blockedUntil = Math.max(quota.blockedUntil, now + Math.min(error.retryMs, Number.MAX_SAFE_INTEGER - now));
+        }
+        const useLite = model === FLASH_TTS && cfg.fallbackToLiteOn429;
+        if (attempt >= 2 || (!useLite && error.retryMs > MAX_REMOTE_QUOTA_WAIT_MS)) {
+          throw new TtsError('rate_limited', 'Gemini 合成已达配额，请稍后重试。');
+        }
+        if (useLite) model = LITE_TTS;
       }
     }
   }
 
   async listVoices(config: TtsGoogleConfig, languageCode: string | undefined, signal: AbortSignal): Promise<TtsVoiceDto[]> {
     const url = new URL(`${baseUrl(config)}/voices`);
-    if (languageCode) url.searchParams.set('languageCode', languageCode);
+    if (languageCode) url.searchParams.set('languageCode', languageCode.toLowerCase() === 'cmn-cn' ? 'zh-CN' : languageCode);
     const key = JSON.stringify([url.href, config.proxyUrl, config.apiKey]);
     const cached = this.voices.get(key);
     if (cached && cached.expires > Date.now()) return cached.voices;
     try {
       const response = await this.request(url.href, config, signal);
-      const body = await response.json().catch(() => undefined) as (GoogleReply & { voices?: TtsVoiceDto[] }) | undefined;
+      const body = await response.json().catch(() => undefined) as (GoogleReply & { voices?: unknown }) | undefined;
       checkGoogleError(response.status, body, response.headers.get('retry-after'));
-      if (!Array.isArray(body?.voices)) throw new Error('无效的音色列表');
-      const voices = body.voices.filter((voice) => typeof voice?.name === 'string').map((voice) => ({
-        name: voice.name,
-        languageCodes: Array.isArray(voice.languageCodes) ? voice.languageCodes.filter((code) => typeof code === 'string') : undefined,
-        description: typeof voice.description === 'string' ? voice.description : undefined,
-      }));
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          (body.voices != null && !Array.isArray(body.voices))) throw new Error('无效的音色列表');
+      const voices = (body.voices ?? []).flatMap((item: unknown): TtsVoiceDto[] => {
+        if (!item || typeof item !== 'object') return [];
+        const row = item as Record<string, unknown>;
+        const field = (key: string) => typeof row[key] === 'string' && row[key] ? row[key] : undefined;
+        const name = field('id') ?? field('name');
+        if (!name) return [];
+        const language = field('language_code');
+        return [{
+          name,
+          displayName: field('display_name'),
+          languageCodes: language ? [language] : Array.isArray(row.languageCodes)
+            ? row.languageCodes.filter((code): code is string => typeof code === 'string') : undefined,
+          regionCode: field('region_code'),
+          gender: field('gender'),
+          accent: field('accent'),
+          description: field('description'),
+        }];
+      });
       for (const [id, entry] of this.voices) if (entry.expires <= Date.now()) this.voices.delete(id);
       if (this.voices.size >= 32) this.voices.delete(this.voices.keys().next().value!);
       this.voices.set(key, { expires: Date.now() + VOICES_TTL_MS, voices });

@@ -829,7 +829,7 @@ export class FeishuAdapter implements IMChannelAdapter {
 
   async sendVoice(target: OutboundTarget, voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void> {
     const opus = media[0];
-    if (!opus?.length) throw new Error('Feishu voice is empty');
+    if (!opus?.length) throw Object.assign(new Error('Feishu voice is empty'), { permanent: true });
     await this.sendUploadedMedia(target, opus, 'voice.opus', 'audio', Math.round(voice.durationMs));
     if (voice.caption) {
       const uuid = target.idempotencyKey
@@ -851,7 +851,7 @@ export class FeishuAdapter implements IMChannelAdapter {
       data: { file_type: kind === 'audio' ? 'opus' : getFeishuFileType(path.extname(fileName)),
         file_name: fileName, file: buffer, ...(duration === undefined ? {} : { duration }) },
     })) as { code?: number; file_key?: string; data?: { file_key?: string } } | null;
-    if (res?.code) throw new Error(`Feishu file upload failed (${res.code})`);
+    if (res?.code) throw Object.assign(new Error(`Feishu file upload failed (${res.code})`), { code: res.code });
     const fileKey = res?.file_key ?? res?.data?.file_key;
     if (!fileKey) throw new Error('Feishu file upload returned no file_key');
     await this.sendMediaMessage(target, kind, { file_key: fileKey });
@@ -871,7 +871,7 @@ export class FeishuAdapter implements IMChannelAdapter {
         params: { receive_id_type: target.chatId.startsWith('ou_') ? 'open_id' : 'chat_id' },
         data: { ...data, receive_id: target.chatId },
       })) as { code?: number } | null;
-    if (res?.code) throw new Error(`Feishu ${msgType} send failed (${res.code})`);
+    if (res?.code) throw Object.assign(new Error(`Feishu ${msgType} send failed (${res.code})`), { code: res.code });
   }
 
   /**

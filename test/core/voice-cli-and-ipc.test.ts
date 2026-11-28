@@ -4,6 +4,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RUNNER_IDS, type RunnerId, type SequencedLiveEvent } from '../../src/shared/protocol.js';
@@ -137,6 +138,39 @@ describe('ngpa voice daemon proxy and CLI', () => {
       .toMatchObject({ command: 'voice', overrides: { dataDir: '/one' }, subArgs: ['generate', '--text', '--data-dir', '--out', 'voice.mp3'] });
     expect(parseCliArgs(['tts', 'voices', '--data-dir=/two', '--lang', 'zh-CN']))
       .toMatchObject({ command: 'voice', overrides: { dataDir: '/two' }, subArgs: ['voices', '--lang', 'zh-CN'] });
+  });
+
+  it('rejects an open implicit stdin with no first byte without timing out an explicit stdin stream', async () => {
+    vi.useFakeTimers();
+    try {
+      const stdin = new PassThrough();
+      const result = executeVoiceCli('/nonexistent', ['generate'], stdin, 'session');
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(await result).toMatchObject({ exitCode: 1, result: { code: 'invalid_request', error: expect.stringContaining('--text') } });
+      expect(stdin.destroyed).toBe(true);
+
+      const explicit = new PassThrough();
+      const waiting = executeVoiceCli('/nonexistent', ['generate', '--stdin'], explicit, 'session');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(explicit.destroyed).toBe(false);
+      explicit.end('explicit input');
+      expect(await waiting).toMatchObject({ result: { code: 'daemon_unreachable' } });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps the voice listener alive after a post-listen server error', async () => {
+    const createServer = vi.spyOn(http, 'createServer');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const f = await setup();
+      const index = createServer.mock.calls.findIndex(([options]) => typeof options === 'object' && options.requestTimeout === 15_000);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const voice = createServer.mock.results[index]?.value as http.Server;
+      const error = Object.assign(new Error('accept EMFILE'), { code: 'EMFILE' });
+      expect(() => voice.emit('error', error)).not.toThrow();
+      expect(warn).toHaveBeenCalledWith('[ngpa:voice-ipc] server error:', error);
+      expect((await f.run(['voices'])).result).toMatchObject({ ok: true, voices: [{ name: 'Leda' }] });
+    } finally { createServer.mockRestore(); warn.mockRestore(); }
   });
 
   it('cleans a stale Unix socket, exposes only four routes at 0600, and closes/unlinks on stop', async () => {
@@ -334,6 +368,25 @@ describe('ngpa voice daemon proxy and CLI', () => {
     expect(messages[1]).toMatchObject({ content: '', trace: { usage: { outputTokens: 20 } }, attachments: [{ kind: 'audio' }] });
     expect(f.provider.synthesize).toHaveBeenCalledTimes(1);
     expect(f.daemon.transcripts.readDetail(f.session.id)?.content).toContain('只发送这条语音。');
+  });
+
+  it.each(['interrupted', 'error'] as const)('keeps %s status on the last voice-only assistant message', async (status) => {
+    let f: Awaited<ReturnType<typeof setup>>;
+    f = await setup({ onRun: async () => {
+      const g = await f.run(['generate', '-t', '先发送语音。']);
+      expect(g.result.ok).toBe(true);
+      expect((await f.run(['send', String(g.result.filePath)])).result.ok).toBe(true);
+      return {
+        finalText: '', aborted: status === 'interrupted', providerSessionId: 'claude-fixture-thread',
+        ...(status === 'error' ? { error: { code: 'process_error' as const, message: 'Runner failed', recoverable: false } } : {}),
+      };
+    } });
+    await f.daemon.coordinator.submitMessage({ sessionId: f.session.id, content: '语音测试', sourceChannel: 'web' });
+    await vi.waitFor(() => expect(f.daemon.coordinator.getActiveTurnCount()).toBe(0));
+    const assistants = f.messages().filter((m) => m.role === 'assistant');
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({ status, content: '', attachments: [{ kind: 'audio' }] });
+    if (status === 'error') expect(assistants[0]?.trace?.error).toBe('Runner failed');
   });
 
   it('backs up text in always mode after generate-only, while off mode keeps the ordinary text path', async () => {
