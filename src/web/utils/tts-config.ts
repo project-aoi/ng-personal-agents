@@ -1,4 +1,4 @@
-import type { TtsConfigDto, TtsConfigUpdateDto, TtsVoicePresetDto } from '../../shared/protocol';
+import type { AttachmentMeta, TtsConfigDto, TtsConfigUpdateDto, TtsVoicePresetDto } from '../../shared/protocol';
 
 export const VOICE_SAMPLE_TEXT = '嗨！早上好呀～刚刚帮你把那个 bug 修完啦，全部测试都一路绿灯通过咯！<short pause> 别太累着自己，一会儿架构评审会前我提前把重点整理好发你，加油，今天也一定会超顺利的！';
 
@@ -24,6 +24,15 @@ export function makeTtsForm(config: TtsConfigDto): TtsConfigUpdateDto {
       style: google.style ?? null, languageCode: google.languageCode ?? null, seed: google.seed ?? null,
     },
   };
+}
+
+const PLAYABLE_AUDIO_MIMES = new Set([
+  'audio/mpeg', 'audio/mp3', 'audio/ogg', 'audio/opus', 'audio/wav', 'audio/x-wav',
+  'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/flac', 'audio/webm',
+]);
+
+export function isPlayableAudioAttachment({ isImage, kind, mimeType }: Pick<AttachmentMeta, 'isImage' | 'kind' | 'mimeType'>): boolean {
+  return !isImage && (kind === 'audio' || kind === undefined) && PLAYABLE_AUDIO_MIMES.has(mimeType);
 }
 
 export function voiceDownloadUrl(url: string): string {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../src/web/api/client';
+import { isPlayableAudioAttachment } from '../../src/web/utils/tts-config';
 import {
   buildChannelConfigPayload,
   defaultChannelForm,
@@ -278,6 +279,18 @@ describe('Turn status localization & transcript YAML frontmatter parser', () => 
 });
 
 describe('Voice Settings and playback HTTP seams', () => {
+  it('renders SILK and AMR as downloads while still playing legacy MP3 attachments', () => {
+    for (const mimeType of ['audio/silk', 'audio/amr', 'audio/amr-wb']) {
+      for (const kind of ['file', 'audio', undefined] as const) {
+        expect(isPlayableAudioAttachment({ isImage: false, kind, mimeType })).toBe(false);
+      }
+    }
+    const mp3 = { isImage: false, mimeType: 'audio/mpeg' };
+    expect(isPlayableAudioAttachment(mp3)).toBe(true);
+    expect(isPlayableAudioAttachment({ ...mp3, kind: 'audio' })).toBe(true);
+    expect(isPlayableAudioAttachment({ ...mp3, kind: 'file' })).toBe(false);
+  });
+
   it('switches all six typed presets without touching credentials; keeps Leda default and clears optional language for #05', async () => {
     const { TTS_VOICE_PRESETS, defaultTtsConfig } = await import('../../src/server/tts/presets.js');
     const { buildTtsPatch, makeTtsForm, matchesPreset, presetPatch, voiceDownloadUrl } = await import('../../src/web/utils/tts-config.js');

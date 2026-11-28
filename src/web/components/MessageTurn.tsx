@@ -5,6 +5,7 @@ import { memo, useState } from 'react';
 import { AlertTriangle, Check, Copy, FileText, Loader2, Square, Volume2, X } from 'lucide-react';
 import type { ActiveTurnSnapshot, AttachmentMeta, MessageDto, MessageVoiceState, TtsMessageResultDto } from '../../shared/protocol';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { isPlayableAudioAttachment } from '../utils/tts-config';
 import {
   formatBytes,
   formatClock,
@@ -29,7 +30,7 @@ function AttachmentsList({
 }) {
   if (!attachments || attachments.length === 0) return null;
   const images = attachments.filter((a) => a.isImage);
-  const audio = attachments.filter((a) => !a.isImage && (a.kind === 'audio' || a.mimeType.startsWith('audio/')));
+  const audio = attachments.filter(isPlayableAudioAttachment);
   const files = attachments.filter((a) => !a.isImage && !audio.includes(a));
 
   return (
