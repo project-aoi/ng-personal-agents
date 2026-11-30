@@ -11,6 +11,7 @@ import type {
   LiveProgressHandle,
   LiveStreamHandle,
   OutboundTarget,
+  VoiceOutboxPayload,
 } from '../types.js';
 import {
   MAX_OUTBOUND_FILE_BYTES,
@@ -97,6 +98,7 @@ export interface FeishuSdkClient extends FeishuCardClient {
           data: {
             file_type: 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
             file_name: string;
+            duration?: number;
             file: Buffer;
           };
         }): Promise<unknown>;
@@ -495,6 +497,7 @@ export class FeishuAdapter implements IMChannelAdapter {
       threads: true,
       images: true,
       files: true,
+      voice: true,
       cards: true,
       liveStream: config.streamingCard !== false,
       liveProgress: config.progressCard !== false,
@@ -820,57 +823,55 @@ export class FeishuAdapter implements IMChannelAdapter {
     }
   }
 
-  async sendFile(
-    target: OutboundTarget,
-    filePath: string,
-    fileName: string,
+  async sendFile(target: OutboundTarget, filePath: string, fileName: string): Promise<void> {
+    await this.sendUploadedMedia(target, await fs.readFile(filePath), fileName, 'file');
+  }
+
+  async sendVoice(target: OutboundTarget, voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void> {
+    const opus = media[0];
+    if (!opus?.length) throw Object.assign(new Error('Feishu voice is empty'), { permanent: true });
+    await this.sendUploadedMedia(target, opus, 'voice.opus', 'audio', Math.round(voice.durationMs));
+    if (voice.caption) {
+      const uuid = target.idempotencyKey
+        ? createHash('sha256').update(target.idempotencyKey + ':caption').digest('hex').slice(0, 32)
+        : undefined;
+      // Use a separate plain-text message; a caption failure must not repeat the voice bubble.
+      await this.sendMediaMessage({ ...target, idempotencyKey: uuid }, 'text', { text: voice.caption }).catch(() => {});
+    }
+  }
+
+  private async sendUploadedMedia(
+    target: OutboundTarget, buffer: Buffer, fileName: string, kind: 'file' | 'audio', duration?: number,
   ): Promise<void> {
     if (!this.client) throw new Error('Feishu adapter is not connected');
-    const buffer = await fs.readFile(filePath);
     if (buffer.length > MAX_OUTBOUND_FILE_BYTES) {
-      const err = new Error(
-        `File exceeds Feishu 30MB limit (${buffer.length} bytes)`,
-      ) as Error & { permanent: boolean };
-      err.permanent = true;
-      throw err;
+      throw Object.assign(new Error(`File exceeds Feishu 30MB limit (${buffer.length} bytes)`), { permanent: true });
     }
+    const res = (await this.client.im.v1.file.create({
+      data: { file_type: kind === 'audio' ? 'opus' : getFeishuFileType(path.extname(fileName)),
+        file_name: fileName, file: buffer, ...(duration === undefined ? {} : { duration }) },
+    })) as { code?: number; file_key?: string; data?: { file_key?: string } } | null;
+    if (res?.code) throw Object.assign(new Error(`Feishu file upload failed (${res.code})`), { code: res.code });
+    const fileKey = res?.file_key ?? res?.data?.file_key;
+    if (!fileKey) throw new Error('Feishu file upload returned no file_key');
+    await this.sendMediaMessage(target, kind, { file_key: fileKey });
+  }
 
-    const fileType = getFeishuFileType(path.extname(fileName));
-    const uploadRes = (await this.client.im.v1.file.create({
-      data: { file_type: fileType, file_name: fileName, file: buffer },
-    })) as { file_key?: string; data?: { file_key?: string } } | null;
-
-    const fileKey = uploadRes?.file_key ?? uploadRes?.data?.file_key;
-    if (!fileKey) {
-      throw new Error('Feishu file upload returned no file_key');
-    }
-
-    const content = JSON.stringify({ file_key: fileKey });
-    const replyInThread =
-      target.replyInThread === true || Boolean(target.threadId?.trim());
-    const receiveIdType = target.chatId.startsWith('ou_') ? 'open_id' : 'chat_id';
-
-    if (target.replyToMessageId) {
-      await this.client.im.v1.message.reply({
+  private async sendMediaMessage(
+    target: OutboundTarget, msgType: 'file' | 'audio' | 'text', body: Record<string, string>,
+  ): Promise<void> {
+    if (!this.client) throw new Error('Feishu adapter is not connected');
+    const data = { msg_type: msgType, content: JSON.stringify(body), uuid: target.idempotencyKey };
+    const res = (target.replyToMessageId
+      ? await this.client.im.v1.message.reply({
         path: { message_id: target.replyToMessageId },
-        data: {
-          msg_type: 'file',
-          content,
-          reply_in_thread: replyInThread,
-          uuid: target.idempotencyKey,
-        },
-      });
-    } else {
-      await this.client.im.v1.message.create({
-        params: { receive_id_type: receiveIdType },
-        data: {
-          receive_id: target.chatId,
-          msg_type: 'file',
-          content,
-          uuid: target.idempotencyKey,
-        },
-      });
-    }
+        data: { ...data, reply_in_thread: target.replyInThread === true || Boolean(target.threadId?.trim()) },
+      })
+      : await this.client.im.v1.message.create({
+        params: { receive_id_type: target.chatId.startsWith('ou_') ? 'open_id' : 'chat_id' },
+        data: { ...data, receive_id: target.chatId },
+      })) as { code?: number } | null;
+    if (res?.code) throw Object.assign(new Error(`Feishu ${msgType} send failed (${res.code})`), { code: res.code });
   }
 
   /**
@@ -1330,6 +1331,7 @@ export class FeishuAdapter implements IMChannelAdapter {
     await this.onEventCb({
       kind: 'message',
       channel: 'feishu',
+      hasInboundVoice: messageType === 'audio',
       chatId: raw.chatId,
       chatType,
       chatName,

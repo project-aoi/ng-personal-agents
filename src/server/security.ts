@@ -536,3 +536,26 @@ export function assertSafeAttachmentServePath(
   }
   return resolved;
 }
+
+export function maskSecret(secret: string | undefined): string | null {
+  if (!secret) return null;
+  if (secret.length <= 8) return '***';
+  return `${secret.slice(0, 4)}***${secret.slice(-4)}`;
+}
+
+/**
+ * Treat empty strings, placeholder masks (`***`, `••••`), or an echoed-back `maskSecret(existing)`
+ * preview as "unchanged" so saving non-secret fields never clobbers stored credentials.
+ */
+export function isMaskedOrEmptySecret(
+  incoming: unknown,
+  existing: string | undefined,
+): boolean {
+  if (typeof incoming !== 'string') return true;
+  const trimmed = incoming.trim();
+  if (!trimmed) return true;
+  if (/^[*•·]+$/.test(trimmed)) return true;
+  const currentMasked = maskSecret(existing);
+  if (currentMasked && trimmed === currentMasked) return true;
+  return false;
+}

@@ -10,6 +10,7 @@ import type {
   LiveStreamFinishResult,
   LiveStreamHandle,
   OutboundTarget,
+  VoiceOutboxPayload,
 } from '../types.js';
 import { AlbumBuffer } from '../album-buffer.js';
 import {
@@ -73,10 +74,24 @@ export interface TelegramApiLike {
     document: InputFile,
     other?: Record<string, unknown>,
   ): Promise<unknown>;
-  sendChatAction(
+  sendVoice(
+    chatId: number | string,
+    voice: InputFile,
+    other?: Record<string, unknown>,
+  ): Promise<unknown>;
+  sendChatAction?(
     chatId: number | string,
     action: 'typing',
   ): Promise<unknown>;
+}
+
+function telegramReplyOptions(target: OutboundTarget, reply = true): Record<string, unknown> {
+  return {
+    ...(reply && target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
+      ? { reply_parameters: { message_id: Number(target.replyToMessageId), allow_sending_without_reply: true } } : {}),
+    ...(target.threadId && /^\d+$/.test(target.threadId)
+      ? { message_thread_id: Number(target.threadId) } : {}),
+  };
 }
 
 export interface TelegramBotLike {
@@ -290,6 +305,7 @@ export class TelegramStreamHandle implements LiveStreamHandle {
   private readonly api: TelegramApiLike;
   private readonly chatIdNum: number;
   private readonly replyToMsgId?: number;
+  private readonly threadId?: number;
   private readonly throttleMs: number;
 
   private state: 'idle' | 'streaming' | 'completed' | 'aborted' = 'idle';
@@ -305,11 +321,13 @@ export class TelegramStreamHandle implements LiveStreamHandle {
     api: TelegramApiLike;
     chatIdNum: number;
     replyToMsgId?: number;
+    threadId?: number;
     throttleMs: number;
   }) {
     this.api = opts.api;
     this.chatIdNum = opts.chatIdNum;
     this.replyToMsgId = opts.replyToMsgId;
+    this.threadId = opts.threadId;
     this.throttleMs = opts.throttleMs;
   }
 
@@ -468,9 +486,10 @@ export class TelegramStreamHandle implements LiveStreamHandle {
     streaming = false,
   ): Promise<number> {
     const html = markdownToTelegramHtml(md, { streaming });
-    const baseOpts: Record<string, unknown> = replyToMsgId
-      ? { reply_parameters: { message_id: replyToMsgId } }
-      : {};
+    const baseOpts = {
+      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+      ...(this.threadId ? { message_thread_id: this.threadId } : {}),
+    };
     try {
       const res = await this.api.sendMessage(this.chatIdNum, html, {
         ...baseOpts,
@@ -585,6 +604,7 @@ export class TelegramAdapter implements IMChannelAdapter {
       threads: false,
       images: true,
       files: true,
+      voice: true,
       cards: false,
       liveStream: config.liveStream !== false,
       liveProgress: false,
@@ -852,10 +872,11 @@ export class TelegramAdapter implements IMChannelAdapter {
         senderName,
         text,
         mentions: mentions.length > 0 ? mentions : undefined,
-        thread: replyTo?.message_id
-          ? { replyToId: String(replyTo.message_id) }
-          : undefined,
+        thread: msg.is_topic_message === true && typeof msg.message_thread_id === 'number'
+          ? { threadId: String(msg.message_thread_id), replyToId: replyTo?.message_id ? String(replyTo.message_id) : undefined }
+          : replyTo?.message_id ? { replyToId: String(replyTo.message_id) } : undefined,
         media: media.length > 0 ? media : undefined,
+        hasInboundVoice: Boolean(voice?.file_id),
         timestampMs,
       };
 
@@ -987,21 +1008,13 @@ export class TelegramAdapter implements IMChannelAdapter {
       throw err;
     }
 
-    const replyMsgNum =
-      target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
-        ? Number(target.replyToMessageId)
-        : undefined;
-
     const chunks = splitTelegramChunks(text, FINAL_CHUNK_LIMIT);
     let firstMessageId: string | undefined;
 
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!;
       const html = markdownToTelegramHtml(chunk, { streaming: false });
-      const baseOpts: Record<string, unknown> =
-        i === 0 && replyMsgNum !== undefined
-          ? { reply_parameters: { message_id: replyMsgNum } }
-          : {};
+      const baseOpts = telegramReplyOptions(target, i === 0);
       try {
         const res = await this.bot.api.sendMessage(chatIdNum, html, {
           ...baseOpts,
@@ -1092,7 +1105,22 @@ export class TelegramAdapter implements IMChannelAdapter {
       err.permanent = true;
       throw err;
     }
-    await this.bot.api.sendDocument(chatIdNum, new InputFile(filePath, fileName));
+    await this.bot.api.sendDocument(chatIdNum, new InputFile(filePath, fileName), telegramReplyOptions(target));
+  }
+
+  async sendVoice(target: OutboundTarget, voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void> {
+    if (!this.bot) throw new Error('Telegram adapter is not connected');
+    const chatId = Number(target.chatId);
+    if (!Number.isFinite(chatId)) throw new Error(`Invalid Telegram chat ID: ${target.chatId}`);
+    const opus = media[0];
+    if (!opus?.length || opus.length > MAX_OUTBOUND_FILE_BYTES) {
+      throw Object.assign(new Error('Invalid Telegram voice size'), { permanent: true });
+    }
+    await this.bot.api.sendVoice(chatId, new InputFile(opus, 'voice.ogg'), {
+      ...telegramReplyOptions(target),
+      duration: Math.max(1, Math.round(voice.durationMs / 1000)),
+      caption: voice.caption?.slice(0, 1024),
+    });
   }
 
   async setTyping(chatId: string, active: boolean): Promise<void> {
@@ -1104,7 +1132,7 @@ export class TelegramAdapter implements IMChannelAdapter {
 
     const sendOnce = (): void => {
       if (!this.bot) return;
-      void this.bot.api.sendChatAction(chatIdNum, 'typing').catch(() => {});
+      void this.bot.api.sendChatAction?.(chatIdNum, 'typing').catch(() => {});
     };
 
     sendOnce();
@@ -1133,6 +1161,7 @@ export class TelegramAdapter implements IMChannelAdapter {
       api: this.bot.api,
       chatIdNum,
       replyToMsgId,
+      threadId: target.threadId && /^\d+$/.test(target.threadId) ? Number(target.threadId) : undefined,
       throttleMs,
     });
   }

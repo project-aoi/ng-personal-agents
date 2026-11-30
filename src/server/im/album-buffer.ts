@@ -21,6 +21,7 @@ export function mergeInboundEvents(parts: InboundEvent[]): InboundEvent {
     mentions,
     thread: parts.find((p) => p.thread)?.thread,
     media: media.length > 0 ? media : undefined,
+    hasInboundVoice: parts.some((part) => part.hasInboundVoice) || undefined,
     mergedFrom: parts,
   };
 }

@@ -14,6 +14,126 @@ export type MessageStatus = 'queued' | 'running' | 'steered' | 'done' | 'interru
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
 export type BackendVariant = 'standard' | 'max';
 
+export type TtsVoiceMode = 'off' | 'auto' | 'always';
+export type TtsModel = 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts';
+export type TtsEndpointMode = 'gemini-api' | 'vertex-ai';
+
+export interface TtsVoiceOverride {
+  model?: TtsModel;
+  voice?: string;
+  languageCode?: string | null;
+  style?: string | null;
+  seed?: number | null;
+}
+
+export interface AudioAttachmentMeta {
+  durationMs: number;
+  waveform: number[];
+  transcript?: string;
+  origin: 'tts' | 'upload' | 'inbound';
+  tts?: {
+    provider: 'google-gemini';
+    model: TtsModel;
+    voice: string;
+    languageCode?: string;
+    contentHash?: string;
+  };
+}
+
+export interface TtsVoicePresetDto {
+  id: string;
+  label: string;
+  description: string;
+  model: TtsModel;
+  voice: string;
+  languageCode: string | null;
+  style: string;
+  seed: number;
+  isDefault?: boolean;
+}
+
+export interface TtsVoiceDto {
+  name: string;
+  displayName?: string;
+  languageCodes?: string[];
+  regionCode?: string;
+  gender?: string;
+  accent?: string;
+  description?: string;
+}
+
+export interface TtsSummaryDto {
+  enabled: boolean;
+  configured: boolean;
+  provider: 'google-gemini';
+  model: TtsModel;
+  voice: string;
+  defaultMode: TtsVoiceMode;
+  ffmpegAvailable: boolean;
+}
+
+export interface TtsGoogleConfigDto {
+  endpointMode: TtsEndpointMode;
+  baseUrl?: string;
+  proxyUrl?: string;
+  model: TtsModel;
+  fallbackToLiteOn429: boolean;
+  voice: string;
+  languageCode?: string;
+  style?: string;
+  seed?: number;
+}
+
+interface TtsLimitsDto {
+  defaultMode: TtsVoiceMode;
+  autoReplyInboundVoice: boolean;
+  maxCharsPerTurn: number;
+  segmentTargetChars: number;
+  maxConcurrentJobs: number;
+  maxCliGeneratesPerTurn: number;
+  maxCliSendsPerTurn: number;
+  ffmpegPath?: string;
+}
+
+export interface TtsConfigDto extends TtsLimitsDto, TtsSummaryDto {
+  google: TtsGoogleConfigDto & { hasApiKey: boolean; apiKeyMasked: string | null };
+  ffprobeAvailable: boolean;
+  presets: TtsVoicePresetDto[];
+}
+
+type TtsGoogleConfigPatch = {
+  [K in keyof TtsGoogleConfigDto]?: TtsGoogleConfigDto[K] | (undefined extends TtsGoogleConfigDto[K] ? null : never);
+};
+
+export interface TtsConfigUpdateDto extends Partial<Omit<TtsLimitsDto, 'ffmpegPath'>> {
+  enabled?: boolean;
+  ffmpegPath?: string | null;
+  google?: TtsGoogleConfigPatch & { apiKey?: string; clearApiKey?: boolean };
+}
+
+export interface TtsTestRequestDto {
+  text: string;
+  /** Overrides for this audition only; never persisted. */
+  config?: TtsConfigUpdateDto;
+}
+
+export interface TtsTestResultDto {
+  mimeType: 'audio/mpeg';
+  audioBase64: string;
+  audio: AudioAttachmentMeta;
+  sizeBytes: number;
+}
+
+export interface TtsMessageResultDto {
+  message: MessageDto;
+  attachment: AttachmentMeta;
+  cached: boolean;
+}
+
+export type MessageVoiceState =
+  | { status: 'synthesizing' | 'ready' }
+  | { status: 'error'; error: string };
+
 export interface AttachmentMeta {
   id: string;
   name: string;
@@ -24,6 +144,8 @@ export interface AttachmentMeta {
   mimeType: string;
   sizeBytes: number;
   isImage: boolean;
+  kind?: 'image' | 'audio' | 'file';
+  audio?: AudioAttachmentMeta;
 }
 
 export interface ToolTraceStep {
@@ -133,6 +255,8 @@ export interface SessionDto {
   modelProvider?: string;
   effort?: string;
   backendVariant?: BackendVariant;
+  voiceMode?: TtsVoiceMode;
+  voiceOverride?: TtsVoiceOverride;
   transcriptRelPath: string;
   pinned: boolean;
   archived: boolean;
@@ -185,6 +309,7 @@ export interface SessionHistoryResponse {
   hasMore: boolean;
   activeTurn: ActiveTurnSnapshot | null;
   queuedMessages: MessageDto[];
+  synthesizingMessageIds?: string[];
   eventSeq: number;
 }
 
@@ -235,6 +360,7 @@ export interface IMChannelCapabilities {
   threads: boolean;
   images: boolean;
   files: boolean;
+  voice?: boolean;
   cards: boolean;
   liveStream: boolean;
   liveProgress: boolean;
@@ -300,6 +426,7 @@ export interface CronJobDto {
   id: string;
   name: string;
   sessionId: string;
+  allowSilent?: boolean;
   scheduleType: 'cron' | 'once';
   scheduleExpr: string;
   prompt: string;
@@ -369,6 +496,7 @@ export interface SystemStatusDto {
   outboxPending: number;
   outboxFailed: number;
   preferences: SystemPreferencesDto;
+  tts?: TtsSummaryDto;
   channels: ChannelStatusDto[];
   runners: RunnerInfoDto[];
 }
@@ -387,6 +515,8 @@ export type LiveEvent =
   | { type: 'session_deleted'; sessionId: string }
   | { type: 'message_created'; sessionId: string; message: MessageDto }
   | { type: 'message_updated'; sessionId: string; message: MessageDto }
+  | ({ type: 'message_voice_state'; sessionId: string; messageId: string } & MessageVoiceState)
+  | { type: 'tts_config_updated'; summary: TtsSummaryDto }
   | { type: 'turn_started'; sessionId: string; turn: ActiveTurnSnapshot }
   | {
       type: 'turn_delta';

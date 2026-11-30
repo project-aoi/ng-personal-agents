@@ -50,7 +50,8 @@
 - **Paper & Ink 极简四界面 WebUI**：提供**对话 / 归档 / 规则 / 设置**四个核心视图，支持亮/暗/跟随系统主题、中文 IME 防误触、拖拽上传附件；执行中可随时**插话引导**（`⌘/Ctrl+Enter`）、**排队接力**或**一键中断**（空框按 `Esc`）。
 - **跨引擎随身记忆（`AGENTS.md`）**：无需额外向量库或记忆服务，单一文件统一承载个人偏好、工程规范与日程提醒；未变更时 100% 保留 Prompt Cache，更新后旧会话下一轮自动感知。
 - **纯文本 Markdown 归档与无缝换模型**：每轮 Web 与 IM 对话自动追加到本地 `transcripts/` 目录并维护索引，支持全文检索与 `rg` 查阅；会话中途切换 Runner 时自动桥接上下文。
-- **24/7 定时任务与本地优先安全**：支持标准 Cron 表达式、相对延时与单次提醒，结果可自动推送至绑定 IM；默认仅监听 `127.0.0.1:3090`，监听非回环地址时强制令牌认证，删除会话绝不删除工作区目录。
+- **Gemini 语音合成与 IM 语音收发**：在 WebUI 朗读助手回复，按会话设置 IM 语音回复，也可用 `ngpa voice` 先生成口播、试听后再发送。
+- **24/7 定时任务与本地优先安全**：支持标准 Cron 表达式、相对延时与单次提醒，结果可自动推送至绑定 IM；周期巡检无新情况时可静默结束。默认仅监听 `127.0.0.1:3090`，监听非回环地址时强制令牌认证，删除会话绝不删除工作区目录。
 
 ---
 
@@ -113,8 +114,8 @@ pnpm build
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [使用指南](./docs/usage-guide.md) | WebUI 快捷键、Web / IM 统一斜杠命令、4 大 Runner 能力对照、随身记忆 `AGENTS.md`、Transcript 归档与定时任务 |
-| [配置、IM 接入与部署指南](./docs/configuration.md) | CLI 子命令、全部环境变量、飞书 / Telegram / QQ / 微信接入与配对安全、公网反向代理部署及本地开发说明 |
+| [使用指南](./docs/usage-guide.md) | WebUI 快捷键、Web / IM 斜杠命令、Runner 能力对照、随身记忆与归档、[定时任务与静默巡检](./docs/usage-guide.md#6-247-定时任务cron--once)、[朗读与语音收发](./docs/usage-guide.md#7-朗读与语音收发) |
+| [配置、IM 接入与部署指南](./docs/configuration.md) | CLI 子命令、环境变量、四端 IM 接入与配对安全、[Gemini TTS 配置](./docs/configuration.md#7-配置-gemini-tts)、公网反向代理与本地开发 |
 | [系统架构设计](./docs/architecture.md) | 守护进程模块架构、SQLite WAL / FTS5 存储 Schema、事件总线与核心实现不变量 |
 | [HTTP & SSE API 契约](./docs/api-contract.md) | 全部 REST API 端点、鉴权机制与实时 SSE 事件协议 |
 

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
@@ -164,6 +164,23 @@ export function applySchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_cron_jobs_session
       ON cron_jobs(session_id);
 
+    CREATE TABLE IF NOT EXISTS cron_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_id TEXT NOT NULL,
+      job_name TEXT NOT NULL,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      triggered_at INTEGER NOT NULL,
+      finished_at INTEGER NOT NULL,
+      outcome TEXT NOT NULL,
+      signal_source TEXT,
+      summary TEXT,
+      tool_count INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      injected_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_cron_runs_pending ON cron_runs(session_id, injected_at, triggered_at);
+    CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id, id);
+
     CREATE TABLE IF NOT EXISTS kv_state (
       key TEXT PRIMARY KEY,
       value_json TEXT NOT NULL,
@@ -171,5 +188,19 @@ export function applySchema(db: DatabaseSync): void {
     );
   `);
 
-  db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((row) => row.name));
+    if (!columns.has('voice_mode')) db.exec('ALTER TABLE sessions ADD COLUMN voice_mode TEXT');
+    if (!columns.has('voice_override_json')) db.exec('ALTER TABLE sessions ADD COLUMN voice_override_json TEXT');
+    if (!columns.has('pending_rollback_json')) db.exec('ALTER TABLE sessions ADD COLUMN pending_rollback_json TEXT');
+    const cronColumns = db.prepare('PRAGMA table_info(cron_jobs)').all();
+    if (!cronColumns.some((row) => row.name === 'allow_silent')) {
+      db.exec('ALTER TABLE cron_jobs ADD COLUMN allow_silent INTEGER NOT NULL DEFAULT 1');
+    }
+    db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}; COMMIT;`);
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }

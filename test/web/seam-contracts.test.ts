@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../src/web/api/client';
+import { isPlayableAudioAttachment } from '../../src/web/utils/tts-config';
 import {
   buildChannelConfigPayload,
   defaultChannelForm,
@@ -274,5 +275,59 @@ describe('Turn status localization & transcript YAML frontmatter parser', () => 
 
     const plain = '# Just Markdown\n\nBody text';
     expect(parseTranscriptFrontmatter(plain)).toEqual({ meta: {}, body: plain });
+  });
+});
+
+describe('Voice Settings and playback HTTP seams', () => {
+  it('renders SILK and AMR as downloads while still playing legacy MP3 attachments', () => {
+    for (const mimeType of ['audio/silk', 'audio/amr', 'audio/amr-wb']) {
+      for (const kind of ['file', 'audio', undefined] as const) {
+        expect(isPlayableAudioAttachment({ isImage: false, kind, mimeType })).toBe(false);
+      }
+    }
+    const mp3 = { isImage: false, mimeType: 'audio/mpeg' };
+    expect(isPlayableAudioAttachment(mp3)).toBe(true);
+    expect(isPlayableAudioAttachment({ ...mp3, kind: 'audio' })).toBe(true);
+    expect(isPlayableAudioAttachment({ ...mp3, kind: 'file' })).toBe(false);
+  });
+
+  it('switches all six typed presets without touching credentials; keeps Leda default and clears optional language for #05', async () => {
+    const { TTS_VOICE_PRESETS, defaultTtsConfig } = await import('../../src/server/tts/presets.js');
+    const { buildTtsPatch, makeTtsForm, matchesPreset, presetPatch, voiceDownloadUrl } = await import('../../src/web/utils/tts-config.js');
+    const { google: { apiKey: _, ...google }, ...config } = defaultTtsConfig();
+    const dto = {
+      ...config, ...google, google: { ...google, apiKeyMasked: 'mock***mask', hasApiKey: true },
+      configured: true, ffmpegAvailable: true, ffprobeAvailable: true, presets: [...TTS_VOICE_PRESETS],
+    };
+    const form = makeTtsForm(dto);
+    expect(TTS_VOICE_PRESETS.map(({ voice }) => voice)).toEqual(['Zephyr', 'ja-jp-assistant-7', 'zh-cn-techagent-1', 'Leda', 'Laomedeia', 'Zephyr']);
+    expect(TTS_VOICE_PRESETS.filter((preset) => matchesPreset(form.google, preset)).map(({ id, isDefault }) => [id, isDefault])).toEqual([['04-leda-sunny-smile', true]]);
+    const patch = presetPatch(TTS_VOICE_PRESETS[4]!);
+    expect(patch).toMatchObject({ voice: 'Laomedeia', languageCode: null, seed: 103 });
+    expect(buildTtsPatch(dto, form)).toEqual({});
+    expect(buildTtsPatch(dto, { ...form, google: { ...form.google, clearApiKey: true } })).toEqual({ google: { clearApiKey: true } });
+    expect(buildTtsPatch(dto, { ...form, google: { ...form.google, ...patch } }).google).not.toHaveProperty('apiKey');
+    expect(form.google?.apiKey).toBe('');
+    expect(JSON.stringify(form)).not.toContain('mock***mask');
+    expect(voiceDownloadUrl('/api/attachments/s/d/voice.mp3')).toBe('/api/attachments/s/d/voice.mp3?download=1');
+    expect(voiceDownloadUrl('/voice.mp3?x=1')).toBe('/voice.mp3?x=1&download=1');
+  });
+
+  it('uses same-origin credentials, encoded path parameters and the expected JSON operations', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}));
+    await api.getTtsConfig();
+    await api.updateTtsConfig({ google: { clearApiKey: true } });
+    await api.testTts({ text: '试听', config: { google: { voice: 'Leda' } } });
+    await api.listTtsVoices('ja JP');
+    await api.synthesizeMessage('s/1', 'm 2');
+    expect(fetch.mock.calls.map(([url, options]) => [url, options?.method ?? 'GET', options?.credentials])).toEqual([
+      ['/api/tts/config', 'GET', 'same-origin'],
+      ['/api/tts/config', 'PUT', 'same-origin'],
+      ['/api/tts/test', 'POST', 'same-origin'],
+      ['/api/tts/voices?languageCode=ja%20JP', 'GET', 'same-origin'],
+      ['/api/sessions/s%2F1/messages/m%202/tts', 'POST', 'same-origin'],
+    ]);
+    expect(JSON.parse(fetch.mock.calls[1]![1]!.body as string)).toEqual({ google: { clearApiKey: true } });
+    expect(JSON.parse(fetch.mock.calls[2]![1]!.body as string)).toEqual({ text: '试听', config: { google: { voice: 'Leda' } } });
   });
 });

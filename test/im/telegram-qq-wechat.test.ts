@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import type { InboundEvent } from '../../src/server/im/types.js';
+import { AppStore } from '../../src/server/db/store.js';
+import { buildOutboxTargetKey, OutboxWorker } from '../../src/server/im/outbox.js';
+import type { InboundEvent, VoiceOutboxPayload } from '../../src/server/im/types.js';
 import {
   closeUnclosedCodeFences,
   markdownToTelegramHtml,
@@ -76,18 +81,24 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
       sendPhoto: vi.fn(async () => ({})),
       sendAnimation: vi.fn(async () => ({})),
       sendDocument: vi.fn(async () => ({})),
+      sendVoice: vi.fn(async () => ({})),
       sendChatAction: vi.fn(async () => ({})),
     };
 
     const handle = new TelegramStreamHandle({
       api,
       chatIdNum: 42,
+      replyToMsgId: 6,
+      threadId: 4,
       throttleMs: 10,
     });
 
     handle.pushText('Step 1');
     await new Promise((r) => setTimeout(r, 25));
     expect(sent).toHaveLength(1);
+    expect(sent[0]?.opts).toMatchObject({
+      reply_parameters: { message_id: 6, allow_sending_without_reply: true }, message_thread_id: 4,
+    });
 
     // Simulate 429 retry_after followed by entity parse error on finish
     vi.mocked(api.editMessageText)
@@ -124,6 +135,7 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
         sendPhoto: vi.fn(async () => ({})),
         sendAnimation: vi.fn(async () => ({})),
         sendDocument: vi.fn(async () => ({})),
+        sendVoice: vi.fn(async () => ({})),
         sendChatAction: vi.fn(async (chatId) => {
           chatActions.push(chatId);
           return {};
@@ -150,6 +162,13 @@ describe('telegram.ts — HTML conversion, chunking, throttled edit streaming & 
     await adapter.start(async (ev) => {
       events.push(ev);
     });
+
+    await adapter.sendVoice({ channel: 'telegram', chatId: '-42', replyToMessageId: '22', threadId: '8' },
+      { kind: 'voice', target: { channel: 'telegram', chatId: '-42' }, filePath: '/test/voice.mp3',
+        fileName: 'voice.mp3', mimeType: 'audio/mpeg', durationMs: 2800, caption: '小结' },
+      [Buffer.from('OggS test fixture')]);
+    expect(mockBot.api.sendVoice).toHaveBeenCalledExactlyOnceWith(-42, expect.objectContaining({ filename: 'voice.ogg' }),
+      { reply_parameters: { message_id: 22, allow_sending_without_reply: true }, message_thread_id: 8, duration: 3, caption: '小结' });
 
     // Oversized >20MB document should NOT enqueue a downloader, just include a note
     await handlers.get('message:document')!({
@@ -303,14 +322,18 @@ describe('qq.ts — OAuth singleflight, WS Gateway v2 opcodes & passive/proactiv
           attachments: [
             { url: 'https://cdn.qq.test/1.png', content_type: 'image/png', filename: '1.png' },
             { url: 'https://cdn.qq.test/2.pdf', content_type: 'application/pdf', filename: '2.pdf' },
+            { url: 'https://cdn.qq.test/audio.silk', content_type: 'audio/silk', filename: 'audio.silk' },
+            { url: 'https://cdn.qq.test/voice', content_type: 'voice', filename: 'voice.amr' },
+            { url: 'https://cdn.qq.test/song.mp3', content_type: 'audio/mpeg', filename: 'song.mp3' },
           ],
         },
       }),
     );
     await new Promise((r) => setTimeout(r, 15));
     expect(events).toHaveLength(1);
-    expect(events[0]?.text).toBe('check these');
-    expect(events[0]?.media).toHaveLength(2);
+    expect(events[0]).toMatchObject({ text: 'check these', hasInboundVoice: true });
+    expect(events[0]?.media?.map((item) => item.kind)).toEqual(['image', 'file', 'audio', 'audio', 'audio']);
+    expect(await events[0]?.media?.[2]?.download(1024)).toEqual(Buffer.from('att-bytes'));
 
     // 1. Fresh passive reply (<4.5m) includes msg_id
     await adapter.sendText(
@@ -350,6 +373,101 @@ describe('qq.ts — OAuth singleflight, WS Gateway v2 opcodes & passive/proactiv
     expect(apiBodies[3]?.msg_id).toBeUndefined();
 
     await adapter.stop();
+  });
+});
+
+describe('QQ voice Outbox', () => {
+  it('sends SILK in order without pushing proactive text or replaying a partially sent clip', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngpa-qq-voice-'));
+    const store = new AppStore(path.join(dir, 'ngpa.db'));
+    const calls: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
+    let uploads = 0;
+    const now = Date.now();
+    const adapter = new QQAdapter({ appId: 'qq_app', appSecret: 'qq_sec' }, {
+      now: () => now,
+      fetchImpl: async (input, init) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === '/app/getAppAccessToken') return Response.json({ access_token: 'test-token' });
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        calls.push({ endpoint: pathname, body });
+        if (body.msg_type === 7 && body.msg_id === 'voice-expired-on-server') {
+          return Response.json({ code: 40034005, message: 'msg_id expired' }, { status: 400 });
+        }
+        if (body.msg_type === 7 && body.msg_id === 'partial' && (body.media as { file_info: string }).file_info === 'part-4') {
+          return Response.json({ message: 'temporary failure on second part' }, { status: 503 });
+        }
+        return Response.json(pathname.endsWith('/files') ? { file_info: 'part-' + ++uploads } : { id: 'message' });
+      },
+    });
+    vi.spyOn(adapter, 'isConnected').mockReturnValue(true);
+    const files = [Buffer.from('\x02#!SILK_V3one'), Buffer.from('\x02#!SILK_V3two')];
+    const mp3 = path.join(await fs.realpath(dir), 'archive.mp3');
+    await fs.writeFile(mp3, 'fixture mp3');
+    const target = { channel: 'qq' as const, chatId: 'group:g1', replyToMessageId: 'anchor', replyAnchorReceivedAtMs: now - 1000 };
+    const enqueue = (destination: VoiceOutboxPayload['target']) => store.outbox.enqueue({
+      channel: 'qq', targetKey: buildOutboxTargetKey(destination), payload: {
+        kind: 'voice', target: destination, filePath: mp3, fileName: 'archive.mp3', mimeType: 'audio/mpeg',
+        durationMs: 60_000, caption: '小结', transcript: '语音正文',
+      },
+    });
+    try {
+      const worker = new OutboxWorker({ store: store.outbox, getAdapter: () => adapter, prepareVoice: async () => files });
+      for (let i = 0; i < 3; i++) await adapter.sendText(target, 'ordinary text');
+      enqueue(target);
+      await worker.flushOnce();
+      expect(calls.slice(3)).toEqual([
+        { endpoint: '/v2/groups/g1/files', body: { file_type: 3, file_data: files[0]!.toString('base64'), srv_send_msg: false } },
+        { endpoint: '/v2/groups/g1/messages', body: { msg_type: 7, media: { file_info: 'part-1' }, msg_id: 'anchor', msg_seq: expect.any(Number) } },
+        { endpoint: '/v2/groups/g1/files', body: { file_type: 3, file_data: files[1]!.toString('base64'), srv_send_msg: false } },
+        { endpoint: '/v2/groups/g1/messages', body: { msg_type: 7, media: { file_info: 'part-2' }, msg_id: 'anchor', msg_seq: expect.any(Number) } },
+      ]);
+      const sequences = calls.filter(({ body }) => body.msg_id === 'anchor').map(({ body }) => Number(body.msg_seq));
+      expect(sequences).toEqual(Array.from({ length: 5 }, (_, i) => sequences[0]! + i));
+
+      enqueue(target); // quota used up by 3 text + 2 voice segments
+      enqueue({ ...target, chatId: 'c2c:u1', replyToMessageId: 'old-anchor', replyAnchorReceivedAtMs: now - 270_000 });
+      await worker.flushOnce();
+      expect(uploads).toBe(2);
+      expect(calls).toHaveLength(7);
+      expect(store.outbox.list('failed')).toHaveLength(2);
+
+      // With exactly one remaining passive reply, the summary fits while the clip does not.
+      const oneLeft = { ...target, replyToMessageId: 'one-left' };
+      for (let i = 0; i < 4; i++) await adapter.sendText(oneLeft, 'ordinary text');
+      enqueue(oneLeft);
+      await worker.flushOnce();
+      expect(calls.at(-1)).toEqual({ endpoint: '/v2/groups/g1/messages',
+        body: { content: '🎙️ 小结\n语音正文', msg_type: 0, msg_id: 'one-left', msg_seq: expect.any(Number) } });
+      expect(uploads).toBe(2);
+
+      const partial = enqueue({ ...target, replyToMessageId: 'partial' });
+      const beforePartial = calls.length;
+      await worker.flushOnce();
+      expect(calls.slice(beforePartial).map(({ body }) => body.file_type ?? body.msg_type)).toEqual([3, 7, 3, 7]);
+      expect(store.outbox.list('failed').find((row) => row.id === partial.id)?.lastError).toContain('1/2 segments');
+      expect(await worker.flushOnce()).toBe(0);
+      // An explicit push can still send voice; only the implicit fallback text is passive-only.
+      enqueue({ channel: 'qq', chatId: 'c2c:u1' });
+      await worker.flushOnce();
+      expect(calls.at(-4)?.endpoint).toBe('/v2/users/u1/files');
+      expect(calls.at(-1)).toEqual({ endpoint: '/v2/users/u1/messages',
+        body: { msg_type: 7, media: { file_info: 'part-6' }, msg_seq: expect.any(Number) } });
+      const beforeServerRejection = calls.length;
+      enqueue({ ...target, replyToMessageId: 'voice-expired-on-server' });
+      await worker.flushOnce();
+      expect(calls.slice(beforeServerRejection).map(({ body }) => body.file_type ?? body.msg_type)).toEqual([3, 7]);
+      expect(uploads).toBe(7);
+      const beforeUnanchored = calls.length;
+      const withoutAnchor = enqueue({ channel: 'qq', chatId: 'c2c:u1' });
+      await new OutboxWorker({ store: store.outbox, getAdapter: () => adapter,
+        prepareVoice: async () => [Buffer.from('not SILK')] }).flushOnce();
+      expect(calls).toHaveLength(beforeUnanchored);
+      expect(store.outbox.list('failed').find((row) => row.id === withoutAnchor.id)?.lastError).toContain('no usable passive reply anchor');
+      expect(store.outbox.list('sent')).toHaveLength(3);
+    } finally {
+      store.checkpointAndClose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -437,7 +555,7 @@ describe('wechat-crypto.ts & wechat.ts — AES-128-ECB, QR login, cursor durabil
       events.push(ev);
     });
     expect(outcome1).toBe('ok');
-    expect(events[0]?.text).toBe('hello\ntranscribed voice');
+    expect(events[0]).toMatchObject({ text: 'hello\ntranscribed voice', hasInboundVoice: true });
     expect(persisted).toMatchObject({
       getUpdatesBuf: 'cursor-2',
       contextTokens: {
@@ -471,6 +589,80 @@ describe('wechat-crypto.ts & wechat.ts — AES-128-ECB, QR login, cursor durabil
     expect(outcome2).toBe('expired');
     expect(restarted.isExpired()).toBe(true);
     expect(statuses).toContain('expired');
+  });
+
+  it('delivers the untouched source MP3 as an encrypted file card and handles -14 at both upload and send', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ngpa-wx-voice-'));
+    const store = new AppStore(path.join(dir, 'ngpa.db'));
+    const filePath = path.join(await fs.realpath(dir), 'voice.mp3');
+    const audio = Buffer.from('ID3 fixture mp3');
+    const target = { channel: 'wechat' as const, chatId: 'wx_user@im.wechat' };
+    const statuses: string[] = [];
+    let stage: 'success' | 'expired-upload' | 'expired-send' = 'success';
+    let cdnBody: Buffer | undefined;
+    const sent: unknown[] = [];
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('getuploadurl')) {
+        expect(Buffer.from(new Headers(init?.headers).get('X-WECHAT-UIN')!, 'base64').toString()).toMatch(/^\d{1,10}$/);
+        expect(JSON.parse(String(init?.body))).toMatchObject({ media_type: 3, to_user_id: target.chatId,
+          rawsize: audio.length, filesize: 16, no_need_thumb: true, filekey: expect.stringMatching(/^[0-9a-f]{32}$/) });
+        if (stage === 'expired-upload') return Response.json({ ret: -14 });
+        return Response.json(stage === 'expired-send'
+          ? { upload_param: 'from-getuploadurl' }
+          : { upload_full_url: 'https://cdn.test/upload/voice' });
+      }
+      if (url.hostname === 'cdn.test') {
+        expect(url.pathname).toBe(stage === 'expired-send' ? '/upload' : '/upload/voice');
+        if (stage === 'expired-send') expect(url.searchParams.get('encrypted_query_param')).toBe('from-getuploadurl');
+        cdnBody = Buffer.from(init?.body as Uint8Array);
+        return new Response(null, { status: 200, headers: { 'x-encrypted-param': 'cdn-voice' } });
+      }
+      expect(url.pathname).toBe('/ilink/bot/sendmessage');
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json(stage === 'expired-send' ? { errcode: -14 } : { ret: 0 });
+    });
+    const getAdapter = () => new WeChatAdapter({ botToken: 'fixture-token', ilinkBotId: 'bot@im.bot', cdnBaseUrl: 'https://cdn.test' }, {
+      fetchImpl, loadState: () => ({ contextTokens: { [target.chatId]: { token: 'ct_fixture', updatedAt: Date.now() } } }),
+      onStatusChange: (state) => statuses.push(state),
+    });
+    try {
+      await fs.writeFile(filePath, audio);
+      const adapter = getAdapter();
+      vi.spyOn(adapter, 'isConnected').mockReturnValue(true);
+      const prepareVoice = vi.fn();
+      store.outbox.enqueue({ channel: 'wechat', targetKey: buildOutboxTargetKey(target), payload: {
+        kind: 'voice', target, filePath, fileName: 'voice.mp3', mimeType: 'audio/mpeg', durationMs: 1000, transcript: '语音',
+      } });
+      await new OutboxWorker({ store: store.outbox, getAdapter: () => adapter, prepareVoice }).flushOnce();
+      expect(prepareVoice).not.toHaveBeenCalled();
+      expect(store.outbox.list('sent')).toHaveLength(1);
+      expect(sent).toEqual([expect.objectContaining({ msg: expect.objectContaining({
+        to_user_id: target.chatId, context_token: 'ct_fixture', item_list: [{
+          type: 4, file_item: { file_name: 'voice.mp3', len: String(audio.length),
+            media: { encrypt_query_param: 'cdn-voice', aes_key: expect.any(String), encrypt_type: 1 } },
+        }],
+      }) })]);
+      const key = (sent[0] as { msg: { item_list: [{ file_item: { media: { aes_key: string } } }] } }).msg.item_list[0].file_item.media.aes_key;
+      expect(decryptAesEcb(cdnBody!, parseAesKey(key))).toEqual(audio);
+
+      stage = 'expired-upload';
+      const expiredBeforeUpload = getAdapter();
+      await expect(expiredBeforeUpload.sendFile(target, filePath, 'voice.mp3')).rejects.toMatchObject({ permanent: true });
+      expect(expiredBeforeUpload.isExpired()).toBe(true);
+      expect(sent).toHaveLength(1);
+
+      stage = 'expired-send';
+      await expect(adapter.sendFile(target, filePath, 'voice.mp3')).rejects.toMatchObject({ permanent: true });
+      expect(adapter.isExpired()).toBe(true);
+      expect(statuses).toEqual(['expired', 'expired']);
+      expect(sent).toHaveLength(2);
+      await expect(adapter.sendText(target, 'fallback')).rejects.toThrow('session expired');
+      expect(sent).toHaveLength(2);
+    } finally {
+      store.checkpointAndClose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('runs QR login flow and yields ownerUserId + credentials on confirmation', async () => {

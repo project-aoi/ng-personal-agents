@@ -367,6 +367,8 @@ function createMockHost(rootDir: string) {
         s.modelProvider = patch.modelProvider ?? undefined;
       }
       if (patch.effort !== undefined) s.effort = patch.effort ?? undefined;
+      if (patch.voiceMode !== undefined) s.voiceMode = patch.voiceMode ?? undefined;
+      if (patch.voiceOverride !== undefined) s.voiceOverride = patch.voiceOverride ?? undefined;
       if (patch.backendVariant !== undefined) {
         s.backendVariant = patch.backendVariant ?? undefined;
       }
@@ -553,14 +555,14 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     const handlers = new Map<string, (ctx: Record<string, unknown>) => Promise<void>>();
     const sendMessage = vi.fn(async () => ({ message_id: 100 }));
     const bot = {
-      api: { getMe: async () => ({ id: 99, username: 'mybot' }), sendMessage },
+      api: { getMe: async () => ({ id: 99, username: 'mybot' }), getFile: async () => ({ file_path: 'voice.oga' }), sendMessage },
       on: (filter: string, handler: (ctx: Record<string, unknown>) => Promise<void>) => {
         handlers.set(filter, handler);
       },
       start: async () => {},
       stop: async () => {},
     } as unknown as TelegramBotLike;
-    const telegram = new TelegramAdapter({ botToken: '1:A' }, { createBot: () => bot });
+    const telegram = new TelegramAdapter({ botToken: '1:A' }, { createBot: () => bot, downloadFile: async () => Buffer.from('OggS fixture') });
     const gw = createIMGateway(host, { adapters: { telegram } });
     await gw.start();
 
@@ -599,7 +601,23 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
 
       await emitText(4, '@MyBot hello', '@MyBot');
       expect(submitted).toHaveLength(1);
-      expect(submitted[0]).toMatchObject({ sessionId: binding?.sessionId, content: 'hello' });
+      expect(submitted[0]).toMatchObject({ sessionId: binding?.sessionId, content: 'hello', preferVoiceReply: false });
+
+      await handlers.get('message:voice')!({ chat, message: {
+        message_id: 5, caption: '@mybot', caption_entities: [{ type: 'mention', offset: 0, length: 6 }],
+        is_topic_message: true, message_thread_id: 8, voice: { file_id: 'voice-1' },
+      } });
+      expect(submitted).toHaveLength(2);
+      expect(submitted[1]).toMatchObject({
+        sessionId: binding?.sessionId, preferVoiceReply: true,
+        attachments: [{ mimeType: 'audio/ogg' }], replyTarget: { threadId: '8', replyToMessageId: '5' },
+      });
+      await handlers.get('message:audio')!({ chat, message: {
+        message_id: 6, caption: '@mybot', caption_entities: [{ type: 'mention', offset: 0, length: 6 }],
+        audio: { file_id: 'music-1', file_name: 'song.mp3', mime_type: 'audio/mpeg' },
+      } });
+      expect(submitted).toHaveLength(3);
+      expect(submitted[2]).toMatchObject({ preferVoiceReply: false, attachments: [{ name: 'song.mp3' }] });
       expect(sendMessage).toHaveBeenCalledTimes(1);
     } finally {
       await gw.stop();
@@ -655,6 +673,24 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     expect(topicSession.cwd).toBe(parentSess.cwd);
     expect(topicSession.runner).toBe('codex');
     expect(submitted[0]?.replyTarget.replyInThread).toBe(true);
+
+    // /voice is local to the bound topic and does not submit a prompt to the runner.
+    for (const [i, command, reply] of [
+      ['/voice always', 'always'],
+      ['/voice preset 04-leda-sunny-smile', 'Leda'],
+      ['/voice voice Zephyr', 'Zephyr'],
+      ['/voice status', 'Zephyr'],
+    ].map(([command, reply], i) => [i, command, reply] as const)) {
+      await fsAdapter.emit({
+        kind: 'message', channel: 'feishu', chatId: 'oc_team', chatType: 'group',
+        externalMessageId: 'om_voice_' + i, text: '@Happy Claw ' + command,
+        mentions: [{ name: 'Happy Claw', isBot: true }], thread: { threadId: 'omt_topic_1' }, timestampMs: Date.now(),
+      });
+      expect(fsAdapter.sentTexts.at(-1)?.text).toContain(reply);
+    }
+    expect(topicSession).toMatchObject({ voiceMode: 'always', voiceOverride: { voice: 'Zephyr', seed: 202 } });
+    expect(parentSess.voiceMode).toBeUndefined();
+    expect(submitted).toHaveLength(1);
 
     // Space-in-mention `/model` command inside topic returns interactive Feishu card!
     await fsAdapter.emit({
@@ -715,6 +751,45 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     expect(interrupted).toEqual([topicSessId]);
 
     await gw.stop();
+  });
+
+  it('keeps a buffered cron invisible until final text and attachments can be sent once', async () => {
+    const root = makeTempDir();
+    const { host, defaultCwd, outboxRows } = createMockHost(root);
+    const feishu = createMockAdapter('feishu');
+    const gw = createIMGateway(host, { adapters: { feishu: feishu.adapter } });
+    await gw.start();
+    try {
+      const sess = host.createSession({ title: 'Quiet Cron' });
+      const opts = {
+        sessionId: sess.id, sourceChannel: 'cron' as const, buffered: true,
+        replyTarget: { channel: 'feishu' as const, chatId: 'oc_1' },
+      };
+      const result = { aborted: false, sessionCwd: defaultCwd, sessionAttachmentsDir: host.getSessionAttachmentsDir(sess.id) };
+      const snapshot = {
+        turnId: 'silent-cron', sessionId: sess.id, runner: 'claude' as const, startedAt: Date.now(),
+        status: 'Running', thinkingText: '', tools: [],
+      };
+      const quiet = gw.createTurnObserver(opts)!;
+      quiet.onStart(snapshot);
+      quiet.onProgress(snapshot);
+      quiet.onText('this is only tentative');
+      await quiet.onComplete({ ...result, finalText: '' });
+      expect(feishu.typingCalls).toEqual([]);
+      expect(feishu.progressUpdates).toBe(0);
+      expect(feishu.streamPushCalls).toEqual([]);
+      expect(outboxRows).toEqual([]);
+
+      fs.writeFileSync(path.join(defaultCwd, 'plot.png'), PNG_BYTES);
+      const reply = gw.createTurnObserver(opts)!;
+      reply.onText('do not use this draft');
+      const finalText = 'Final markdown: ![plot](plot.png)';
+      await reply.onComplete({ ...result, finalText });
+      expect(feishu.streamFinishCalls).toEqual([]);
+      expect(outboxRows.map((row) => row.payload)).toMatchObject([
+        { kind: 'text', text: finalText }, { kind: 'image', fileName: 'plot.png' },
+      ]);
+    } finally { await gw.stop(); }
   });
 
   it('bridges live progress, multi-segment spacing, non-duplicate stream delivery, fallback on stream error & outbound image extraction', async () => {
@@ -1034,6 +1109,8 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
       thinkingText: '',
       tools: [],
     });
+
+    observer.onText('In progress');
 
     // Trigger graceful shutdown while turn is still active
     await gw.stop();

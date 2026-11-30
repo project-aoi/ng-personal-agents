@@ -2,9 +2,10 @@
 // AI responses flow directly as warm editorial prose (NO boxed card!).
 
 import { memo, useState } from 'react';
-import { AlertTriangle, Check, Copy, FileText, Loader2, Square, X } from 'lucide-react';
-import type { ActiveTurnSnapshot, AttachmentMeta, MessageDto } from '../../shared/protocol';
+import { AlertTriangle, Check, Copy, FileText, Loader2, Square, Volume2, X } from 'lucide-react';
+import type { ActiveTurnSnapshot, AttachmentMeta, MessageDto, MessageVoiceState, TtsMessageResultDto } from '../../shared/protocol';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { isPlayableAudioAttachment } from '../utils/tts-config';
 import {
   formatBytes,
   formatClock,
@@ -16,17 +17,21 @@ import {
 import { ChannelBadge } from './Icons';
 import { StreamingMarkdown } from './StreamingMarkdown';
 import { TurnTrace } from './TurnTrace';
+import { beginVoicePlayback, VoiceAudioCard, VoiceSynthesisState } from './VoiceAudioCard';
 
 function AttachmentsList({
   attachments,
   onImageClick,
+  playback,
 }: {
   attachments: AttachmentMeta[];
+  playback?: { id: string; request: number };
   onImageClick: (src: string, alt?: string) => void;
 }) {
   if (!attachments || attachments.length === 0) return null;
   const images = attachments.filter((a) => a.isImage);
-  const files = attachments.filter((a) => !a.isImage);
+  const audio = attachments.filter(isPlayableAudioAttachment);
+  const files = attachments.filter((a) => !a.isImage && !audio.includes(a));
 
   return (
     <div className="att-grid">
@@ -41,6 +46,8 @@ function AttachmentsList({
           <img src={img.url} alt={img.name} loading="lazy" />
         </button>
       ))}
+      {audio.map((a) => <VoiceAudioCard key={a.id} src={a.url} name={a.name} audio={a.audio} downloadUrl={a.url}
+        playRequest={playback?.id === a.id ? playback.request : undefined} />)}
       {files.map((f) => (
         <a
           key={f.id}
@@ -65,13 +72,34 @@ export const MessageTurn = memo(function MessageTurn({
   onImageClick,
   onCancelQueued,
   cancelling = false,
+  onReadAloud,
+  voiceState,
 }: {
   message: MessageDto;
   onImageClick: (src: string, alt?: string) => void;
   onCancelQueued?: () => void;
   cancelling?: boolean;
+  onReadAloud?: (sessionId: string, messageId: string) => Promise<TtsMessageResultDto>;
+  voiceState?: MessageVoiceState;
 }) {
   const [copied, setCopied] = useState(false);
+  const [requesting, setRequesting] = useState(false);
+  const [voiceError, setVoiceError] = useState<string>();
+  const [playback, setPlayback] = useState<{ id: string; request: number }>();
+  const busy = requesting || voiceState?.status === 'synthesizing';
+  const displayVoiceState: MessageVoiceState | undefined = busy ? { status: 'synthesizing' }
+    : voiceError ? { status: 'error', error: voiceError } : voiceState;
+  const readAloud = () => {
+    if (busy || !onReadAloud) return;
+    const request = beginVoicePlayback();
+    setRequesting(true);
+    setVoiceError(undefined);
+    void onReadAloud(message.sessionId, message.id).then(({ attachment }) => {
+      setPlayback({ id: attachment.id, request });
+    }, (error: unknown) => {
+      setVoiceError(error instanceof Error ? error.message : '语音合成失败，请重试。');
+    }).finally(() => setRequesting(false));
+  };
 
   const handleCopy = () => {
     void copyTextToClipboard(message.content).then((ok) => {
@@ -139,6 +167,9 @@ export const MessageTurn = memo(function MessageTurn({
     (trimmedContent === trace?.error?.trim() || trimmedContent === `Error: ${trace?.error?.trim()}`);
   const showProse = trimmedContent.length > 0 && !isDuplicateErrorProse;
 
+  const audioOnly = !trimmedContent && message.attachments.some((attachment) => attachment.audio);
+  const attachmentList = <AttachmentsList attachments={message.attachments} onImageClick={onImageClick} playback={playback} />;
+
   return (
     <article className="turn-ai">
       <div className="turn-ai-head">
@@ -157,6 +188,11 @@ export const MessageTurn = memo(function MessageTurn({
         </div>
         {trimmedContent.length > 0 && (
           <div className="turn-ai-actions">
+            {onReadAloud && ['done', 'interrupted'].includes(message.status) && (
+              <button type="button" className="btn xs ghost voice-read-btn" onClick={readAloud} disabled={busy} title="朗读这条消息">
+                <Volume2 size={14} /> <span>朗读</span>
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn sm"
@@ -174,6 +210,7 @@ export const MessageTurn = memo(function MessageTurn({
         )}
       </div>
 
+      {audioOnly && attachmentList}
       {trace && (
         <TurnTrace
           thinkingText={trace.thinkingText}
@@ -192,7 +229,8 @@ export const MessageTurn = memo(function MessageTurn({
         />
       )}
 
-      <AttachmentsList attachments={message.attachments} onImageClick={onImageClick} />
+      {!audioOnly && attachmentList}
+      {displayVoiceState && <VoiceSynthesisState state={displayVoiceState} onRetry={onReadAloud ? readAloud : undefined} />}
 
       {trace?.error && (
         <div className="turn-error-box" role="alert">

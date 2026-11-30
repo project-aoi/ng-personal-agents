@@ -48,7 +48,7 @@ function parseLocation(pathname: string): RouteState {
   if (pathname.startsWith('/settings')) {
     const rest = pathname.slice('/settings'.length).replace(/^\/+/, '');
     const tab: SettingsTabKey =
-      rest === 'channels' || rest === 'system' || rest === 'runners' ? rest : 'runners';
+      rest === 'channels' || rest === 'system' || rest === 'runners' || rest === 'voice' ? rest : 'runners';
     return {
       surface: 'settings',
       sessionId: null,
@@ -398,6 +398,7 @@ function AppShell({
           <ChatStage
             session={activeSession}
             history={activeSession ? state.histories[activeSession.id] : undefined}
+            onReadAloud={state.ttsSummary?.enabled && state.ttsSummary.configured ? actions.requestMessageVoice : undefined}
             runners={state.runners}
             draft={activeSession ? (state.drafts[activeSession.id] ?? '') : ''}
             sidebarCollapsed={sidebarCollapsed}
@@ -450,6 +451,7 @@ function AppShell({
             }
             onHydrate={actions.hydrateSession}
             onLoadEarlier={actions.loadEarlierMessages}
+            voiceDefaultMode={state.ttsSummary?.enabled && state.ttsSummary.configured ? state.ttsSummary.defaultMode : undefined}
             onUpdateSession={actions.updateSession}
             onClearSession={actions.clearSession}
             onRefreshRunner={actions.refreshRunner}
@@ -521,6 +523,7 @@ function AppShell({
             onRefreshPairing={actions.loadPairing}
             onSetWechatQr={actions.setWechatQr}
             onSavePreferences={actions.updatePreferences}
+            onSaveTtsConfig={actions.saveTtsConfig}
             onOpenAgentsMd={() =>
               navigate({
                 surface: 'agents',

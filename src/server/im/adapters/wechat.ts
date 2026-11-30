@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import QRCode from 'qrcode';
 import type { IMChannelCapabilities } from '../../../shared/protocol.js';
 import type {
@@ -7,9 +8,13 @@ import type {
   InboundMediaItem,
   OutboundTarget,
 } from '../types.js';
+import { MAX_OUTBOUND_FILE_BYTES } from '../media.js';
 import {
   DEFAULT_WECHAT_CDN_BASE,
   downloadAndDecryptMedia,
+  randomWechatUin,
+  uploadMediaFile,
+  WECHAT_ERRCODE_SESSION_EXPIRED,
 } from './wechat-crypto.js';
 
 export const DEFAULT_WECHAT_BASE_URL = 'https://ilinkai.weixin.qq.com';
@@ -30,7 +35,8 @@ const MESSAGE_ITEM_TYPE_VOICE = 3;
 const MESSAGE_ITEM_TYPE_FILE = 4;
 const MESSAGE_ITEM_TYPE_VIDEO = 5;
 const MESSAGE_STATE_FINISH = 2;
-export const WECHAT_ERRCODE_SESSION_EXPIRED = -14;
+const UPLOAD_MEDIA_TYPE_FILE = 3;
+export { WECHAT_ERRCODE_SESSION_EXPIRED } from './wechat-crypto.js';
 
 export interface WeChatAdapterConfig {
   botToken: string;
@@ -60,6 +66,7 @@ export interface WeChatAdapterDeps {
 interface CDNMedia {
   encrypt_query_param?: string;
   aes_key?: string;
+  encrypt_type?: number;
 }
 
 interface WeChatMessageItem {
@@ -67,7 +74,7 @@ interface WeChatMessageItem {
   text_item?: { text?: string };
   image_item?: { media?: CDNMedia; aeskey?: string };
   voice_item?: { media?: CDNMedia; text?: string };
-  file_item?: { media?: CDNMedia; file_name?: string };
+  file_item?: { media?: CDNMedia; file_name?: string; len?: string };
   video_item?: { media?: CDNMedia };
 }
 
@@ -90,11 +97,6 @@ interface GetUpdatesResponse {
   msgs?: WeChatInboundMsg[];
   get_updates_buf?: string;
   longpolling_timeout_ms?: number;
-}
-
-function randomWechatUin(): string {
-  const uint32 = crypto.randomBytes(4).readUInt32BE(0);
-  return Buffer.from(String(uint32), 'utf-8').toString('base64');
 }
 
 export function markdownToWeChatPlainText(md: string): string {
@@ -319,7 +321,8 @@ export class WeChatAdapter implements IMChannelAdapter {
     typing: true,
     threads: false,
     images: false,
-    files: false,
+    files: true,
+    voice: false,
     cards: false,
     liveStream: false,
     liveProgress: false,
@@ -410,71 +413,83 @@ export class WeChatAdapter implements IMChannelAdapter {
   }
 
   async sendText(target: OutboundTarget, text: string): Promise<string | undefined> {
-    if (this.expired) {
-      const err = new Error('WeChat session expired — scan QR code to reconnect') as Error & {
-        permanent: boolean;
-      };
-      err.permanent = true;
-      throw err;
-    }
-
-    const contextEntry = this.contextTokens.get(target.chatId);
-    if (!contextEntry?.token) {
-      const err = new Error(
-        `Missing WeChat context_token for user ${target.chatId}`,
-      ) as Error & { permanent: boolean };
-      err.permanent = true;
-      throw err;
-    }
-
-    const plain = markdownToWeChatPlainText(text);
-    const chunks = splitWeChatChunks(plain, MSG_SPLIT_LIMIT);
+    const contextToken = this.requireContextToken(target.chatId);
+    const chunks = splitWeChatChunks(markdownToWeChatPlainText(text), MSG_SPLIT_LIMIT);
     let firstClientId: string | undefined;
-
     for (const chunk of chunks) {
-      const clientId = String(crypto.randomBytes(4).readUInt32BE(0));
-      const resp = await this.apiPost<{
-        ret?: number;
-        errcode?: number;
-        errmsg?: string;
-      }>('ilink/bot/sendmessage', {
-        msg: {
-          to_user_id: target.chatId,
-          context_token: contextEntry.token,
-          item_list: [
-            { type: MESSAGE_ITEM_TYPE_TEXT, text_item: { text: chunk } },
-          ],
-          message_type: MESSAGE_TYPE_BOT,
-          message_state: MESSAGE_STATE_FINISH,
-          client_id: clientId,
-        },
-        base_info: { channel_version: CHANNEL_VERSION },
+      const clientId = await this.sendItem(target, contextToken, {
+        type: MESSAGE_ITEM_TYPE_TEXT, text_item: { text: chunk },
       });
-
-      const ret = resp.ret ?? 0;
-      const errcode = resp.errcode ?? 0;
-      if (ret === WECHAT_ERRCODE_SESSION_EXPIRED || errcode === WECHAT_ERRCODE_SESSION_EXPIRED) {
-        this.markSessionExpired();
-        const err = new Error('WeChat session expired (errcode -14)') as Error & {
-          permanent: boolean;
-        };
-        err.permanent = true;
-        throw err;
-      }
-      if (ret !== 0 || errcode !== 0) {
-        const errmsg = resp.errmsg ?? '';
-        const err = new Error(
-          `WeChat sendmessage failed: ret=${ret} errcode=${errcode} ${errmsg}`,
-        ) as Error & { permanent?: boolean };
-        if (/context_token|invalid.*token|expired/i.test(errmsg)) {
-          err.permanent = true;
-        }
-        throw err;
-      }
-      if (!firstClientId) firstClientId = clientId;
+      firstClientId ??= clientId;
     }
-
     return firstClientId;
+  }
+
+  async sendFile(target: OutboundTarget, filePath: string, fileName: string): Promise<void> {
+    this.requireContextToken(target.chatId); // Do not upload without a valid reply context.
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size > MAX_OUTBOUND_FILE_BYTES) {
+      throw Object.assign(new Error('Invalid WeChat file or file exceeds 30MB limit'), { permanent: true });
+    }
+    const uploaded = await uploadMediaFile({
+      filePath, toUserId: target.chatId, baseUrl: this.baseUrl, cdnBaseUrl: this.cdnBaseUrl,
+      token: this.config.botToken, mediaType: UPLOAD_MEDIA_TYPE_FILE, fetchImpl: this.fetchFn,
+    }).catch((error: unknown) => {
+      if ((error as { code?: number } | null)?.code === WECHAT_ERRCODE_SESSION_EXPIRED) this.markSessionExpired();
+      throw error;
+    });
+    await this.sendItem(target, this.requireContextToken(target.chatId), {
+      type: MESSAGE_ITEM_TYPE_FILE,
+      file_item: {
+        file_name: fileName,
+        len: String(uploaded.fileSize),
+        media: {
+          encrypt_query_param: uploaded.downloadEncryptedQueryParam,
+          aes_key: Buffer.from(uploaded.aeskey, 'ascii').toString('base64'),
+          encrypt_type: 1,
+        },
+      },
+    });
+  }
+
+  private requireContextToken(chatId: string): string {
+    if (this.expired) {
+      throw Object.assign(new Error('WeChat session expired — scan QR code to reconnect'), { permanent: true });
+    }
+    const token = this.contextTokens.get(chatId)?.token;
+    if (!token) {
+      throw Object.assign(new Error(`Missing WeChat context_token for user ${chatId}`), { permanent: true });
+    }
+    return token;
+  }
+
+  private async sendItem(target: OutboundTarget, contextToken: string, item: WeChatMessageItem): Promise<string> {
+    const clientId = String(crypto.randomBytes(4).readUInt32BE(0));
+    const resp = await this.apiPost<{ ret?: number; errcode?: number; errmsg?: string }>('ilink/bot/sendmessage', {
+      msg: {
+        to_user_id: target.chatId,
+        context_token: contextToken,
+        item_list: [item],
+        message_type: MESSAGE_TYPE_BOT,
+        message_state: MESSAGE_STATE_FINISH,
+        client_id: clientId,
+      },
+      base_info: { channel_version: CHANNEL_VERSION },
+    });
+
+    const ret = resp.ret ?? 0;
+    const errcode = resp.errcode ?? 0;
+    if (ret === WECHAT_ERRCODE_SESSION_EXPIRED || errcode === WECHAT_ERRCODE_SESSION_EXPIRED) {
+      this.markSessionExpired();
+      throw Object.assign(new Error('WeChat session expired (errcode -14)'), { permanent: true });
+    }
+    if (ret !== 0 || errcode !== 0) {
+      const errmsg = resp.errmsg ?? '';
+      throw Object.assign(new Error(`WeChat sendmessage failed: ret=${ret} errcode=${errcode} ${errmsg}`), {
+        permanent: /context_token|invalid.*token|expired/i.test(errmsg),
+      });
+    }
+    return clientId;
   }
 
   async setTyping(chatId: string, active: boolean): Promise<void> {
@@ -658,6 +673,7 @@ export class WeChatAdapter implements IMChannelAdapter {
           : `fallback:${fromUserId}:${String(msg.create_time_ms ?? 0)}:${msg.client_id ?? ''}`;
 
     const textParts: string[] = [];
+    let hasInboundVoice = false;
     const media: InboundMediaItem[] = [];
     const items = msg.item_list ?? [];
     const idSuffix = externalMessageId.replace(/[^a-zA-Z0-9]/g, '').slice(-8);
@@ -669,6 +685,7 @@ export class WeChatAdapter implements IMChannelAdapter {
       if (item.type === MESSAGE_ITEM_TYPE_TEXT && item.text_item?.text) {
         textParts.push(item.text_item.text);
       } else if (item.type === MESSAGE_ITEM_TYPE_VOICE) {
+        hasInboundVoice = true;
         if (item.voice_item?.text) {
           textParts.push(item.voice_item.text);
         } else {
@@ -730,6 +747,7 @@ export class WeChatAdapter implements IMChannelAdapter {
       senderId: fromUserId,
       senderName,
       text,
+      hasInboundVoice,
       media: media.length > 0 ? media : undefined,
       timestampMs: msg.create_time_ms ?? this.nowFn(),
     });

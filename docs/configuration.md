@@ -1,6 +1,6 @@
 # 配置、IM 接入与部署指南
 
-本文档汇集 `ng-personal-agents` (`ngpa`) 的 CLI 子命令、环境变量、四大 IM 渠道配置、入站安全配对、公网反向代理部署及本地开发测试说明。
+本文档汇集 `ng-personal-agents` (`ngpa`) 的 CLI 子命令、环境变量、四大 IM 渠道配置、入站安全配对、公网反向代理部署、本地开发测试与 Gemini TTS 配置。
 
 - 想快速了解日常操作、斜杠命令、随身记忆与定时任务，请参阅 [使用指南](./usage-guide.md)。
 - 想了解内部模块设计与持久化 Schema，请参阅 [系统架构设计](./architecture.md) 与 [HTTP & SSE API 契约](./api-contract.md)。
@@ -17,6 +17,8 @@ ngpa doctor  [--data-dir <dir>]
 ngpa token   [custom-token] [--data-dir <dir>]
 ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # 别名：ngpa schedule
+ngpa voice   <generate|send|status|voices> [options] [--data-dir <dir>]
+ngpa silent  [--note <text>] [--session <id>] [--json] [--data-dir <dir>]    # 别名：ngpa noop
 ```
 
 | 命令 | 说明 |
@@ -26,6 +28,8 @@ ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # �
 | `ngpa token [custom]` | 生成随机高熵访问令牌（或写入自定义 ≥ 8 位令牌）到加密凭据库，同时使所有旧登录 Cookie 立即失效 |
 | `ngpa pair <code>` | 通过本地 API 批准一条待确认的 IM 配对码 |
 | `ngpa cron ...` | 管理守护进程的持久化定时提醒（支持 `--in 30m`、`--at <ISO>`、`--cron <5-field>`），自动继承当前会话 `$NGPA_SESSION_ID` 与绑定 IM 渠道推送 |
+| `ngpa voice ...` | 生成音频草稿、发送音频、查看语音设置状态或查询音色；用法见 [朗读与语音收发](./usage-guide.md#7-朗读与语音收发) |
+| `ngpa silent` | 在允许静默的 Cron 轮次中结束执行但不回复，可用 `--note` 留下最多 200 字的简记；创建任务时用 `--allow-silent` 或 `--no-silent` 覆盖默认行为 |
 
 ---
 
@@ -180,3 +184,13 @@ pnpm test
 # 可选：运行真实本机 CLI（claude / codex / agy）端到端实测
 NGPA_LIVE_CLI_TEST=1 pnpm test test/integration/full-stack-e2e.test.ts
 ```
+
+---
+
+## 7. 配置 Gemini TTS
+
+1. 在守护进程所在主机安装 **FFmpeg**（含 MP3 编码器 `libmp3lame`）与 **FFprobe**。如 FFmpeg 不在 PATH，在语音设置的「端点、代理与限额」指定路径。
+2. 打开 WebUI **设置 → 语音合成**（`/settings/voice`），填写 Gemini API Key，选一个音色预设，点击「测试合成并试听」。试听使用当前表单，不会保存配置或创建聊天消息。
+3. 勾选「启用消息朗读」并保存。需要自动回复 IM 来信时，再调整默认会话模式与「收到 IM 语音时优先用语音回复」选项。
+
+API Key 加密保存在本地凭据库，编辑设置时留空会保留原 Key。日常操作见 [朗读与语音收发](./usage-guide.md#7-朗读与语音收发)。

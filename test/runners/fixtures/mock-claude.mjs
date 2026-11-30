@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const args = process.argv.slice(2);
@@ -48,7 +49,13 @@ const resumeIdx = args.indexOf('--resume');
 const resumeId = resumeIdx >= 0 ? args[resumeIdx + 1] : undefined;
 const modelIdx = args.indexOf('--model');
 const model = modelIdx >= 0 ? args[modelIdx + 1] : 'opus';
-const sessionId = resumeId || 'claude-sess-001';
+const sessionId = args.includes('--fork-session') ? `claude-fork-${process.pid}` : resumeId || 'claude-sess-001';
+if (args.includes('--fork-session') && process.env.CLAUDE_CONFIG_DIR) {
+  const project = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'mock-project-slug');
+  fs.mkdirSync(path.join(project, sessionId), { recursive: true });
+  fs.writeFileSync(path.join(project, sessionId + '.jsonl'), 'candidate only');
+  fs.writeFileSync(path.join(project, sessionId, 'tool.txt'), 'data');
+}
 
 const rl = readline.createInterface({ input: process.stdin });
 let initialHandled = false;

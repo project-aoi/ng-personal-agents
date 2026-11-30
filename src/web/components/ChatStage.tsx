@@ -19,9 +19,10 @@ import {
   ScrollText,
   Settings,
   Terminal,
+  Volume2,
   X,
 } from 'lucide-react';
-import type { BackendVariant, RunnerId, RunnerInfoDto, SessionDto } from '../../shared/protocol';
+import type { BackendVariant, RunnerId, RunnerInfoDto, SessionDto, TtsMessageResultDto } from '../../shared/protocol';
 import { parseSlashCommand } from '../../shared/slash';
 import type { CommandOutputState, SessionHistoryState } from '../state/reducer';
 import { copyTextToClipboard } from '../utils/clipboard';
@@ -100,6 +101,7 @@ function CommandOutputCard({
 export interface ChatStageProps {
   session: SessionDto | null;
   history: SessionHistoryState | undefined;
+  onReadAloud?: (sessionId: string, messageId: string) => Promise<TtsMessageResultDto>;
   runners: RunnerInfoDto[];
   draft: string;
   sidebarCollapsed: boolean;
@@ -120,6 +122,7 @@ export interface ChatStageProps {
   onOpenTranscript: (sessionId: string) => void;
   onHydrate: (sessionId: string) => Promise<void>;
   onLoadEarlier: (sessionId: string) => Promise<boolean>;
+  voiceDefaultMode?: SessionDto['voiceMode'];
   onUpdateSession: (
     id: string,
     patch: {
@@ -131,6 +134,7 @@ export interface ChatStageProps {
       effort?: string | null;
       backendVariant?: BackendVariant | null;
       archived?: boolean;
+      voiceMode?: SessionDto['voiceMode'] | null;
     },
   ) => Promise<SessionDto>;
   onClearSession: (id: string) => Promise<SessionDto>;
@@ -151,6 +155,7 @@ export interface ChatStageProps {
 export function ChatStage({
   session,
   history,
+  onReadAloud,
   runners,
   draft,
   sidebarCollapsed,
@@ -163,6 +168,7 @@ export function ChatStage({
   onOpenTranscript,
   onHydrate,
   onLoadEarlier,
+  voiceDefaultMode,
   onUpdateSession,
   onClearSession,
   onRefreshRunner,
@@ -642,6 +648,26 @@ export function ChatStage({
               )}
             </div>
 
+            {voiceDefaultMode && (
+              <label className="chat-voice-mode" title="自动朗读仅在本轮没有主动发送语音时生效">
+                <Volume2 size={12} aria-hidden="true" />
+                <select
+                  aria-label="会话语音模式"
+                  value={session.voiceMode ?? ''}
+                  onChange={(event) => {
+                    const value = event.currentTarget.value as SessionDto['voiceMode'] | '';
+                    void onUpdateSession(session.id, { voiceMode: value || null })
+                      .catch((error: unknown) => onToast(error instanceof Error ? error.message : '无法更新语音模式', 'err'));
+                  }}
+                >
+                  <option value="">全局：{{ auto: '按需', off: '关闭', always: '自动朗读' }[voiceDefaultMode]}</option>
+                  <option value="auto">按需语音</option>
+                  <option value="always">自动朗读</option>
+                  <option value="off">关闭自动朗读</option>
+                </select>
+              </label>
+            )}
+
             {session.linkedChannels
               .filter((lc) => lc.enabled)
               .map((lc) => (
@@ -816,7 +842,8 @@ export function ChatStage({
               )}
 
               {messages.map((msg) => (
-                <MessageTurn key={msg.id} message={msg} onImageClick={handleImageClick} />
+                <MessageTurn key={msg.id} message={msg} onImageClick={handleImageClick}
+                  onReadAloud={onReadAloud} voiceState={history?.voiceStates?.[msg.id]} />
               ))}
 
               {activeTurn && (

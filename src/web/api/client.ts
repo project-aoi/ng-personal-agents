@@ -19,6 +19,12 @@ import type {
   SessionHistoryResponse,
   SystemPreferencesDto,
   SystemStatusDto,
+  TtsConfigDto,
+  TtsConfigUpdateDto,
+  TtsMessageResultDto,
+  TtsTestRequestDto,
+  TtsTestResultDto,
+  TtsVoiceDto,
   TranscriptDetailDto,
   TranscriptEntryDto,
 } from '../../shared/protocol';
@@ -210,6 +216,8 @@ export const api = {
       backendVariant?: BackendVariant | null;
       pinned?: boolean;
       archived?: boolean;
+      voiceMode?: SessionDto['voiceMode'] | null;
+      voiceOverride?: SessionDto['voiceOverride'] | null;
     },
   ) =>
     request<{ session: SessionDto }>(`/api/sessions/${encodeURIComponent(id)}`, {
@@ -441,6 +449,21 @@ export const api = {
 
   runCronJob: (id: string) =>
     request<{ ok: true }>(`/api/cron/${encodeURIComponent(id)}/run`, { method: 'POST' }),
+
+  getTtsConfig: () => request<TtsConfigDto>('/api/tts/config'),
+  updateTtsConfig: (patch: TtsConfigUpdateDto) => request<TtsConfigDto>('/api/tts/config', {
+    method: 'PUT', body: JSON.stringify(patch),
+  }),
+  testTts: (body: TtsTestRequestDto) => request<TtsTestResultDto>('/api/tts/test', {
+    method: 'POST', body: JSON.stringify(body), timeoutMs: 185_000,
+  }),
+  listTtsVoices: (languageCode?: string) => request<{ voices: TtsVoiceDto[] }>(
+    '/api/tts/voices' + (languageCode ? `?languageCode=${encodeURIComponent(languageCode)}` : ''),
+  ),
+  synthesizeMessage: (sessionId: string, messageId: string) => request<TtsMessageResultDto>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/tts`,
+    { method: 'POST', timeoutMs: 185_000 },
+  ),
 
   getSystemStatus: () => request<SystemStatusDto>('/api/system/status'),
 

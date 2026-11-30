@@ -44,6 +44,15 @@ function escapeTableCell(value: string): string {
   return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 }
 
+function formatVoiceAttachment(att: AttachmentMeta): string {
+  const audio = att.audio!;
+  const voice = audio.tts ? ` · ${audio.tts.voice} / ${audio.tts.model}` : '';
+  const transcript = audio.transcript?.replace(/\s+/g, ' ').trim();
+  const excerpt = transcript ? Array.from(transcript) : [];
+  const summary = excerpt.length ? ` — ${excerpt.slice(0, 240).join('')}${excerpt.length > 240 ? '…' : ''}` : '';
+  return `- 语音 · ${(audio.durationMs / 1000).toFixed(2)} s${voice} · \`${att.path}\`${summary}`;
+}
+
 function formatMessageMarkdown(msg: MessageRow): string {
   const ts = formatLocalTimestamp(msg.created_at);
   const trace = safeParseJson<TurnTrace | null>(msg.trace_json, null);
@@ -84,8 +93,9 @@ function formatMessageMarkdown(msg: MessageRow): string {
   }
 
   if (attachments.length > 0) {
-    const items = attachments.map((att) => `${att.name} (\`${att.path}\`)`);
-    lines.push(`_Attachments: ${items.join(', ')}_`);
+    const items = attachments.filter((att) => !att.audio).map((att) => `${att.name} (\`${att.path}\`)`);
+    if (items.length) lines.push(`_Attachments: ${items.join(', ')}_`);
+    lines.push(...attachments.filter((att) => att.audio).map(formatVoiceAttachment));
   }
 
   if (msg.role === 'assistant' && trace?.tools && trace.tools.length > 0) {
@@ -200,6 +210,15 @@ export class TranscriptManager {
     this.store.updateTranscriptFlushedSeq(sessionId, lastSeq);
     this.rebuildIndex();
     return unflushed.length;
+  }
+
+  /** Audio can arrive asynchronously after the text's transcript entry has already been flushed. */
+  appendVoiceTranscriptNote(sessionId: string, messageId: string, attachment: AttachmentMeta): void {
+    const message = this.store.getMessageById(messageId);
+    const session = this.store.getSessionRow(sessionId);
+    if (!message?.transcript_flushed || message.session_id !== sessionId || !session || !attachment.audio) return;
+    fs.appendFileSync(this.ensureSessionFile(session),
+      `### [${formatLocalTimestamp(Date.now())}] 语音附件 · \`${messageId}\`\n${formatVoiceAttachment(attachment)}\n\n`, 'utf-8');
   }
 
   /**

@@ -718,7 +718,7 @@ describe('Backend Seam & Security Regression Suite', () => {
     expect(cronCreate.status).toBe(201);
     const { job } = (await cronCreate.json()) as { job: { id: string } };
 
-    // 3a. Busy session: hold a Web turn active, then trigger Cron (so Cron message is queued in SQLite!)
+    // 3a. Busy session: hold a Web turn active, then trigger a silent-capable Cron (queued in memory)
     qqSpy.sentTexts.length = 0;
     await fetch(`${url}/api/sessions/${cronSess.id}/messages`, {
       method: 'POST',
@@ -729,8 +729,9 @@ describe('Backend Seam & Security Regression Suite', () => {
 
     const runWhileBusy = await fetch(`${url}/api/cron/${job.id}/run`, { method: 'POST' });
     expect(runWhileBusy.status).toBe(200);
-    // Verify cron message is queued while Web turn holds the session
-    expect(daemon.store.listQueuedMessages(cronSess.id)).toHaveLength(1);
+    // No candidate row is visible while the Web turn holds the session. Draining below proves it was queued.
+    expect(daemon.store.listQueuedMessages(cronSess.id)).toHaveLength(0);
+    expect(qqSpy.sentTexts).toHaveLength(0);
 
     // Release Web turn -> queued Cron turn drains and MUST deliver reply to `qq:group:ops_alerts`!
     releaseSlowTurn!();
@@ -752,7 +753,8 @@ describe('Backend Seam & Security Regression Suite', () => {
       }),
     });
     expect(onceRes.status).toBe(201);
-    const { job: onceJob } = (await onceRes.json()) as { job: { id: string } };
+    const { job: onceJob } = (await onceRes.json()) as { job: { id: string; allowSilent: boolean } };
+    expect(onceJob.allowSilent).toBe(false);
     const enablePast = await fetch(`${url}/api/cron/${onceJob.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },

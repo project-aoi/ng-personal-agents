@@ -344,6 +344,26 @@ class ClaudeSessionHandle implements RunnerHandle {
     }
   }
 
+  discardIsolatedTurn(input: TurnInput, forkId?: string): void {
+    if (!forkId || forkId === input.providerSessionId || !/^[a-zA-Z0-9_-]+$/.test(forkId)) return;
+    const home = input.env?.HOME || process.env.HOME || os.homedir();
+    const projects = path.join(input.env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects');
+    try {
+      // Claude may hash long project names. Match the unique session ID, not a derived cwd slug.
+      for (const entry of fs.readdirSync(projects, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(projects, entry.name);
+        const transcript = path.join(dir, forkId + '.jsonl');
+        if (!fs.lstatSync(transcript, { throwIfNoEntry: false })?.isFile()) continue;
+        fs.unlinkSync(transcript);
+        fs.rmSync(path.join(dir, forkId), { recursive: true, force: true });
+        break;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('[ngpa] Could not discard Claude fork:', error);
+    }
+  }
+
   async *runTurn(
     input: TurnInput,
     signal: AbortSignal,
@@ -386,6 +406,7 @@ class ClaudeSessionHandle implements RunnerHandle {
     }
     if (input.providerSessionId) {
       args.push('--resume', input.providerSessionId);
+      if (input.isolated) args.push('--fork-session');
     }
     if (input.model) {
       args.push('--model', input.model);

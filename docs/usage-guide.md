@@ -1,6 +1,6 @@
 # 日常使用指南
 
-本指南介绍如何在日常工作流中用好 `ng-personal-agents` (`ngpa`) 的 WebUI、统一斜杠命令、多 Runner 切换、跨会话随身记忆（`AGENTS.md`）、纯文本对话归档（Transcript）以及 24/7 定时任务。
+本指南介绍如何在日常工作流中用好 `ng-personal-agents` (`ngpa`) 的 WebUI、统一斜杠命令、多 Runner 切换、跨会话随身记忆（`AGENTS.md`）、纯文本对话归档（Transcript）、24/7 定时任务与语音收发。
 
 - 如需安装部署、环境变量、IM 渠道配置与安全机制说明，请参阅 [配置、IM 接入与部署指南](./configuration.md)。
 
@@ -13,7 +13,7 @@
 - **对话（`/`）**：左侧为可折叠会话列表（支持置顶、搜索、按 `全部 / Web / 飞书 / TG / QQ / 微信` 筛选及归档开关）；右侧为 Paper & Ink 阅读排版对话流，支持块级记忆化流式 Markdown、可折叠思考过程与工具调用轨迹、顶部内联一键切换 Runner / Model / Effort 与工作目录（`cwd`）、图片/文件拖拽与粘贴上传。
 - **归档（`/transcripts`）**：全文检索所有本地 Markdown 对话归档（`sessions/YYYY-MM/*.md`），支持「渲染 / 原文」切换、一键复制磁盘路径与直达原会话。
 - **规则（`/agents`）**：左右分栏 Markdown 编辑器（支持「分栏 / 编辑 / 预览」切换），内置分区模板一键插入、`⌘/Ctrl+S` 保存与 SSE 无损冲突保护（Agent 在后台更新文件时自动热同步，有未保存草稿时弹出顶部横幅供选择合并）。
-- **设置（`/settings`）**：分为「Runners & 模型」「IM 渠道与路由」「系统与定时任务」三个标签页，集中管理 CLI 健康检查、四大 IM 接入与配对、Cron 任务、Outbox 队列与守护进程诊断。
+- **设置（`/settings`）**：分为「Runners & 模型」「IM 渠道与路由」「系统与定时任务」「语音合成」四个标签页，集中管理 CLI 健康检查、IM 接入与配对、Cron、Outbox、守护进程诊断与 Gemini TTS。
 
 ### 高频快捷键与运行中控制
 
@@ -45,6 +45,7 @@
 | `/model [参数]` | 查看或切换引擎 / 模型 / 推理强度 / Variant（飞书会弹出交互式配置卡片） |
 | `/effort <level\|default>` | 切换推理强度（`low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `default`） |
 | `/agents [show\|add <条目>\|clear]` | 查看、追加（自动补齐 `[YYYY-MM-DD]`）或重置全局随身记忆 `AGENTS.md` |
+| `/voice [status\|off\|auto\|always\|voice <音色>\|preset <ID>]` | 查看或设置当前会话的自动朗读模式、音色与预设 |
 | `/sessions`（`/list`、`/ls`） | （IM）列出活跃会话及编号 |
 | `/bind <id或标题>` | （IM）将当前聊天绑定到指定已有会话 |
 | `/unbind` | （IM）解除当前聊天绑定，下一条消息将开启新会话 |
@@ -132,8 +133,8 @@
 # 绝对时间单次提醒（ISO 8601）
 ./bin/ngpa.mjs cron add --at "2026-12-01T09:30:00+08:00" --name "发布检查" --prompt "检查仓库 CI 与更新日志"
 
-# 周期性 Cron 任务（每天上午 9:00）
-./bin/ngpa.mjs cron add --cron "0 9 * * *" --name "每日简报" --prompt "总结昨日提交记录并列出今日待办"
+# 周期性 Cron 任务（每天上午 9:00，无变化也要回复）
+./bin/ngpa.mjs cron add --cron "0 9 * * *" --no-silent --name "每日简报" --prompt "总结昨日提交记录并列出今日待办"
 
 # 查看、启停或删除任务
 ./bin/ngpa.mjs cron list --all
@@ -143,3 +144,38 @@
 ```
 
 > 若从外部终端调用 `cron add`，请通过 `--session <sessionId>` 指定目标会话，并可选用 `--notify <bindingKey>`（如 `telegram:<chatId>`）或 `--no-notify` 控制是否推送到 IM。
+
+### 静默巡检：只有值得通知时才回复
+
+周期任务默认允许静默；需要每次都回复时，在创建任务时加 `--no-silent`。一次性提醒默认不静默，保留即时进度和送达；如需一次性巡检也能静默，加 `--allow-silent`。
+
+在允许静默的唤醒轮次中，Runner 没有值得报告的结果时可执行 `ngpa silent --note "检查了 CI，没有新失败"`（别名 `ngpa noop`）。成功后，本轮不会进入聊天、Transcript 或 IM；ngpa 隔离轮次并回滚 Runner 的会话上下文，已执行的外部操作不随之撤销。简记保存在本地 SQLite 的 `cron_runs` 审计记录中，后续轮次仍可看到，直到被一轮正式回复接收。
+
+---
+
+## 7. 朗读与语音收发
+
+先在 WebUI **设置 → 语音合成**完成 [Gemini TTS 配置](./configuration.md#7-配置-gemini-tts)。要听一条已有的助手回复，点该消息的「朗读」；音频会附在原消息上，不会发送到 IM。
+
+收到的 IM 语音也会作为附件保留：浏览器支持的格式可在聊天里播放，SILK 和 AMR 可下载。
+
+要自动朗读，在会话顶部选择模式，或在 Web / IM 中发送斜杠命令：
+
+- `/voice auto`：按需朗读。开启「收到 IM 语音时优先用语音回复」后，收到 IM 语音时会在文字之外附上朗读。
+- `/voice always`：自动朗读有正文的回复；如果本轮已用 `ngpa voice send` 主动发送语音，就不会重复朗读。
+- `/voice off`：关闭本会话的自动朗读，不影响手动朗读。
+
+### 先生成音频，再决定是否发送
+
+会话内执行 `ngpa voice` 会继承 `NGPA_SESSION_ID` 与 `NGPA_DATA_DIR`；从会话外执行时，可用 `--session` 与 `--data-dir` 指定。未将 `ngpa` 加入 PATH 时，用 `./bin/ngpa.mjs` 代替。
+
+```bash
+ngpa voice generate --text "这是一段只生成、不发送的语音小结。"
+ngpa voice send "<上一步返回的 filePath>" --caption "语音小结"
+```
+
+`generate` 也接受 stdin 或 `--text-file`。默认草稿保留 24 小时；要长期保留，用 `--out` 写到工作目录里的新 MP3 文件。`send` 也接受自行剪辑的 WAV、MP3 等音频。
+
+语音保存在 WebUI（MP3），默认同时投递到当前 IM 来源及开启镜像的绑定。飞书和 Telegram 发送原生 Opus 语音；QQ 发送 SILK v3（每段最多 58 秒）；微信发送原始 MP3 文件卡片。临时发送失败会重试，确认无法发送原生语音时尝试该渠道支持的文件或文字摘要；QQ 仅在仍有被动回复额度时发送摘要。
+
+只发 WebUI 时，给 `send` 加 `--channel webui`。返回的 `deliveredTo` 中列出的 IM 渠道表示已入队，不代表对端已收到；可到 **设置 → 系统与定时任务** 查看 Outbox。

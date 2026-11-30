@@ -1,10 +1,36 @@
 import crypto from 'node:crypto';
 import { CronExpressionParser } from 'cron-parser';
 import type { CronJobDto } from '../../shared/protocol.js';
-import type { AppStore } from '../db/store.js';
+import type { AppStore, CronRunRow } from '../db/store.js';
 import type { TurnCoordinator } from './coordinator.js';
 
 export const DEFAULT_CRON_POLL_INTERVAL_MS = 3_000;
+
+const cronActivityTime = new Intl.DateTimeFormat('sv-SE', {
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+const activityText = (text: string) => text.replace(/\s+/g, ' ').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+export function formatCronActivity(runs: CronRunRow[]): string {
+  if (!runs.length) return '';
+  const earlier = runs.length - 8;
+  return [
+    '<cron-activity-since-last-turn>',
+    '以下是上次正式对话以来未写入对话历史的定时唤醒记录：',
+    ...(earlier > 0 ? [`（更早还有 ${earlier} 次定时唤醒已省略）`] : []),
+    ...runs.slice(-8).map((run) =>
+      `- ${cronActivityTime.format(run.triggered_at)} [${activityText(run.job_name).slice(0, 100)}] ${run.outcome === 'noop' ? 'no-op' : run.outcome}` +
+      (run.tool_count ? `（调用 ${run.tool_count} 次工具）` : '') +
+      (run.summary ? `：${activityText(run.summary)}` : ''),
+    ),
+    '</cron-activity-since-last-turn>',
+  ].join('\n');
+}
+
+const silentInstructions = [
+  '- On a scheduled wake-up that allows silence, run `ngpa silent --note "what you checked"` when there is nothing to tell the user.',
+  '- If `ngpa` is not on PATH, use `node "$NGPA_CLI_PATH" silent --note "..."`; success ends the turn without a reply. One-shot reminders are delivered by default; use `cron add --no-silent` for must-deliver recurring reminders.',
+];
 
 /**
  * Parse a relative duration string into positive milliseconds.
@@ -78,6 +104,7 @@ export function buildStaticSchedulingPromptHint(cliPath: string): {
     `  - One-shot absolute time: \`node "${cliPath}" cron add --at "2026-11-23T21:30:00+08:00" --name "Reminder" --prompt "..."\``,
     `  - Recurring cron: \`node "${cliPath}" cron add --cron "0 9 * * *" --name "Daily check" --prompt "..."\``,
     `  - List / cancel: \`node "${cliPath}" cron list\` / \`node "${cliPath}" cron delete <id>\``,
+    ...silentInstructions,
     '- Jobs persist in SQLite across turns and daemon restarts. When due, the daemon wakes this session and delivers your reply to the linked IM channel (Telegram / Feishu / QQ / WeChat) and WebUI.',
   ].join('\n');
 
@@ -98,6 +125,7 @@ export function buildMidSessionSchedulingNotice(cliPath: string): string {
     `- One-shot time:  node "${cliPath}" cron add --at "YYYY-MM-DDTHH:MM:SS+08:00" --name "Reminder" --prompt "..."`,
     `- Recurring cron: node "${cliPath}" cron add --cron "0 9 * * *" --name "Daily" --prompt "..."`,
     `- List / delete:  node "${cliPath}" cron list  |  node "${cliPath}" cron delete <id>`,
+    ...silentInstructions,
     'Jobs survive turns & restarts and automatically push replies to the linked IM channel (Telegram/Feishu/QQ/WeChat) and WebUI.]',
   ].join('\n');
 }
@@ -280,13 +308,19 @@ export class CronScheduler {
         content: `[Scheduled: ${job.name}]\n${job.prompt}`,
         sourceChannel: 'cron',
         senderName: `cron:${job.name}`,
+        cron: { jobId: job.id, jobName: job.name, triggeredAt: now, allowSilent: job.allowSilent ?? (job.scheduleType === 'cron'),
+          recurring: job.scheduleType === 'cron' },
         notifyBindingKey: job.notifyBindingKey,
       });
       return true;
     } catch (err) {
-      this.store.updateCronJob(job.id, {
-        lastStatus: 'error',
-        lastError: err instanceof Error ? err.message : String(err),
+      const error = err instanceof Error ? err.message : String(err);
+      this.store.withTransaction(() => {
+        this.store.insertCronRun({
+          job_id: job.id, job_name: job.name, session_id: job.sessionId, triggered_at: now, finished_at: Date.now(),
+          outcome: 'error', signal_source: null, summary: error.slice(0, 200), tool_count: 0, duration_ms: 0, injected_at: null,
+        });
+        this.store.updateCronJobRunResult(job.id, now, 'error', error);
       });
       return false;
     }
@@ -304,11 +338,13 @@ function formatCronHelpText(): string {
     'ngpa cron (alias: schedule) — Persistent host-daemon scheduled reminders',
     '',
     'Usage:',
-    '  ngpa cron add (--in <dur> | --at <iso-time> | --cron <5-field>) --prompt <text> [--name <label>] [--session <id>] [--notify <key|auto|none>] [--no-notify] [--disabled] [--json]',
+    '  ngpa cron add (--in <dur> | --at <iso-time> | --cron <5-field>) --prompt <text> [--name <label>] [--session <id>] [--notify <key|auto|none>] [--no-notify] [--allow-silent|--no-silent] [--disabled] [--json]',
     '  ngpa cron list [--session <id>] [--all] [--json]',
     '  ngpa cron delete <id> [--json]     (aliases: cancel, rm)',
     '  ngpa cron enable <id> [--json]',
     '  ngpa cron disable <id> [--json]',
+    '',
+    'Recurring jobs allow silence by default; one-shot reminders do not.',
     '',
     'Examples:',
     '  ngpa cron add --in 30m --name "Leave work" --prompt "Remind user it is 21:30!"',
@@ -376,6 +412,7 @@ export function executeCronCli(
       let sessionId = env.NGPA_SESSION_ID?.trim() || undefined;
       let notifySpec: string | undefined;
       let noNotify = false;
+      let allowSilent: boolean | undefined;
       let enabled = true;
 
       for (let i = 0; i < rest.length; i++) {
@@ -383,6 +420,10 @@ export function executeCronCli(
         if (tok === '--json') continue;
         if (tok === '--no-notify') {
           noNotify = true;
+          continue;
+        }
+        if (tok === '--no-silent' || tok === '--allow-silent') {
+          allowSilent = tok === '--allow-silent';
           continue;
         }
         if (tok === '--disabled') {
@@ -487,6 +528,7 @@ export function executeCronCli(
         prompt,
         notifyBindingKey,
         enabled,
+        allowSilent,
         nextRunAt,
       });
 

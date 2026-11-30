@@ -1,6 +1,6 @@
 # ng-personal-agents — Exact HTTP & SSE API Contract
 
-All JSON endpoints return HTTP `200`/`201` with JSON payload on success, or `{ error: string }` with HTTP `400`/`401`/`403`/`404`/`409`/`429`/`500` on error.
+All JSON endpoints return HTTP `200`/`201` with JSON payload on success, or `{ error: string }` on error (TTS errors may also carry `code`).
 Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
 
 ## 1. Health & Auth
@@ -26,19 +26,20 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string, modelProvider?: string, effort?: string, backendVariant?: BackendVariant }`
   - Resp: `{ session: SessionDto }`
 - `PATCH /api/sessions/:id`
-  - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string | null, modelProvider?: string | null, effort?: string | null, backendVariant?: BackendVariant | null, pinned?: boolean, archived?: boolean }`
+  - Body: `{ title?: string, cwd?: string, runner?: RunnerId, model?: string | null, modelProvider?: string | null, effort?: string | null, backendVariant?: BackendVariant | null, pinned?: boolean, archived?: boolean, voiceMode?: TtsVoiceMode | null, voiceOverride?: TtsVoiceOverride | null }`
+  - Voice modes are `off`, `auto`, and `always`. An override replaces the previous voice override; only model, voice, languageCode, style and seed are accepted. Send `null` for either field to inherit from global settings. Changes publish `session_upsert`.
   - Resp: `{ session: SessionDto }`
 - `DELETE /api/sessions/:id`
-  - Aborts any running turn first, deletes DB session (NEVER deletes `cwd`!).
+  - Aborts running turns and synthesis first, then deletes the session attachment directory and DB session. The workspace (`cwd`) is never removed.
   - Resp: `{ ok: true }`
 - `POST /api/sessions/:id/clear`
   - Resets native runner session context (`runner_sessions_json = '{}'`, updates `context_reset_seq`), appends `--- [context reset] ---` divider to transcript.
   - Resp: `{ ok: true, session: SessionDto }`
 - `GET /api/sessions/:id/messages?beforeSeq=<seq>&limit=<number>` (default `limit=50`)
-  - Resp: `SessionHistoryResponse` (`{ session, messages, hasMore, activeTurn, queuedMessages, eventSeq }`, `messages` ordered ascending by `seq`)
+  - Resp: `SessionHistoryResponse` (`{ session, messages, hasMore, activeTurn, queuedMessages, synthesizingMessageIds?, eventSeq }`, `messages` ordered ascending by `seq`)
 - `POST /api/sessions/:id/messages`
   - Body: `{ content: string, clientId?: string, attachmentIds?: string[], mode?: 'auto' | 'steer' | 'queue' }`
-  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/agents ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
+  - Note: If `content` is a slash command (`/clear`, `/stop`, `/model ...`, `/agents ...`, `/voice ...`, `/status`, `/help`), server may execute it directly or handle via command dispatcher and return `{ action: 'command', commandReply?: string, message?: MessageDto }`; normal prompts return `{ action: 'started' | 'steered' | 'queued', message: MessageDto }`.
 - `DELETE /api/sessions/:id/messages/:messageId`
   - Cancels a single `status === 'queued'` user message (`status = 'interrupted'`, broadcasts `message_updated`); returns `409` if not `'queued'`, `404` if missing.
   - Resp: `{ ok: true, message: MessageDto }`
@@ -48,8 +49,9 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
 - `POST /api/sessions/:id/attachments`
   - `multipart/form-data` with field `file` (or multiple `files`, 50MB max per file)
   - Resp: `{ attachments: AttachmentMeta[] }`
-- `GET /api/attachments/:sessionId/:date/:filename`
-  - Serves binary file with strict `realpath` containment inside `<DATA_DIR>/attachments/<sessionId>` and safe `Content-Type` (`Content-Disposition: attachment` for non-image/SVG types to prevent XSS).
+- `GET|HEAD /api/attachments/:sessionId/:date/:filename`
+  - Streams an authenticated file with path containment, `Content-Length` and `Accept-Ranges: bytes`. A single byte range (closed, open-ended, or suffix) returns `206` with `Content-Range`; an invalid or unsatisfiable range returns `416` with `Content-Range: bytes */<size>`. HEAD returns the corresponding headers without a body.
+  - Recognized images and browser-playable audio formats play inline. SILK and AMR download as files. Use `?download=1` to force download; all other formats download by default.
 
 ## 4. Filesystem Directory Helper (for `cwd` Picker)
 - `GET /api/fs/dirs?path=<dirPath>`
@@ -109,7 +111,31 @@ Default server port: `3090` (`NGPA_PORT`, `NGPA_HOST`, default `127.0.0.1`).
   - Resp: `{ job: CronJobDto }`
 - `DELETE /api/cron/:id` → `{ ok: true }`
 - `POST /api/cron/:id/run` → `{ ok: true }`
-- `GET /api/system/status` → `SystemStatusDto`
+- `GET /api/system/status` → `SystemStatusDto` (includes the redacted `tts` summary)
 - `PUT /api/system/preferences`
   - Body: `Partial<SystemPreferencesDto>`
   - Resp: `{ preferences: SystemPreferencesDto }`
+
+
+## 9. Voice synthesis
+
+- `GET /api/tts/config` → `TtsConfigDto`, including presets, FFmpeg readiness and a masked API Key.
+- `PUT /api/tts/config` accepts a partial `TtsConfigUpdateDto` and returns the updated config. Blank or masked `google.apiKey` preserves the stored credential; set `google.clearApiKey: true` to remove it.
+- `POST /api/tts/test` accepts `{ text, config? }` and returns `TtsTestResultDto` (base64 MP3 and audio metadata). The optional patch is used only for the audition; nothing is added to the session or saved to settings.
+- `GET /api/tts/voices?languageCode=zh-CN` → `{ voices: TtsVoiceDto[] }`; omit the filter to query all languages.
+- `POST /api/sessions/:id/messages/:messageId/tts` reads a finished assistant message and returns `{ message, attachment, cached }`. It appends an audio attachment to the existing message, without creating a turn or sending to IM. Matching audio is reused only within the same session.
+- `message_voice_state` reports `synthesizing`, `ready`, or `error`; new attachments arrive via `message_updated`. `tts_config_updated` carries the new public summary. The Web and IM command `/voice [status|off|auto|always|voice <name>|preset <id>]` updates the bound session. The completed text reply is read asynchronously in `always`, or in `auto` for an inbound IM voice message when `autoReplyInboundVoice` is enabled. A turn that explicitly sent audio is not auto-read. Voice synthesis failure leaves the text reply intact.
+
+### Daemon-local voice commands
+
+The CLI uses a private `runtime/voice.sock` (mode `0600`). If Unix sockets are unavailable, it uses a random loopback port with a private `runtime/voice.token` locator and bearer token. Neither transport exposes the encrypted configuration or main HTTP routes.
+
+- `GET /v1/status` and `GET /v1/voices` return public settings/presets and voices. Both accept `sessionId`; voices may also use `languageCode`.
+- `POST /v1/generate` accepts `{ sessionId, text, override?, out? }`. It returns the MP3 path and metadata without creating a message or sending it. Managed drafts are kept for 24 hours; workspace output is not pruned.
+- `POST /v1/send` accepts `{ sessionId, file, caption?, transcript?, channel? }`. It creates an assistant message immediately and returns its IDs, duration, and `deliveredTo`. `deliveredTo` confirms the WebUI message and lists IM channels queued in the durable Outbox, not remote receipts. By default, IM routing uses the current turn’s origin and enabled mirror bindings; `channel: "webui"` skips IM. Use the session draft directory, workspace or system temp directory; sends require a recognized audio file up to 25 MiB.
+- CLI results are JSON; failures use `{ ok: false, code, error }` and exit status 1. The daemon enforces per-turn generation/send limits and at most 15 CLI write operations per session in five minutes.
+
+### IM delivery
+
+- Telegram and Feishu use native Opus bubbles. QQ uses Tencent SILK v3 with segments of at most 58 seconds and a 5 MB limit on each Base64 upload. When a QQ passive reply budget (five replies per inbound message, 4.5-minute local cutoff) cannot accommodate the clip, a summary may use a remaining passive reply; it never uses proactive text quota. A partially sent clip is recorded as failed without replay or a whole-clip summary.
+- WeChat sends the original MP3 as an iLink file card. Permanent native delivery failures fall back to the original MP3 on channels that accept files, then to a text summary. Transient send failures retry the same format. The WebUI archive remains MP3 regardless of the delivery format.

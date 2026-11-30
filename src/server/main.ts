@@ -11,6 +11,7 @@ import {
   defaultSystemPreferences,
   ensureDataDirs,
   resolveConfig,
+  resolveDataDir,
   SecretStore,
   type ConfigOverrides,
   type DaemonConfig,
@@ -26,6 +27,8 @@ import { TurnCoordinator } from './runtime/coordinator.js';
 import { CronScheduler, executeCronCli } from './runtime/cron.js';
 import { assertStartupSecurity, AuthManager } from './security.js';
 import { TranscriptManager } from './transcripts/manager.js';
+import { VoiceIpcServer } from './tts/ipc.js';
+import { TtsService, canEncodeMp3, probeAudioTools, readTtsConfig, type TtsProvider } from './tts/index.js';
 
 const PREFERENCES_KV_KEY = 'system.preferences';
 const DEDUP_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -40,6 +43,7 @@ export interface CreateDaemonOptions extends ConfigOverrides {
   skipLockfile?: boolean;
   skipSignals?: boolean;
   webDistDir?: string;
+  ttsProvider?: TtsProvider;
 }
 
 export interface DaemonInstance {
@@ -54,6 +58,7 @@ export interface DaemonInstance {
   cron: CronScheduler;
   runnerRegistry: RunnerRegistryLike;
   imGateway: IMGatewayLike | null;
+  tts: TtsService;
   app: ReturnType<typeof createHttpApp>;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -110,10 +115,15 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   const runnerRegistry =
     opts.runnerRegistry ?? createRunnerRegistry({ runtimeDir: config.runtimeDir });
 
-  const { saveAttachmentBuffer, resolveAttachmentsByIds } = createAttachmentHelpers(
+  const { saveAttachmentBuffer, saveAttachmentBufferSync, resolveAttachmentsByIds, deletingAttachments } = createAttachmentHelpers(
     config,
     store,
   );
+
+  const tts = new TtsService({
+    dataDir: config.dataDir, secrets, store, bus, saveAttachmentBuffer, provider: opts.ttsProvider,
+    onMessageAttachment: (sessionId, messageId, attachment) => transcripts.appendVoiceTranscriptNote(sessionId, messageId, attachment),
+  });
 
   let imGateway: IMGatewayLike | null = opts.imGateway ?? null;
   let cronRef: CronScheduler | null = null;
@@ -124,6 +134,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     bus,
     transcripts,
     agentsMd,
+    tts,
     runnerRegistry,
     getIMGateway: () => imGateway,
     getPreferences,
@@ -136,6 +147,8 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
   const imHost: IMHostServices = {
     dataDir: config.dataDir,
     getDefaultCwd: () => getPreferences().defaultCwd,
+    getVoiceSettings: () => tts.getVoiceSettings(),
+    prepareVoice: (channel, filePath) => tts.prepareChannelVoice(channel, filePath),
     getSecret: (key) => secrets.get(key),
     setSecret: (key, value) => secrets.set(key, value),
     getKv: (key) => store.getKv(key),
@@ -238,6 +251,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
         senderName: input.senderName,
         attachments: input.attachments,
         replyTarget: input.replyTarget,
+        preferVoiceReply: input.preferVoiceReply,
       });
       return { messageId: res.message.id, action: res.action };
     },
@@ -258,7 +272,10 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     imGateway = createIMGateway(imHost, opts.imGatewayOptions);
   }
 
+  const voiceIpc = new VoiceIpcServer({ config, store, tts, coordinator, saveAttachmentBuffer: saveAttachmentBufferSync });
   const app = createHttpApp({
+    tts,
+    onSessionDeleted: (id) => voiceIpc.forgetSession(id),
     config,
     store,
     auth,
@@ -273,6 +290,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     updatePreferences,
     saveAttachmentBuffer,
     resolveAttachmentsByIds,
+    deletingAttachments,
     webDistDir: opts.webDistDir,
   });
 
@@ -303,6 +321,8 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
 
     // 1. Stop Cron scheduler & close all SSE clients before closing HTTP server.
     cron.stop();
+    const stoppingTts = tts.abortAll();
+    const stoppingVoiceIpc = voiceIpc.stop().catch((error) => console.warn('[ngpa] Could not remove the voice IPC endpoint:', error));
     bus.closeAll();
 
     if (server) {
@@ -321,7 +341,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     }
 
     // 2. Abort active turns (triggers observer.onComplete to finalize live IM cards) & dispose warm handles.
-    await coordinator.shutdown();
+    await Promise.all([coordinator.shutdown(), stoppingTts, stoppingVoiceIpc]);
 
     // 3. Stop IM adapters & outbox worker after active turns finalized their live IM cards.
     if (imGateway) {
@@ -348,13 +368,21 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
       lock = acquireDaemonLock(config.lockPath);
     }
 
+    await voiceIpc.start();
+    const pruneVoice = () => {
+      void tts.pruneTemp().catch(() => undefined);
+      try { voiceIpc.prune(); } catch { /* A stale draft must not prevent daemon startup. */ }
+    };
+
     // 2. Ordered startup recovery BEFORE exposing HTTP, IM, or Cron.
     store.outbox.resetSendingToPending();
     store.pruneInboundDedup();
+    pruneVoice();
     transcripts.rebuildIndex();
     coordinator.recoverOnStartup();
 
     dedupPruneTimer = setInterval(() => {
+      pruneVoice();
       try {
         store.pruneInboundDedup();
       } catch {
@@ -421,8 +449,9 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
     cron,
     runnerRegistry,
     imGateway,
+    tts,
     app,
-    start,
+    start: () => start().catch(async (error) => { await stop(); throw error; }),
     stop,
   };
 }
@@ -430,7 +459,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
 // ===================== CLI Entrypoint =====================
 
 interface ParsedCliArgs {
-  command: 'start' | 'doctor' | 'token' | 'pair' | 'cron' | 'help';
+  command: 'start' | 'doctor' | 'token' | 'pair' | 'cron' | 'voice' | 'silent' | 'help';
   positional: string[];
   subArgs: string[];
   overrides: ConfigOverrides;
@@ -454,6 +483,24 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
   const commandToken = commandTokenIdx >= 0 ? argv[commandTokenIdx] : undefined;
   const isCronCmd = commandToken === 'cron' || commandToken === 'schedule';
+  const isSilentCmd = commandToken === 'silent' || commandToken === 'noop';
+  if (commandToken === 'voice' || commandToken === 'tts' || isSilentCmd) {
+    // Strip only the voice-wide data directory option. A text/caption value may start with "--".
+    const takesValue = new Set(['--text', '-t', '--text-file', '--voice', '--style', '--lang', '--model',
+      '--seed', '--out', '--session', '-s', '--file', '--caption', '--transcript', '--channel', '--note', '-n']);
+    for (let i = 0; i < argv.length; i++) {
+      if (i === commandTokenIdx) continue;
+      const arg = argv[i]!;
+      if (arg === '--') { subArgs.push(...argv.slice(i)); break; }
+      if (arg === '--data-dir' && argv[i + 1] !== undefined && !argv[i + 1]!.startsWith('--')) overrides.dataDir = argv[++i]!;
+      else if (arg.startsWith('--data-dir=') && arg.length > '--data-dir='.length) overrides.dataDir = arg.slice('--data-dir='.length);
+      else {
+        subArgs.push(arg);
+        if (takesValue.has(arg) && argv[i + 1] !== undefined) subArgs.push(argv[++i]!);
+      }
+    }
+    return { command: isSilentCmd ? 'silent' : 'voice', positional: [], subArgs, overrides };
+  }
 
   const cronValueFlags = new Set([
     '--name',
@@ -526,8 +573,19 @@ async function runCli(argv: string[]): Promise<void> {
         '  ngpa token [custom-token] [--data-dir <dir>]',
         '  ngpa pair <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]',
         '  ngpa cron <add|list|delete|enable|disable> [options] [--data-dir <dir>]',
+        '  ngpa voice <generate|send|status|voices> [options] [--data-dir <dir>]',
+        '  ngpa silent [--note <text>] [--session <id>] [--json] [--data-dir <dir>]',
       ].join('\n'),
     );
+    return;
+  }
+
+  if (parsed.command === 'voice' || parsed.command === 'silent') {
+    const { executeVoiceCli, executeSilentCli } = await import('./tts/cli.js');
+    const execute = parsed.command === 'silent' ? executeSilentCli : executeVoiceCli;
+    const { result, exitCode } = await execute(resolveDataDir(parsed.overrides.dataDir), parsed.subArgs);
+    console.log(JSON.stringify(result));
+    process.exitCode = exitCode;
     return;
   }
 
@@ -583,6 +641,11 @@ async function runCli(argv: string[]): Promise<void> {
     console.log(`  SQLite:      ${sqliteVer}`);
     console.log(`  Data dir:    ${config.dataDir}`);
     console.log(`  Lockfile:    ${fs.existsSync(config.lockPath) ? 'present' : 'not locked'}`);
+    const tts = readTtsConfig(new SecretStore(config.secretsFile, config.secretsKeyFile));
+    const audioTools = await probeAudioTools(tts.ffmpegPath);
+    console.log(`  FFmpeg:      ${audioTools.ffmpeg ? `ready (libmp3lame: ${audioTools.libmp3lame ? 'yes' : 'no'}, libopus: ${audioTools.libopus ? 'yes' : 'no'})` : 'not found'}`);
+    console.log(`  FFprobe:     ${audioTools.ffprobe ? 'ready' : 'not found'}`);
+    console.log(`  TTS:         ${!tts.enabled ? 'disabled' : !tts.google.apiKey ? 'missing API Key' : !canEncodeMp3(audioTools) ? 'FFmpeg/libmp3lame required' : `ready (${tts.google.model}, ${tts.google.voice})`}`);
     console.log(`  Runners:`);
     for (const r of runners) {
       const state =

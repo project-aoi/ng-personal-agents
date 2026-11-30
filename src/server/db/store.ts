@@ -15,8 +15,11 @@ import type {
   RunnerSessionEntry,
   SessionDto,
   TurnTrace,
+  TtsVoiceMode,
+  TtsVoiceOverride,
 } from '../../shared/protocol.js';
 import type { OutboundTarget, OutboxPayload, OutboxStoreLike } from '../im/types.js';
+import type { PendingRollback } from '../runners/types.js';
 import { openDatabase } from './schema.js';
 
 function toPlainObject<T extends object>(row: unknown): T {
@@ -41,7 +44,10 @@ export interface SessionRow {
   model_provider: string | null;
   effort: string | null;
   backend_variant: BackendVariant | null;
+  voice_mode: TtsVoiceMode | null;
+  voice_override_json: string | null;
   runner_sessions_json: string;
+  pending_rollback_json: string | null;
   transcript_rel_path: string;
   context_reset_seq: number;
   transcript_flushed_seq: number;
@@ -68,6 +74,7 @@ export interface MessageRow {
   content: string;
   attachments_json: string;
   trace_json: string | null;
+  transcript_flushed: number;
   created_at: number;
 }
 
@@ -102,6 +109,7 @@ interface OutboxRow {
 }
 
 interface CronJobRow {
+  allow_silent: number;
   id: string;
   name: string;
   session_id: string;
@@ -115,6 +123,23 @@ interface CronJobRow {
   last_status: string | null;
   last_error: string | null;
   created_at: number;
+}
+
+export type CronOutcome = 'replied' | 'noop' | 'error' | 'interrupted';
+
+export interface CronRunRow {
+  id: number;
+  job_id: string;
+  job_name: string;
+  session_id: string;
+  triggered_at: number;
+  finished_at: number;
+  outcome: CronOutcome;
+  signal_source: 'cli' | 'empty_fallback' | null;
+  summary: string | null;
+  tool_count: number;
+  duration_ms: number;
+  injected_at: number | null;
 }
 
 function escapeLike(term: string): string {
@@ -175,7 +200,7 @@ export function mapMessageRow(row: MessageRow): MessageDto {
 function mapOutboxRow(row: OutboxRow): OutboxRecordDto {
   const payload = safeParseJson<OutboxPayload | null>(row.payload_json, null);
   const preview =
-    payload?.text?.slice(0, 120) ??
+    (payload?.kind === 'voice' ? payload.transcript : payload?.text)?.slice(0, 120) ??
     payload?.caption?.slice(0, 120) ??
     payload?.fileName ??
     payload?.kind;
@@ -201,6 +226,7 @@ function mapCronRow(row: CronJobRow): CronJobDto {
     name: row.name,
     sessionId: row.session_id,
     scheduleType: row.schedule_type,
+    allowSilent: row.allow_silent === 1,
     scheduleExpr: row.schedule_expr,
     prompt: row.prompt,
     notifyBindingKey: row.notify_binding_key ?? undefined,
@@ -314,15 +340,16 @@ export class OutboxStore implements OutboxStoreLike {
       .run(externalId ?? null, now, id);
   }
 
-  markRetry(id: string, nextAttemptAt: number, error: string): void {
+  markRetry(id: string, nextAttemptAt: number, error: string, payload?: OutboxPayload): void {
     const now = Date.now();
     this.store.db
       .prepare(
         `UPDATE im_outbox
-         SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?
+         SET status = 'pending', attempts = attempts + 1, next_attempt_at = ?, last_error = ?, updated_at = ?,
+             payload_json = COALESCE(?, payload_json)
          WHERE id = ?`,
       )
-      .run(nextAttemptAt, error.slice(0, 1000), now, id);
+      .run(nextAttemptAt, error.slice(0, 1000), now, payload ? JSON.stringify(payload) : null, id);
   }
 
   markFailed(id: string, error: string): void {
@@ -474,6 +501,8 @@ export class AppStore {
       modelProvider: row.model_provider ?? undefined,
       effort: row.effort ?? undefined,
       backendVariant: row.backend_variant ?? undefined,
+      voiceMode: row.voice_mode ?? undefined,
+      voiceOverride: safeParseJson<TtsVoiceOverride | undefined>(row.voice_override_json, undefined),
       transcriptRelPath: row.transcript_rel_path,
       pinned: row.pinned === 1,
       archived: row.archived === 1,
@@ -582,6 +611,8 @@ export class AppStore {
       modelProvider?: string | null;
       effort?: string | null;
       backendVariant?: BackendVariant | null;
+      voiceMode?: TtsVoiceMode | null;
+      voiceOverride?: TtsVoiceOverride | null;
       pinned?: boolean;
       archived?: boolean;
     },
@@ -619,6 +650,14 @@ export class AppStore {
     if (patch.backendVariant !== undefined) {
       sets.push('backend_variant = ?');
       params.push(patch.backendVariant);
+    }
+    if (patch.voiceMode !== undefined) {
+      sets.push('voice_mode = ?');
+      params.push(patch.voiceMode);
+    }
+    if (patch.voiceOverride !== undefined) {
+      sets.push('voice_override_json = ?');
+      params.push(patch.voiceOverride === null ? null : JSON.stringify(patch.voiceOverride));
     }
     if (patch.pinned !== undefined) {
       sets.push('pinned = ?');
@@ -815,6 +854,7 @@ export class AppStore {
       status?: MessageStatus;
       content?: string;
       trace?: TurnTrace;
+      attachments?: AttachmentMeta[];
     },
   ): MessageRow | null {
     const sets: string[] = [];
@@ -835,10 +875,36 @@ export class AppStore {
       sets.push('trace_json = ?');
       params.push(JSON.stringify(patch.trace));
     }
+    if (patch.attachments !== undefined) {
+      sets.push('attachments_json = ?');
+      params.push(JSON.stringify(patch.attachments));
+    }
     if (sets.length === 0) return this.getMessageById(id);
     params.push(id);
     this.db.prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`).run(...params);
     return this.getMessageById(id);
+  }
+
+  findTtsAttachment(sessionId: string, contentHash: string): AttachmentMeta | null {
+    const row = this.db.prepare(`
+      SELECT attachment.value AS meta FROM messages, json_each(messages.attachments_json) AS attachment
+      WHERE messages.session_id = ? AND json_extract(attachment.value, '$.audio.tts.contentHash') = ?
+      ORDER BY messages.seq DESC, attachment.key DESC LIMIT 1
+    `).get(sessionId, contentHash);
+    return typeof row?.meta === 'string' ? safeParseJson<AttachmentMeta | null>(row.meta, null) : null;
+  }
+
+  appendMessageAttachments(id: string, attachments: AttachmentMeta[]): MessageRow | null {
+    return this.withTransaction(() => {
+      const row = this.getMessageById(id);
+      if (!row || !attachments.length) return row;
+      const existing = safeParseJson<AttachmentMeta[]>(row.attachments_json, []);
+      const byId = new Map(existing.map((attachment) => [attachment.id, attachment]));
+      for (const attachment of attachments) {
+        if (!byId.has(attachment.id)) byId.set(attachment.id, attachment);
+      }
+      return this.updateMessage(id, { attachments: [...byId.values()] });
+    });
   }
 
   listMessages(
@@ -1160,6 +1226,49 @@ export class AppStore {
     return Number(res.changes);
   }
 
+  getPendingRollback(sessionId: string): PendingRollback | null {
+    const row = this.getSessionRow(sessionId);
+    return safeParseJson<PendingRollback | null>(row?.pending_rollback_json, null);
+  }
+
+  setPendingRollback(sessionId: string, rollback: PendingRollback | null): void {
+    this.db.prepare('UPDATE sessions SET pending_rollback_json = ? WHERE id = ?')
+      .run(rollback ? JSON.stringify(rollback) : null, sessionId);
+  }
+
+  insertCronRun(run: Omit<CronRunRow, 'id'>): void {
+    this.db.prepare(`INSERT INTO cron_runs
+      (job_id, job_name, session_id, triggered_at, finished_at, outcome, signal_source, summary, tool_count, duration_ms, injected_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      run.job_id, run.job_name, run.session_id, run.triggered_at, run.finished_at, run.outcome,
+      run.signal_source, run.summary, run.tool_count, run.duration_ms, run.injected_at,
+    );
+  }
+
+  listPendingCronRuns(sessionId: string): CronRunRow[] {
+    return this.db.prepare(`SELECT * FROM cron_runs WHERE session_id = ? AND injected_at IS NULL
+      ORDER BY triggered_at, id`).all(sessionId).map((row) => toPlainObject<CronRunRow>(row));
+  }
+
+  markCronRunsInjected(ids: number[], at: number): void {
+    if (!ids.length) return;
+    this.db.prepare(`UPDATE cron_runs SET injected_at = ? WHERE injected_at IS NULL
+      AND id IN (SELECT value FROM json_each(?))`).run(at, JSON.stringify(ids));
+  }
+
+  countConsecutiveCronErrors(jobId: string): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM cron_runs
+      WHERE job_id = ? AND outcome = 'error' AND id > COALESCE(
+        (SELECT MAX(id) FROM cron_runs WHERE job_id = ? AND outcome != 'error'), 0
+      )`).get(jobId, jobId);
+    return Number(row?.count ?? 0);
+  }
+
+  updateCronJobRunResult(jobId: string, triggeredAt: number, outcome: CronOutcome, error?: string): void {
+    this.db.prepare('UPDATE cron_jobs SET last_status = ?, last_error = ? WHERE id = ? AND last_run_at = ?')
+      .run(outcome, error ?? null, jobId, triggeredAt);
+  }
+
   // ===================== Cron Jobs =====================
 
   listCronJobs(): CronJobDto[] {
@@ -1183,6 +1292,7 @@ export class AppStore {
     prompt: string;
     notifyBindingKey?: string;
     enabled?: boolean;
+    allowSilent?: boolean;
     nextRunAt?: number | null;
   }): CronJobDto {
     const id = input.id ?? `cron_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1191,8 +1301,8 @@ export class AppStore {
       .prepare(
         `INSERT INTO cron_jobs (
           id, name, session_id, schedule_type, schedule_expr, prompt,
-          notify_binding_key, enabled, next_run_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          notify_binding_key, enabled, allow_silent, next_run_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1203,6 +1313,7 @@ export class AppStore {
         input.prompt,
         input.notifyBindingKey ?? null,
         input.enabled === false ? 0 : 1,
+        (input.allowSilent ?? (input.scheduleType === 'cron')) ? 1 : 0,
         input.nextRunAt ?? null,
         now,
       );
@@ -1219,6 +1330,7 @@ export class AppStore {
       prompt?: string;
       notifyBindingKey?: string | null;
       enabled?: boolean;
+      allowSilent?: boolean;
       nextRunAt?: number | null;
       lastRunAt?: number | null;
       lastStatus?: string | null;
@@ -1258,6 +1370,10 @@ export class AppStore {
     if (patch.enabled !== undefined) {
       sets.push('enabled = ?');
       params.push(patch.enabled ? 1 : 0);
+    }
+    if (patch.allowSilent !== undefined) {
+      sets.push('allow_silent = ?');
+      params.push(patch.allowSilent ? 1 : 0);
     }
     if (patch.nextRunAt !== undefined) {
       sets.push('next_run_at = ?');

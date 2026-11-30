@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { StreamEvent } from '../../src/shared/protocol.js';
-import type { TurnResult } from '../../src/server/runners/types.js';
+import type { PendingRollback, TurnResult } from '../../src/server/runners/types.js';
 import { CodexRunner, parseCodexModelsCacheFiles } from '../../src/server/runners/codex.js';
 import {
   TraexRunner,
@@ -66,6 +66,97 @@ describe('CodexRunner & AppServerHandle (mock app-server)', () => {
       else process.env[k] = v;
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('does not reserve rollback on a fresh candidate, and waits out a late interrupt before warm revert', async () => {
+    const runner = new CodexRunner({ runtimeDir: tmpDir, commandOverrides: { codex: MOCK_APP_SERVER } });
+    const handle = runner.createHandle('sess');
+    const input = { cwd: tmpDir, addDirs: [], env: {} };
+    const records: PendingRollback[] = [];
+    const isolated = { ...input, isolated: true, setPendingRollback: (pending: PendingRollback) => records.push(pending) };
+    try {
+      const { result: abandoned } = await collectTurn(handle.runTurn({
+        ...isolated, prompt: '[COMMENTARY_ONLY]',
+      }, new AbortController().signal));
+      expect(abandoned.providerSessionId).toBeTruthy();
+      expect(records).toEqual([]);
+
+      const { result: main } = await collectTurn(handle.runTurn({
+        ...input, prompt: 'Main turn after the abandoned fresh candidate',
+      }, new AbortController().signal));
+      expect(main.providerSessionId).not.toBe(abandoned.providerSessionId);
+      const controller = new AbortController();
+      const { result: completed } = await collectTurn(handle.runTurn({
+        ...isolated, providerSessionId: main.providerSessionId, prompt: '[LATE_INTERRUPT_ERROR]',
+      }, controller.signal), (event) => {
+        if (event.type === 'tool_start') controller.abort();
+      });
+      expect(completed.aborted).toBe(true);
+      expect(records).toHaveLength(1);
+      // The fixture first sends a terminal notification, then rejects the interrupt.
+      // Generator completion must not let the coordinator issue revert in between.
+      expect(readRpcLog(recordFile).some((entry) => entry.kind === 'late_interrupt_rejection')).toBe(true);
+      await handle.rollbackIsolatedTurn!(records[0]!, input);
+      const { result: followup } = await collectTurn(handle.runTurn({
+        ...input, providerSessionId: main.providerSessionId, prompt: 'Follow-up',
+      }, new AbortController().signal));
+      expect(followup.providerSessionId).toBe(main.providerSessionId);
+      expect(readRpcLog(recordFile).filter((entry) => entry.kind === 'spawn')).toHaveLength(1);
+    } finally { await handle.dispose(); }
+  });
+
+  it('records the native turn, reverts the same warm thread after interrupt and resumes before cold recovery', async () => {
+    const runner = new CodexRunner({ runtimeDir: tmpDir, commandOverrides: { codex: MOCK_APP_SERVER } });
+    const input = { cwd: tmpDir, addDirs: [], systemPrompt: 'static', env: {} };
+    const warm = runner.createHandle('sess');
+    const stopped = new AbortController();
+    let pending!: PendingRollback;
+    let records = 0;
+    try {
+      const { result: base } = await collectTurn(warm.runTurn({ ...input, prompt: 'Baseline' }, stopped.signal));
+      const { result: candidate } = await collectTurn(warm.runTurn({
+        ...input, providerSessionId: base.providerSessionId, prompt: '[WAIT_INTERRUPT]', isolated: true,
+        setPendingRollback(value) { pending = value; records++; },
+      }, stopped.signal), (event) => {
+        if (event.type !== 'tool_start') return;
+        expect(pending).toMatchObject({ runner: 'codex', threadId: base.providerSessionId, beforeTurnId: 'turn-2' });
+        stopped.abort();
+      });
+      expect(candidate.aborted).toBe(true);
+      expect(records).toBe(1);
+      await warm.rollbackIsolatedTurn!(pending, input);
+      const { result: empty } = await collectTurn(warm.runTurn({
+        ...input, providerSessionId: base.providerSessionId, prompt: '[COMMENTARY_ONLY]', isolated: true,
+        setPendingRollback(value) { pending = value; },
+      }, new AbortController().signal));
+      expect(empty.finalText).toBe('');
+    } finally { await warm.dispose(); }
+
+    const cold = runner.createHandle('sess');
+    try {
+      await cold.rollbackIsolatedTurn!(pending, input);
+      if (pending.runner !== 'codex') throw new Error('expected Codex rollback');
+      await cold.rollbackIsolatedTurn!({ ...pending, beforeTurnId: 'unsupported' }, input);
+      await cold.rollbackIsolatedTurn!({ ...pending, beforeTurnId: 'method-not-found' }, input);
+      await expect(cold.rollbackIsolatedTurn!({ ...pending, beforeTurnId: 'temporarily-busy' }, input))
+        .rejects.toThrow('thread writer lock is busy');
+      // An expired thread is already gone; nothing to revert, and the next turn is free to rebuild.
+      await cold.rollbackIsolatedTurn!({ ...pending, threadId: 'missing-thread-id' }, input);
+      const rpc = readRpcLog(recordFile).filter((entry) => entry.kind === 'rpc_in')
+        .map((entry) => entry.msg as { method: string; params: Record<string, unknown> });
+      expect(rpc.filter((entry) => entry.method === 'thread/revert').map((entry) => entry.params)).toEqual([
+        { threadId: pending.threadId, beforeTurnId: 'turn-2' },
+        { threadId: pending.threadId, beforeTurnId: 'turn-3' },
+        { threadId: pending.threadId, beforeTurnId: 'unsupported' },
+        { threadId: pending.threadId, beforeTurnId: 'method-not-found' },
+        { threadId: pending.threadId, beforeTurnId: 'temporarily-busy' },
+      ]);
+      expect(rpc.map((entry) => entry.method)).toContain('turn/interrupt');
+      const threadId = pending.threadId;
+      const index = rpc.findIndex((entry) => entry.method === 'thread/resume' && entry.params.threadId === threadId);
+      expect(rpc[index + 1]?.method).toBe('thread/revert');
+      expect(rpc.at(-1)).toMatchObject({ method: 'thread/resume', params: { threadId: 'missing-thread-id' } });
+    } finally { await cold.dispose(); }
   });
 
   it('writes static codex-instructions.md, deduplicates delta+completed text, auto-declines server approvals, and supports turn/steer with clientUserMessageId', async () => {

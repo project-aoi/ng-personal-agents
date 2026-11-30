@@ -14,6 +14,8 @@ import type {
   RunnerInfoDto,
   SessionDto,
   ToolTraceStep,
+  TtsVoiceMode,
+  TtsVoiceOverride,
   TurnUsage,
 } from '../../shared/protocol.js';
 
@@ -26,7 +28,20 @@ export interface OutboundTarget {
   threadId?: string;
   replyInThread?: boolean;
   idempotencyKey?: string;
+  /** Voice fallback must never turn into a proactive QQ text push. */
+  passiveOnly?: boolean;
   urgentUserIds?: string[];
+}
+
+/** Delivery context is resolved by the daemon at send time, never passed through a runner's environment. */
+export interface OutboundVoiceInput {
+  sessionId: string;
+  messageId: string;
+  attachment: AttachmentMeta;
+  caption?: string;
+  sourceChannel: 'web' | 'cron' | ChannelId;
+  replyTarget?: OutboundTarget;
+  notifyBindingKey?: string;
 }
 
 export interface CardActionResponse {
@@ -56,6 +71,7 @@ export interface InboundEvent {
   mentions?: Array<{ id?: string; name?: string; isBot?: boolean }>;
   thread?: { threadId?: string; rootId?: string; replyToId?: string };
   media?: InboundMediaItem[];
+  hasInboundVoice?: boolean;
   /** Original per-message events when several platform messages (e.g. an album) were merged */
   mergedFrom?: InboundEvent[];
   action?: {
@@ -119,6 +135,7 @@ export interface IMChannelAdapter {
     fileName?: string,
   ): Promise<void>;
   sendFile?(target: OutboundTarget, filePath: string, fileName: string): Promise<void>;
+  sendVoice?(target: OutboundTarget, voice: VoiceOutboxPayload, media: readonly Buffer[]): Promise<void>;
   setTyping?(chatId: string, active: boolean, anchorMsgId?: string): Promise<void>;
   startProgress?(
     target: OutboundTarget,
@@ -127,7 +144,29 @@ export interface IMChannelAdapter {
   startStream?(target: OutboundTarget): LiveStreamHandle;
 }
 
-export interface OutboxPayload {
+/** Stop the voice record instead of retrying or delivering a different format. */
+export class StopVoiceDelivery extends Error {
+  readonly permanent = true;
+}
+
+export interface VoiceOutboxPayload {
+  kind: 'voice';
+  target: OutboundTarget;
+  /** Canonical WebUI MP3. Native formats are derived at delivery, including after a restart. */
+  filePath: string;
+  fileName: string;
+  mimeType: 'audio/mpeg';
+  durationMs: number;
+  /** A permanently rejected native variant stays skipped if the MP3 attempt needs a retry. */
+  skipNative?: boolean;
+  caption?: string;
+  transcript?: string;
+  waveform?: number[];
+}
+
+export type OutboxPayload = VoiceOutboxPayload | StandardOutboxPayload;
+
+interface StandardOutboxPayload {
   target: OutboundTarget;
   kind: 'text' | 'image' | 'file';
   text?: string;
@@ -148,7 +187,7 @@ export interface OutboxStoreLike {
   }): OutboxRecordDto;
   claimReady(limit?: number): Array<OutboxRecordDto & { payload: OutboxPayload }>;
   markSent(id: string, externalId?: string): void;
-  markRetry(id: string, nextAttemptAt: number, error: string): void;
+  markRetry(id: string, nextAttemptAt: number, error: string, payload?: OutboxPayload): void;
   markFailed(id: string, error: string): void;
   resetSendingToPending(): number;
   list(status?: 'pending' | 'sending' | 'sent' | 'failed', limit?: number): OutboxRecordDto[];
@@ -201,8 +240,11 @@ export interface IMHostServices {
       modelProvider?: string | null;
       effort?: string | null;
       backendVariant?: BackendVariant | null;
+      voiceMode?: TtsVoiceMode | null;
+      voiceOverride?: TtsVoiceOverride | null;
     },
   ): SessionDto | null;
+  getVoiceSettings?(): { enabled: boolean; configured: boolean; defaultMode: TtsVoiceMode; voice: string };
   clearSessionContext(sessionId: string): Promise<boolean>;
 
   getBinding(bindingKey: string): (LinkedChannelSummary & { sessionId: string }) | null;
@@ -229,6 +271,7 @@ export interface IMHostServices {
     mimeTypeHint?: string,
   ): Promise<AttachmentMeta>;
   getSessionAttachmentsDir(sessionId: string): string;
+  prepareVoice?(channel: ChannelId, filePath: string): Promise<readonly Buffer[]>;
 
   listRunners(opts?: { force?: boolean }): Promise<RunnerInfoDto[]>;
 
@@ -241,6 +284,7 @@ export interface IMHostServices {
     senderName?: string;
     attachments?: AttachmentMeta[];
     replyTarget: OutboundTarget;
+    preferVoiceReply?: boolean;
   }): Promise<{ messageId: string; action: 'started' | 'steered' | 'queued' }>;
 
   interruptSession(sessionId: string): Promise<boolean>;
@@ -265,9 +309,12 @@ export interface IMGatewayLike {
   createTurnObserver(opts: {
     sessionId: string;
     sourceChannel: 'web' | 'cron' | ChannelId;
+    buffered?: boolean;
     replyTarget?: OutboundTarget;
     notifyBindingKey?: string;
   }): TurnObserver | null;
+  /** Return the channels with a durable voice delivery queued. */
+  enqueueVoice?(input: OutboundVoiceInput): Promise<ChannelId[]>;
   enqueueText(target: OutboundTarget, text: string, sessionId?: string): OutboxRecordDto;
   flushOutboxNow(): Promise<void>;
 }
