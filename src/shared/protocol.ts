@@ -426,6 +426,7 @@ export interface CronJobDto {
   id: string;
   name: string;
   sessionId: string;
+  allowSilent?: boolean;
   scheduleType: 'cron' | 'once';
   scheduleExpr: string;
   prompt: string;

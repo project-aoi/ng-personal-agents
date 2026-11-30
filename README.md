@@ -117,6 +117,7 @@ ngpa token   [custom-token] [--data-dir <dir>]
 ngpa pair    <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]
 ngpa cron    <add|list|delete|enable|disable> [options] [--data-dir <dir>]   # alias: ngpa schedule
 ngpa voice   <generate|send|status|voices> [options] [--data-dir <dir>]
+ngpa silent  [--note "检查了什么"] [--session <id>] [--json]                     # alias: ngpa noop
 ```
 
 | 命令 | 说明 |
@@ -126,6 +127,8 @@ ngpa voice   <generate|send|status|voices> [options] [--data-dir <dir>]
 | `ngpa token [custom]` | 生成随机高熵访问令牌（或写入自定义 >=8 位令牌）到加密凭据库，同时使所有旧登录 Cookie 立即失效 |
 | `ngpa pair <code>` | 通过本地 API 批准一条待确认的 IM 配对码 |
 | `ngpa cron ...` | 管理常驻守护进程的持久化定时提醒（支持 `--in 30m`、`--at <ISO>`、`--cron <5-field>`），自动继承当前会话 `$NGPA_SESSION_ID` 与绑定 IM 渠道推送 |
+
+定时巡检无须打扰用户时，Runner 可执行 `ngpa silent --note "没有重要变更"`。本轮不进入聊天记录；下一轮会看到这条简记，直到它被一次正式回复接收。一次性提醒默认不静默，保留即时进度与送达；周期任务默认允许静默，可加 `--no-silent` 强制回复。要让一次性任务也允许静默，可显式加 `--allow-silent`。
 
 ### 先生成音频，再决定是否发送
 

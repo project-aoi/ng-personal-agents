@@ -19,6 +19,7 @@ import type {
   TtsVoiceOverride,
 } from '../../shared/protocol.js';
 import type { OutboundTarget, OutboxPayload, OutboxStoreLike } from '../im/types.js';
+import type { PendingRollback } from '../runners/types.js';
 import { openDatabase } from './schema.js';
 
 function toPlainObject<T extends object>(row: unknown): T {
@@ -46,6 +47,7 @@ export interface SessionRow {
   voice_mode: TtsVoiceMode | null;
   voice_override_json: string | null;
   runner_sessions_json: string;
+  pending_rollback_json: string | null;
   transcript_rel_path: string;
   context_reset_seq: number;
   transcript_flushed_seq: number;
@@ -107,6 +109,7 @@ interface OutboxRow {
 }
 
 interface CronJobRow {
+  allow_silent: number;
   id: string;
   name: string;
   session_id: string;
@@ -120,6 +123,23 @@ interface CronJobRow {
   last_status: string | null;
   last_error: string | null;
   created_at: number;
+}
+
+export type CronOutcome = 'replied' | 'noop' | 'error' | 'interrupted';
+
+export interface CronRunRow {
+  id: number;
+  job_id: string;
+  job_name: string;
+  session_id: string;
+  triggered_at: number;
+  finished_at: number;
+  outcome: CronOutcome;
+  signal_source: 'cli' | 'empty_fallback' | null;
+  summary: string | null;
+  tool_count: number;
+  duration_ms: number;
+  injected_at: number | null;
 }
 
 function escapeLike(term: string): string {
@@ -206,6 +226,7 @@ function mapCronRow(row: CronJobRow): CronJobDto {
     name: row.name,
     sessionId: row.session_id,
     scheduleType: row.schedule_type,
+    allowSilent: row.allow_silent === 1,
     scheduleExpr: row.schedule_expr,
     prompt: row.prompt,
     notifyBindingKey: row.notify_binding_key ?? undefined,
@@ -1205,6 +1226,49 @@ export class AppStore {
     return Number(res.changes);
   }
 
+  getPendingRollback(sessionId: string): PendingRollback | null {
+    const row = this.getSessionRow(sessionId);
+    return safeParseJson<PendingRollback | null>(row?.pending_rollback_json, null);
+  }
+
+  setPendingRollback(sessionId: string, rollback: PendingRollback | null): void {
+    this.db.prepare('UPDATE sessions SET pending_rollback_json = ? WHERE id = ?')
+      .run(rollback ? JSON.stringify(rollback) : null, sessionId);
+  }
+
+  insertCronRun(run: Omit<CronRunRow, 'id'>): void {
+    this.db.prepare(`INSERT INTO cron_runs
+      (job_id, job_name, session_id, triggered_at, finished_at, outcome, signal_source, summary, tool_count, duration_ms, injected_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      run.job_id, run.job_name, run.session_id, run.triggered_at, run.finished_at, run.outcome,
+      run.signal_source, run.summary, run.tool_count, run.duration_ms, run.injected_at,
+    );
+  }
+
+  listPendingCronRuns(sessionId: string): CronRunRow[] {
+    return this.db.prepare(`SELECT * FROM cron_runs WHERE session_id = ? AND injected_at IS NULL
+      ORDER BY triggered_at, id`).all(sessionId).map((row) => toPlainObject<CronRunRow>(row));
+  }
+
+  markCronRunsInjected(ids: number[], at: number): void {
+    if (!ids.length) return;
+    this.db.prepare(`UPDATE cron_runs SET injected_at = ? WHERE injected_at IS NULL
+      AND id IN (SELECT value FROM json_each(?))`).run(at, JSON.stringify(ids));
+  }
+
+  countConsecutiveCronErrors(jobId: string): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM cron_runs
+      WHERE job_id = ? AND outcome = 'error' AND id > COALESCE(
+        (SELECT MAX(id) FROM cron_runs WHERE job_id = ? AND outcome != 'error'), 0
+      )`).get(jobId, jobId);
+    return Number(row?.count ?? 0);
+  }
+
+  updateCronJobRunResult(jobId: string, triggeredAt: number, outcome: CronOutcome, error?: string): void {
+    this.db.prepare('UPDATE cron_jobs SET last_status = ?, last_error = ? WHERE id = ? AND last_run_at = ?')
+      .run(outcome, error ?? null, jobId, triggeredAt);
+  }
+
   // ===================== Cron Jobs =====================
 
   listCronJobs(): CronJobDto[] {
@@ -1228,6 +1292,7 @@ export class AppStore {
     prompt: string;
     notifyBindingKey?: string;
     enabled?: boolean;
+    allowSilent?: boolean;
     nextRunAt?: number | null;
   }): CronJobDto {
     const id = input.id ?? `cron_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1236,8 +1301,8 @@ export class AppStore {
       .prepare(
         `INSERT INTO cron_jobs (
           id, name, session_id, schedule_type, schedule_expr, prompt,
-          notify_binding_key, enabled, next_run_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          notify_binding_key, enabled, allow_silent, next_run_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1248,6 +1313,7 @@ export class AppStore {
         input.prompt,
         input.notifyBindingKey ?? null,
         input.enabled === false ? 0 : 1,
+        (input.allowSilent ?? (input.scheduleType === 'cron')) ? 1 : 0,
         input.nextRunAt ?? null,
         now,
       );
@@ -1264,6 +1330,7 @@ export class AppStore {
       prompt?: string;
       notifyBindingKey?: string | null;
       enabled?: boolean;
+      allowSilent?: boolean;
       nextRunAt?: number | null;
       lastRunAt?: number | null;
       lastStatus?: string | null;
@@ -1303,6 +1370,10 @@ export class AppStore {
     if (patch.enabled !== undefined) {
       sets.push('enabled = ?');
       params.push(patch.enabled ? 1 : 0);
+    }
+    if (patch.allowSilent !== undefined) {
+      sets.push('allow_silent = ?');
+      params.push(patch.allowSilent ? 1 : 0);
     }
     if (patch.nextRunAt !== undefined) {
       sets.push('next_run_at = ?');

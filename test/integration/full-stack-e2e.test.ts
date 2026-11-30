@@ -680,6 +680,8 @@ describe('Full-Stack Integration E2E (real Daemon + AppStore + IMGateway + TurnC
       const { job } = (await cronCreate.json()) as { job: { id: string } };
 
       const fsStreamsBeforeCron = feishuRig.streamFinishCalls.length;
+      const fsProgressBeforeCron = feishuRig.progressUpdates;
+      const fsTextsBeforeCron = feishuRig.sentTexts.length;
       const idxBeforeCron = sse.events.length;
       const cronRun = await fetch(`${url}/api/cron/${job.id}/run`, { method: 'POST' });
       expect(cronRun.status).toBe(200);
@@ -687,7 +689,12 @@ describe('Full-Stack Integration E2E (real Daemon + AppStore + IMGateway + TurnC
       const cronTurn = await sse.waitForTurnComplete(fsBinding!.sessionId, idxBeforeCron);
       expect(cronTurn.completed.status).toBe('done');
       expect(cronTurn.completed.message?.sourceChannel).toBe('cron');
-      expect(feishuRig.streamFinishCalls.length).toBe(fsStreamsBeforeCron + 1);
+      expect(cronTurn.sessionEvents.some((e) => e.event.type === 'turn_started' || e.event.type === 'turn_delta')).toBe(false);
+      expect(feishuRig.streamFinishCalls.length).toBe(fsStreamsBeforeCron);
+      expect(feishuRig.progressUpdates).toBe(fsProgressBeforeCron);
+      await daemon.imGateway?.flushOutboxNow();
+      expect(feishuRig.sentTexts.length).toBe(fsTextsBeforeCron + 1);
+      expect(feishuRig.sentTexts.at(-1)?.text).toContain('第二段：分析完成。');
 
       // Verify INDEX.md includes Feishu and Telegram channels cleanly
       const finalIndex = fs.readFileSync(

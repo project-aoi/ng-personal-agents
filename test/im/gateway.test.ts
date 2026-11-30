@@ -753,6 +753,45 @@ describe('gateway.ts — end-to-end inbound pipeline, security, slash commands, 
     await gw.stop();
   });
 
+  it('keeps a buffered cron invisible until final text and attachments can be sent once', async () => {
+    const root = makeTempDir();
+    const { host, defaultCwd, outboxRows } = createMockHost(root);
+    const feishu = createMockAdapter('feishu');
+    const gw = createIMGateway(host, { adapters: { feishu: feishu.adapter } });
+    await gw.start();
+    try {
+      const sess = host.createSession({ title: 'Quiet Cron' });
+      const opts = {
+        sessionId: sess.id, sourceChannel: 'cron' as const, buffered: true,
+        replyTarget: { channel: 'feishu' as const, chatId: 'oc_1' },
+      };
+      const result = { aborted: false, sessionCwd: defaultCwd, sessionAttachmentsDir: host.getSessionAttachmentsDir(sess.id) };
+      const snapshot = {
+        turnId: 'silent-cron', sessionId: sess.id, runner: 'claude' as const, startedAt: Date.now(),
+        status: 'Running', thinkingText: '', tools: [],
+      };
+      const quiet = gw.createTurnObserver(opts)!;
+      quiet.onStart(snapshot);
+      quiet.onProgress(snapshot);
+      quiet.onText('this is only tentative');
+      await quiet.onComplete({ ...result, finalText: '' });
+      expect(feishu.typingCalls).toEqual([]);
+      expect(feishu.progressUpdates).toBe(0);
+      expect(feishu.streamPushCalls).toEqual([]);
+      expect(outboxRows).toEqual([]);
+
+      fs.writeFileSync(path.join(defaultCwd, 'plot.png'), PNG_BYTES);
+      const reply = gw.createTurnObserver(opts)!;
+      reply.onText('do not use this draft');
+      const finalText = 'Final markdown: ![plot](plot.png)';
+      await reply.onComplete({ ...result, finalText });
+      expect(feishu.streamFinishCalls).toEqual([]);
+      expect(outboxRows.map((row) => row.payload)).toMatchObject([
+        { kind: 'text', text: finalText }, { kind: 'image', fileName: 'plot.png' },
+      ]);
+    } finally { await gw.stop(); }
+  });
+
   it('bridges live progress, multi-segment spacing, non-duplicate stream delivery, fallback on stream error & outbound image extraction', async () => {
     const root = makeTempDir();
     const { host, defaultCwd, outboxRows } = createMockHost(root);

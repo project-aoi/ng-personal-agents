@@ -459,7 +459,7 @@ export async function createDaemon(opts: CreateDaemonOptions = {}): Promise<Daem
 // ===================== CLI Entrypoint =====================
 
 interface ParsedCliArgs {
-  command: 'start' | 'doctor' | 'token' | 'pair' | 'cron' | 'voice' | 'help';
+  command: 'start' | 'doctor' | 'token' | 'pair' | 'cron' | 'voice' | 'silent' | 'help';
   positional: string[];
   subArgs: string[];
   overrides: ConfigOverrides;
@@ -483,10 +483,11 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   }
   const commandToken = commandTokenIdx >= 0 ? argv[commandTokenIdx] : undefined;
   const isCronCmd = commandToken === 'cron' || commandToken === 'schedule';
-  if (commandToken === 'voice' || commandToken === 'tts') {
+  const isSilentCmd = commandToken === 'silent' || commandToken === 'noop';
+  if (commandToken === 'voice' || commandToken === 'tts' || isSilentCmd) {
     // Strip only the voice-wide data directory option. A text/caption value may start with "--".
     const takesValue = new Set(['--text', '-t', '--text-file', '--voice', '--style', '--lang', '--model',
-      '--seed', '--out', '--session', '-s', '--file', '--caption', '--transcript', '--channel']);
+      '--seed', '--out', '--session', '-s', '--file', '--caption', '--transcript', '--channel', '--note', '-n']);
     for (let i = 0; i < argv.length; i++) {
       if (i === commandTokenIdx) continue;
       const arg = argv[i]!;
@@ -498,7 +499,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         if (takesValue.has(arg) && argv[i + 1] !== undefined) subArgs.push(argv[++i]!);
       }
     }
-    return { command: 'voice', positional: [], subArgs, overrides };
+    return { command: isSilentCmd ? 'silent' : 'voice', positional: [], subArgs, overrides };
   }
 
   const cronValueFlags = new Set([
@@ -573,14 +574,16 @@ async function runCli(argv: string[]): Promise<void> {
         '  ngpa pair <code> [--host 127.0.0.1] [--port 3090] [--data-dir <dir>]',
         '  ngpa cron <add|list|delete|enable|disable> [options] [--data-dir <dir>]',
         '  ngpa voice <generate|send|status|voices> [options] [--data-dir <dir>]',
+        '  ngpa silent [--note <text>] [--session <id>] [--json] [--data-dir <dir>]',
       ].join('\n'),
     );
     return;
   }
 
-  if (parsed.command === 'voice') {
-    const { executeVoiceCli } = await import('./tts/cli.js');
-    const { result, exitCode } = await executeVoiceCli(resolveDataDir(parsed.overrides.dataDir), parsed.subArgs);
+  if (parsed.command === 'voice' || parsed.command === 'silent') {
+    const { executeVoiceCli, executeSilentCli } = await import('./tts/cli.js');
+    const execute = parsed.command === 'silent' ? executeSilentCli : executeVoiceCli;
+    const { result, exitCode } = await execute(resolveDataDir(parsed.overrides.dataDir), parsed.subArgs);
     console.log(JSON.stringify(result));
     process.exitCode = exitCode;
     return;

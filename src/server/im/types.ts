@@ -309,6 +309,7 @@ export interface IMGatewayLike {
   createTurnObserver(opts: {
     sessionId: string;
     sourceChannel: 'web' | 'cron' | ChannelId;
+    buffered?: boolean;
     replyTarget?: OutboundTarget;
     notifyBindingKey?: string;
   }): TurnObserver | null;

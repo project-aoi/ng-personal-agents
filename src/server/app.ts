@@ -1501,6 +1501,7 @@ export function createHttpApp(deps: AppDeps): Hono {
           ? body.notifyBindingKey.trim()
           : undefined,
       enabled,
+      allowSilent: typeof body.allowSilent === 'boolean' ? body.allowSilent : undefined,
       nextRunAt,
     });
     deps.cron.nudge();
@@ -1566,6 +1567,7 @@ export function createHttpApp(deps: AppDeps): Hono {
             ? body.notifyBindingKey.trim() || null
             : undefined,
       enabled,
+      allowSilent: typeof body.allowSilent === 'boolean' ? body.allowSilent : undefined,
       nextRunAt,
     });
     deps.cron.nudge();

@@ -49,6 +49,35 @@ describe('ClaudeCliRunner (mock CLI)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('forks a resumed candidate and removes only the discarded fork after CLI exit', async () => {
+    const runner = new ClaudeCliRunner({ runtimeDir: tmpDir, commandOverrides: { claude: MOCK_CLAUDE } });
+    const handle = runner.createHandle('fork-test');
+    const configDir = path.join(tmpDir, 'claude-config');
+    const project = path.join(configDir, 'projects', 'mock-project-slug');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, 'parent.jsonl'), 'parent history');
+    const input = {
+      prompt: 'candidate', cwd: tmpDir, addDirs: [], providerSessionId: 'parent', isolated: true,
+      env: { CLAUDE_CONFIG_DIR: configDir },
+    };
+    try {
+      const { result: discarded } = await collectTurn(handle.runTurn(input, new AbortController().signal));
+      expect(discarded.providerSessionId).toMatch(/^claude-fork-/);
+      expect(fs.existsSync(path.join(project, discarded.providerSessionId! + '.jsonl'))).toBe(true);
+      handle.discardIsolatedTurn!(input, discarded.providerSessionId);
+      expect(fs.existsSync(path.join(project, discarded.providerSessionId! + '.jsonl'))).toBe(false);
+      expect(fs.existsSync(path.join(project, discarded.providerSessionId!))).toBe(false);
+      expect(fs.readFileSync(path.join(project, 'parent.jsonl'), 'utf8')).toBe('parent history');
+
+      const { result: committed } = await collectTurn(handle.runTurn(input, new AbortController().signal));
+      expect(fs.existsSync(path.join(project, committed.providerSessionId! + '.jsonl'))).toBe(true);
+      const { result: resumed } = await collectTurn(handle.runTurn({
+        ...input, isolated: false, providerSessionId: committed.providerSessionId,
+      }, new AbortController().signal));
+      expect(resumed.providerSessionId).toBe(committed.providerSessionId);
+    } finally { await handle.dispose(); }
+  });
+
   it('passes native CLI flags, accumulates multi-block text without assistant duplication, and parses tools/todos/usage', async () => {
     const runner = new ClaudeCliRunner({
       runtimeDir: tmpDir,

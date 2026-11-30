@@ -12,7 +12,7 @@ const MAX_TEXT_BYTES = 32 * 1024;
 const IMPLICIT_STDIN_TIMEOUT_MS = 2500;
 const MAX_REPLY_BYTES = 2 * 1024 * 1024;
 const invalid = (message: string) => new TtsError('invalid_request', message);
-const unreachable = () => new TtsError('daemon_unreachable', '无法连接语音代理；请确认 ngpa 已启动且 --data-dir 正确。');
+const unreachable = () => new TtsError('daemon_unreachable', '无法连接 ngpa 守护进程；请确认 ngpa 已启动且 --data-dir 正确。');
 
 type CliInput = Readable & { isTTY?: boolean };
 type CliResult = { ok: boolean; code?: string; error?: string } & Record<string, unknown>;
@@ -167,6 +167,27 @@ export async function executeVoiceCli(
     return { result: response, exitCode: response.ok ? 0 : 1 };
   } catch (error) {
     const failure = error instanceof TtsError ? error : invalid('语音命令参数无效，请检查选项。');
+    return { result: { ok: false, code: failure.code, error: failure.message }, exitCode: 1 };
+  }
+}
+
+export async function executeSilentCli(
+  dataDir: string, args: string[], inheritedSession = process.env.NGPA_SESSION_ID,
+): Promise<{ result: CliResult; exitCode: number }> {
+  const usage = 'ngpa silent [--note|-n <text>] [--session <id>] [--json]';
+  try {
+    if (args.length === 1 && ['--help', '-h'].includes(args[0]!)) {
+      return { result: { ok: true, usage }, exitCode: 0 };
+    }
+    const { values } = parseArgs({ args, options: {
+      ...common, note: { type: 'string', short: 'n' },
+    } });
+    const sessionId = (values.session ?? inheritedSession)?.trim();
+    if (!sessionId) throw invalid('请设置 NGPA_SESSION_ID 或传入 --session。');
+    const result = await callProxy(dataDir, '/v1/turn/silent', { sessionId, note: values.note?.slice(0, 200) });
+    return { result, exitCode: result.ok ? 0 : 1 };
+  } catch (error) {
+    const failure = error instanceof TtsError ? error : invalid(`用法：${usage}`);
     return { result: { ok: false, code: failure.code, error: failure.message }, exitCode: 1 };
   }
 }

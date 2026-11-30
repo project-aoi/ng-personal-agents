@@ -15,6 +15,7 @@ import { EventBus } from '../../src/server/events/bus.js';
 import type { IMGatewayLike, TurnObserver } from '../../src/server/im/types.js';
 import type {
   AgentRunner,
+  PendingRollback,
   RunnerHandle,
   RunnerRegistryLike,
   TurnInput,
@@ -26,6 +27,7 @@ import {
   CronScheduler,
   executeCronCli,
   parseDurationMs,
+  formatCronActivity,
 } from '../../src/server/runtime/cron.js';
 import { TranscriptManager } from '../../src/server/transcripts/manager.js';
 
@@ -696,6 +698,288 @@ describe('TurnCoordinator', () => {
 });
 
 describe('CronScheduler', () => {
+  it.each(['clear', 'cwd', 'delete'] as const)('%s can escape a blocked rollback and cleans the abandoned snapshot', async (action) => {
+    const dir = makeTempDir('ngpa-rollback-escape-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const mock = createControllableMockRegistry(async function* () {
+      return { finalText: 'hello from a fresh session', aborted: false };
+    });
+    const agy = mock.registry.get('agy');
+    const create = agy.createHandle.bind(agy);
+    const cleaned: string[] = [];
+    agy.createHandle = (id) => Object.assign(create(id), {
+      async rollbackIsolatedTurn() { throw new Error('old snapshot cannot be restored'); },
+      cleanupRollback(pending: PendingRollback) {
+        if (pending.runner === 'agy') {
+          cleaned.push(pending.snapshotDir);
+          if (action === 'delete') throw new Error('fixture cleanup failure');
+        }
+      },
+    });
+    const coord = new TurnCoordinator({
+      config, store, bus: new EventBus(), transcripts: new TranscriptManager(store, config.transcriptsDir),
+      runnerRegistry: mock.registry, getIMGateway: () => null,
+      getPreferences: () => ({ defaultCwd: dir, defaultRunner: 'agy', maxConcurrentTurns: 4 }),
+    });
+    try {
+      const session = store.createSession({ title: 'Recovery escape', cwd: dir, runner: 'agy' });
+      const snapshotDir = path.join(dir, 'abandoned');
+      store.setPendingRollback(session.id, { runner: 'agy', conversationId: 'old-session', snapshotDir });
+      await coord.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'blocked' });
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+      expect(mock.calls).toHaveLength(0);
+      expect(store.getPendingRollback(session.id)).not.toBeNull();
+
+      if (action === 'clear') await coord.clearSessionContext(session.id);
+      else if (action === 'cwd') {
+        const cwd = makeTempDir('ngpa-moved-cwd-');
+        const updated = store.updateSession(session.id, { cwd })!;
+        await coord.onSessionUpdated(session, updated);
+      } else {
+        await coord.abortAndDisposeSession(session.id, { forDelete: true });
+      }
+      expect(store.getPendingRollback(session.id)).toBeNull();
+      expect(cleaned).toEqual([snapshotDir]);
+      if (action === 'delete') {
+        expect(store.deleteSession(session.id)).toBe(true);
+        coord.finishSessionDelete(session.id);
+      } else {
+        await coord.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'fresh' });
+        await waitUntil(() => coord.getActiveTurnCount() === 0);
+        expect(mock.calls).toHaveLength(1);
+      }
+    } finally {
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
+  it('does not recreate a discarded rollback or promote the old native session after a cwd change in flight', async () => {
+    const dir = makeTempDir('ngpa-rollback-live-move-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const pending = { runner: 'agy', conversationId: 'old-session', snapshotDir: path.join(dir, 'abandoned') } as const;
+    let finish!: () => void;
+    const settled = new Promise<void>((resolve) => { finish = resolve; });
+    const mock = createControllableMockRegistry(async function* (_runner, input) {
+      input.setPendingRollback!(pending);
+      await settled;
+      input.setPendingRollback!(pending);
+      return { finalText: 'reply committed in the old workspace', providerSessionId: 'old-session', aborted: false };
+    });
+    const cleaned: PendingRollback[] = [];
+    const agy = mock.registry.get('agy');
+    const createHandle = agy.createHandle.bind(agy);
+    agy.createHandle = (id) => Object.assign(createHandle(id), {
+      cleanupRollback(record: PendingRollback) { cleaned.push(record); },
+    });
+    const coord = new TurnCoordinator({
+      config, store, bus: new EventBus(), transcripts: new TranscriptManager(store, config.transcriptsDir),
+      runnerRegistry: mock.registry, getIMGateway: () => null,
+      getPreferences: () => ({ defaultCwd: dir, defaultRunner: 'agy', maxConcurrentTurns: 4 }),
+    });
+    try {
+      const session = store.createSession({ title: 'Workspace changes', cwd: dir, runner: 'agy' });
+      store.setRunnerSession(session.id, 'agy', { sessionId: 'old-session', lastMsgSeq: 0 });
+      const job = store.createCronJob({
+        name: 'Candidate in old workspace', sessionId: session.id, scheduleType: 'cron', scheduleExpr: '* * * * *', prompt: 'check',
+      });
+      await new CronScheduler(store, coord).runNow(job.id);
+      await waitUntil(() => store.getPendingRollback(session.id) !== null);
+      const moved = store.updateSession(session.id, { cwd: makeTempDir('ngpa-new-workspace-') })!;
+      await coord.onSessionUpdated(session, moved);
+      expect(store.getPendingRollback(session.id)).toBeNull();
+      finish();
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+      expect(store.getPendingRollback(session.id)).toBeNull();
+      expect(store.getRunnerSessions(session.id)).toEqual({});
+      expect(store.getCronJob(job.id)?.lastStatus).toBe('replied');
+      expect(cleaned).toEqual([pending, pending]);
+    } finally {
+      finish();
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
+  it.each(['interrupt', 'dispose', 'shutdown'] as const)('records otherwise-invisible queued cron runs interrupted by %s', async (action) => {
+    const dir = makeTempDir('ngpa-deferred-interrupt-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const mock = createControllableMockRegistry(async function* (_runner, _input, { signal }) {
+      if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return { finalText: '', aborted: true };
+    });
+    const coord = new TurnCoordinator({
+      config, store, bus: new EventBus(), transcripts: new TranscriptManager(store, config.transcriptsDir),
+      runnerRegistry: mock.registry, getIMGateway: () => null,
+      getPreferences: () => ({ defaultCwd: dir, defaultRunner: 'claude', maxConcurrentTurns: 4 }),
+    });
+    try {
+      const session = store.createSession({ title: 'Holds open', cwd: dir, runner: 'claude' });
+      await coord.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'hold' });
+      await waitUntil(() => mock.calls.length === 1);
+      const cron = new CronScheduler(store, coord);
+      const job = store.createCronJob({
+        name: 'Pending quiet candidate', sessionId: session.id, scheduleType: 'cron', scheduleExpr: '* * * * *', prompt: 'check',
+      });
+      expect(await cron.runNow(job.id)).toBe(true);
+      expect(store.getCronJob(job.id)?.lastStatus).toBe('triggered');
+      expect(store.listQueuedMessages(session.id)).toEqual([]);
+      const oneShot = action === 'shutdown' ? store.createCronJob({
+        name: 'Durable alarm', sessionId: session.id, scheduleType: 'once',
+        scheduleExpr: new Date(Date.now() + 60_000).toISOString(), prompt: 'remind',
+      }) : null;
+      if (oneShot) {
+        expect(await cron.runNow(oneShot.id)).toBe(true);
+        expect(store.listQueuedMessages(session.id)).toMatchObject([{ source_message_id: oneShot.id, status: 'queued' }]);
+      }
+      if (action === 'interrupt') expect((await coord.interruptSession(session.id)).cancelledQueuedCount).toBe(1);
+      else if (action === 'dispose') await coord.abortAndDisposeSession(session.id);
+      else await coord.shutdown();
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+      expect(mock.calls).toHaveLength(1);
+      expect(store.getCronJob(job.id)?.lastStatus).toBe('interrupted');
+      if (oneShot) expect(store.listQueuedMessages(session.id)).toMatchObject([{ source_message_id: oneShot.id, status: 'queued' }]);
+      expect(store.listPendingCronRuns(session.id)).toMatchObject([
+        { job_id: job.id, outcome: 'interrupted', tool_count: 0, duration_ms: 0, injected_at: null },
+      ]);
+    } finally {
+      if (action !== 'shutdown') await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
+  it('audits and folds silent candidates, consumes only on commit, and alerts on consecutive recurring failures', async () => {
+    const dir = makeTempDir('ngpa-cron-outcomes-');
+    const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
+    ensureDataDirs(config);
+    const store = new AppStore(config.dbPath);
+    const bus = new EventBus({ coalesceMs: 0 });
+    const transcripts = new TranscriptManager(store, config.transcriptsDir);
+    const errors: Array<string | undefined> = [];
+    const steps: string[] = [];
+    const events: string[] = [];
+    bus.subscribe(({ event }) => { events.push(event.type); });
+    const mock = createControllableMockRegistry(async function* (_runner, input) {
+      steps.push(input.prompt.split('\n')[0]!);
+      yield { type: 'init', providerSessionId: input.isolated ? 'fork' : 'main' };
+      if (input.isolated) {
+        yield { type: 'text_delta', text: 'never leak a tentative delta' };
+        yield { type: 'tool_start', toolName: 'Check', toolUseId: 'check' };
+      }
+      if (input.prompt.startsWith('[Scheduled: Canary error]')) {
+        return { aborted: false, finalText: '', error: { code: 'timeout', message: 'test timeout', recoverable: false } };
+      }
+      if (input.prompt.startsWith('[Scheduled: Quiet]')) return { aborted: false, finalText: '　\n' };
+      return { aborted: false, finalText: 'reply', providerSessionId: input.isolated ? 'fork' : 'main' };
+    });
+    const runner = mock.registry.get('claude');
+    const makeHandle = runner.createHandle.bind(runner);
+    runner.createHandle = (id) => Object.assign(makeHandle(id), {
+      async rollbackIsolatedTurn() { steps.push('recovered'); },
+      discardIsolatedTurn() { steps.push('discarded'); },
+    });
+    const coord = new TurnCoordinator({
+      config, store, bus, transcripts, runnerRegistry: mock.registry,
+      getIMGateway: () => ({
+        createTurnObserver(opts: Parameters<IMGatewayLike['createTurnObserver']>[0]): TurnObserver {
+          return {
+            onStart() { expect(opts.buffered).not.toBe(true); },
+            onProgress() { expect(opts.buffered).not.toBe(true); },
+            onText() { expect(opts.buffered).not.toBe(true); },
+            async onComplete(result) { errors.push(result.error); },
+          };
+        },
+      }) as unknown as IMGatewayLike,
+      getPreferences: () => ({ defaultCwd: dir, defaultRunner: 'claude', maxConcurrentTurns: 4 }),
+    });
+    const cron = new CronScheduler(store, coord);
+    try {
+      const session = store.createSession({ title: 'Quiet checks', cwd: dir, runner: 'claude' });
+      const add = (name: string, allowSilent = true) => store.createCronJob({
+        name, sessionId: session.id, scheduleType: 'cron', scheduleExpr: '* * * * *', prompt: name, allowSilent,
+      });
+      const quiet = add('Quiet');
+      const error = add('Canary error');
+      const reply = add('Reply');
+      const run = async (id: string, status: string) => {
+        expect(await cron.runNow(id)).toBe(true);
+        await waitUntil(() => coord.getActiveTurnCount() === 0);
+        expect(store.getCronJob(id)?.lastStatus).toBe(status);
+      };
+      await coord.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'baseline' });
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+      const baseline = fs.readFileSync(transcripts.getSessionTranscriptAbsPath(session), 'utf8');
+      const systemPrompt = mock.calls[0]?.input.systemPrompt;
+      events.length = 0;
+      errors.length = 0;
+
+      for (let n = 0; n < 9; n++) await run(quiet.id, 'noop');
+      expect(store.getRunnerSessions(session.id).claude?.sessionId).toBe('main');
+      expect(store.listMessages(session.id).messages.map((msg) => msg.content)).toEqual(['baseline', 'reply']);
+      expect(fs.readFileSync(transcripts.getSessionTranscriptAbsPath(session), 'utf8')).toBe(baseline);
+      expect(events.filter((event) => event !== 'session_upsert')).toEqual([]);
+      expect(errors).toEqual([]);
+      const runs = store.listPendingCronRuns(session.id);
+      expect(runs).toHaveLength(9);
+      expect(runs[0]).toMatchObject({ outcome: 'noop', signal_source: 'empty_fallback', tool_count: 1, summary: null });
+      expect(formatCronActivity(runs)).toContain('更早还有 1 次');
+      expect(formatCronActivity(runs).match(/\[Quiet\]/g)).toHaveLength(8);
+
+      await run(error.id, 'error');
+      expect(errors).toEqual([]);
+      await run(error.id, 'error');
+      expect(errors).toEqual(['test timeout']);
+      expect(store.countConsecutiveCronErrors(error.id)).toBe(2);
+      expect(store.getCronJob(error.id)?.lastError).toBe('test timeout');
+      expect(store.listPendingCronRuns(session.id)).toHaveLength(11);
+      expect(mock.calls.at(-1)?.input.prompt).toContain('test timeout');
+      expect(mock.calls.at(-1)?.input.systemPrompt).toBe(systemPrompt);
+
+      // Ordinary chat consumes the pending history only after completing the recovery gate.
+      store.setPendingRollback(session.id, { runner: 'agy', conversationId: 'some-id', snapshotDir: '/tmp/fixture' });
+      const agy = mock.registry.get('agy');
+      const makeAgy = agy.createHandle.bind(agy);
+      agy.createHandle = (id) => Object.assign(makeAgy(id), {
+        async rollbackIsolatedTurn() { steps.push('recovered'); },
+      });
+      await coord.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'original user text' });
+      await waitUntil(() => coord.getActiveTurnCount() === 0);
+      expect(steps.slice(-2)).toEqual(['recovered', 'original user text']);
+      expect(store.getPendingRollback(session.id)).toBeNull();
+      expect(mock.calls.at(-1)?.input.prompt).toMatch(/^original user text[\s\S]*<\/cron-activity-since-last-turn>$/);
+      expect(store.listMessages(session.id).messages.at(-2)?.content).toBe('original user text');
+      expect(store.listPendingCronRuns(session.id)).toEqual([]);
+
+      await run(quiet.id, 'noop');
+      await run(reply.id, 'replied');
+      expect(store.getRunnerSessions(session.id).claude?.sessionId).toBe('fork');
+      expect(store.listPendingCronRuns(session.id)).toEqual([]);
+      expect(store.listMessages(session.id).messages.at(-2)?.content).toBe('[Scheduled: Reply]\nReply');
+      expect(mock.calls.at(-1)?.input.prompt).toContain('<cron-activity-since-last-turn>');
+
+      const required = executeCronCli(store, ['add', '--in', '30m', '--prompt', 'required', '--json'], {
+        env: { NGPA_SESSION_ID: session.id },
+      });
+      const requiredJob = JSON.parse(required.stdout).job;
+      expect(requiredJob.allowSilent).toBe(false);
+      await run(requiredJob.id, 'replied');
+      expect(mock.calls.at(-1)?.input.isolated).toBeUndefined();
+      const explicit = executeCronCli(store, ['add', '--in', '30m', '--prompt', 'can be quiet', '--allow-silent', '--json'], {
+        env: { NGPA_SESSION_ID: session.id },
+      });
+      expect(JSON.parse(explicit.stdout).job.allowSilent).toBe(true);
+    } finally {
+      await coord.shutdown();
+      store.checkpointAndClose();
+    }
+  });
+
   it('advances next_run_at strictly > now before firing (sleep-storm guard) and disables once jobs', async () => {
     const dir = makeTempDir('ngpa-cron-');
     const config = resolveConfig({ dataDir: dir, defaultCwd: dir });
@@ -760,9 +1044,11 @@ describe('CronScheduler', () => {
       const updatedRecurring = store.getCronJob(recurring.id)!;
       expect(updatedRecurring.nextRunAt!).toBeGreaterThan(now);
       expect(updatedRecurring.enabled).toBe(true);
+      expect(updatedRecurring.allowSilent).toBe(true);
 
       const updatedOnce = store.getCronJob(onceJob.id)!;
       expect(updatedOnce.enabled).toBe(false);
+      expect(updatedOnce.allowSilent).toBe(false);
       expect(updatedOnce.nextRunAt).toBeUndefined();
 
       await waitUntil(() => coord.getActiveTurnCount() === 0 && mock.calls.length >= 1);

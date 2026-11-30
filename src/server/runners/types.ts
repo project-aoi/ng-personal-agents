@@ -21,7 +21,14 @@ export interface BridgedScheduleRequest {
   calledAtMs: number;
 }
 
+export type PendingRollback =
+  | { runner: 'codex'; threadId: string; beforeTurnId: string; cwd: string }
+  | { runner: 'agy'; conversationId: string; snapshotDir: string; writerPid?: number };
+
 export interface TurnInput {
+  isolated?: boolean;
+  /** Persist recovery information before allowing an isolated turn to advance. */
+  setPendingRollback?(pending: PendingRollback): void;
   prompt: string;
   /** Static transcript-search system prompt hint (100% prompt-cache safe) */
   systemPrompt?: string;
@@ -67,6 +74,9 @@ export interface RunnerHandleFingerprint {
 export interface RunnerHandle {
   readonly fingerprint: RunnerHandleFingerprint;
   runTurn(input: TurnInput, signal: AbortSignal): AsyncGenerator<StreamEvent, TurnResult, void>;
+  rollbackIsolatedTurn?(pending: PendingRollback, input: Pick<TurnInput, 'env'>): Promise<void>;
+  cleanupRollback?(pending: PendingRollback): void;
+  discardIsolatedTurn?(input: TurnInput, providerSessionId?: string): void;
   steer?(prompt: string, attachments?: AttachmentMeta[]): Promise<{ accepted: boolean; reason?: string }>;
   abort(): Promise<void>;
   dispose(): Promise<void>;

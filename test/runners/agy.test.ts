@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { AttachmentMeta, StreamEvent } from '../../src/shared/protocol.js';
-import type { TurnResult } from '../../src/server/runners/types.js';
+import type { PendingRollback, TurnResult } from '../../src/server/runners/types.js';
 import {
   AgyCliRunner,
   extractBridgedSchedule,
@@ -54,6 +55,7 @@ describe('AgyCliRunner (mock CLI)', () => {
       MOCK_AGY_RECORD_FILE: process.env.MOCK_AGY_RECORD_FILE,
       MOCK_AGY_STALL_COUNTER: process.env.MOCK_AGY_STALL_COUNTER,
       GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      HOME: process.env.HOME,
     };
     process.env.MOCK_AGY_RECORD_FILE = recordFile;
     process.env.MOCK_AGY_STALL_COUNTER = stallCounterFile;
@@ -66,6 +68,62 @@ describe('AgyCliRunner (mock CLI)', () => {
       else process.env[k] = v;
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('restores one conversation from a read-only WAL-consistent snapshot without touching other sessions', async () => {
+    process.env.HOME = tmpDir;
+    const base = path.join(tmpDir, '.gemini', 'antigravity-cli');
+    const conversations = path.join(base, 'conversations');
+    const brain = path.join(base, 'brain', 'agy-conv-001');
+    const database = path.join(conversations, 'agy-conv-001.db');
+    fs.mkdirSync(conversations, { recursive: true });
+    fs.mkdirSync(brain, { recursive: true });
+    fs.writeFileSync(path.join(brain, 'context'), 'baseline brain');
+    fs.writeFileSync(path.join(conversations, 'other.db'), 'other session');
+    fs.writeFileSync(path.join(base, 'conversation_summaries.db'), 'shared index');
+    const db = new DatabaseSync(database);
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE history(text); INSERT INTO history VALUES ('baseline in WAL')");
+    const runner = new AgyCliRunner({ runtimeDir: path.join(tmpDir, 'runtime'), commandOverrides: { agy: MOCK_AGY } });
+    const handle = runner.createHandle('agy-test');
+    let pending!: PendingRollback;
+    try {
+      const input = {
+        prompt: 'candidate', providerSessionId: 'agy-conv-001', cwd: tmpDir, addDirs: [], isolated: true,
+        setPendingRollback(value: PendingRollback) { pending = value; },
+      };
+      await collectTurn(handle.runTurn(input, new AbortController().signal), (event) => {
+        if (event.type !== 'init') return;
+        expect(pending).toMatchObject({ runner: 'agy', conversationId: 'agy-conv-001', writerPid: expect.any(Number) });
+        db.exec("INSERT INTO history VALUES ('discard me')");
+        fs.writeFileSync(path.join(brain, 'context'), 'discard me');
+        fs.writeFileSync(path.join(brain, 'new'), 'discard me too');
+      });
+      db.close();
+      fs.writeFileSync(database + '-wal', 'stale');
+      fs.writeFileSync(database + '-shm', 'stale');
+      const cold = runner.createHandle('agy-test');
+      try {
+        await cold.rollbackIsolatedTurn!(pending, {});
+        expect(fs.existsSync(database + '-wal')).toBe(false);
+        expect(fs.existsSync(database + '-shm')).toBe(false);
+        const restored = new DatabaseSync(database, { readOnly: true });
+        try { expect(restored.prepare('SELECT text FROM history').all()).toMatchObject([{ text: 'baseline in WAL' }]); }
+        finally { restored.close(); }
+        expect(fs.readdirSync(brain)).toEqual(['context']);
+        expect(fs.readFileSync(path.join(brain, 'context'), 'utf8')).toBe('baseline brain');
+        expect(fs.readFileSync(path.join(conversations, 'other.db'), 'utf8')).toBe('other session');
+        expect(fs.readFileSync(path.join(base, 'conversation_summaries.db'), 'utf8')).toBe('shared index');
+        cold.cleanupRollback!(pending);
+      } finally { await cold.dispose(); }
+
+      await collectTurn(handle.runTurn(input, new AbortController().signal));
+      handle.cleanupRollback!(pending);
+      if (pending.runner !== 'agy') throw new Error('expected AGY snapshot');
+      expect(fs.existsSync(pending.snapshotDir)).toBe(false);
+    } finally {
+      if (db.isOpen) db.close();
+      await handle.dispose();
+    }
   });
 
   it('detects model effort suffixes accurately', () => {

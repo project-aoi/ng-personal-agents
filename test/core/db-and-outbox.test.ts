@@ -30,7 +30,7 @@ describe('AppStore & SQLite/FTS5 invariants', () => {
 
       expect(mode.toLowerCase()).toBe('wal');
       expect(fk).toBe(1);
-      expect(ver).toBe(2);
+      expect(ver).toBe(3);
 
       const session = store.createSession({
         title: 'Test Session',
@@ -44,14 +44,29 @@ describe('AppStore & SQLite/FTS5 invariants', () => {
     }
   });
 
-  it('migrates v1 to v2 without changing previous sessions and reopens idempotently', () => {
+  it('migrates v1 to v3 without changing previous sessions and reopens idempotently', () => {
     const { store, dbPath } = createTempStore();
     const old = store.createSession({ title: 'old data', cwd: os.tmpdir(), runner: 'codex' });
-    store.db.exec('ALTER TABLE sessions DROP COLUMN voice_mode; ALTER TABLE sessions DROP COLUMN voice_override_json; PRAGMA user_version = 1;');
+    const job = store.createCronJob({
+      name: 'legacy cron', sessionId: old.id, scheduleType: 'cron', scheduleExpr: '* * * * *', prompt: 'check',
+    });
+    store.db.exec(`
+      ALTER TABLE sessions DROP COLUMN voice_mode;
+      ALTER TABLE sessions DROP COLUMN voice_override_json;
+      ALTER TABLE sessions DROP COLUMN pending_rollback_json;
+      ALTER TABLE cron_jobs DROP COLUMN allow_silent;
+      DROP TABLE cron_runs;
+      PRAGMA user_version = 1;
+    `);
     store.checkpointAndClose();
 
     const upgraded = new AppStore(dbPath);
     try {
+      expect(upgraded.getCronJob(job.id)?.allowSilent).toBe(true);
+      expect(upgraded.getPendingRollback(old.id)).toBeNull();
+      upgraded.db.prepare('UPDATE sessions SET pending_rollback_json = ? WHERE id = ?').run('{damaged', old.id);
+      expect(upgraded.getPendingRollback(old.id)).toBeNull();
+      expect(upgraded.listPendingCronRuns(old.id)).toEqual([]);
       const session = upgraded.getSessionRow(old.id)!;
       expect(upgraded.toSessionDto(session)).toMatchObject({ id: old.id, title: 'old data', voiceMode: undefined, voiceOverride: undefined });
       const saved = upgraded.updateSession(old.id, { voiceMode: 'off', voiceOverride: { voice: 'Leda', seed: 202 } })!;
@@ -59,7 +74,7 @@ describe('AppStore & SQLite/FTS5 invariants', () => {
     } finally { upgraded.checkpointAndClose(); }
     const reopened = new AppStore(dbPath);
     try {
-      expect(reopened.db.prepare('PRAGMA user_version').get()?.user_version).toBe(2);
+      expect(reopened.db.prepare('PRAGMA user_version').get()?.user_version).toBe(3);
       expect(reopened.getSessionRow(old.id)?.voice_mode).toBe('off');
       const cleared = reopened.updateSession(old.id, { voiceMode: null, voiceOverride: null })!;
       expect(reopened.toSessionDto(cleared).voiceOverride).toBeUndefined();

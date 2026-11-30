@@ -1112,6 +1112,7 @@ export function createIMGateway(
   function createTurnObserver(turnOpts: {
     sessionId: string;
     sourceChannel: 'web' | 'cron' | ChannelId;
+    buffered?: boolean;
     replyTarget?: OutboundTarget;
     notifyBindingKey?: string;
   }): TurnObserver | null {
@@ -1188,6 +1189,7 @@ export function createIMGateway(
 
     return {
       onStart(snapshot: TurnProgressSnapshot): void {
+        if (turnOpts.buffered) return;
         activeTurnRuntimes.add(runtimeHandle);
         const session = host.getSession(turnOpts.sessionId);
 
@@ -1220,7 +1222,7 @@ export function createIMGateway(
       },
 
       onProgress(snapshot: TurnProgressSnapshot): void {
-        if (finished) return;
+        if (finished || turnOpts.buffered) return;
         if (snapshot.tools.length > lastToolCount && lastRawCumulative.length > 0) {
           hadToolSinceLastText = true;
         }
@@ -1232,7 +1234,7 @@ export function createIMGateway(
       },
 
       onText(cumulativeMarkdown: string): void {
-        if (finished) return;
+        if (finished || turnOpts.buffered) return;
         if (!cumulativeMarkdown.trim()) return;
 
         if (!lastRawCumulative) {
@@ -1336,7 +1338,7 @@ export function createIMGateway(
             }
 
             if (effectiveFinalText.trim()) {
-              ensureStream(set);
+              if (!turnOpts.buffered) ensureStream(set);
               const outboundText = result.error
                 ? `${effectiveFinalText}\n\n⚠️ Error: ${result.error}`
                 : effectiveFinalText;

@@ -193,7 +193,7 @@ export class VoiceIpcServer {
     if (!req.url?.startsWith('/')) throw invalid('无效的语音请求。');
     const { pathname, searchParams } = new URL(req.url, 'http://localhost');
     const route = req.method + ' ' + pathname;
-    if (!['GET /v1/status', 'GET /v1/voices', 'POST /v1/generate', 'POST /v1/send'].includes(route)) {
+    if (!['GET /v1/status', 'GET /v1/voices', 'POST /v1/generate', 'POST /v1/send', 'POST /v1/turn/silent'].includes(route)) {
       reply(res, 404, { ok: false, code: 'not_found', error: '找不到语音接口。' });
       return;
     }
@@ -202,6 +202,17 @@ export class VoiceIpcServer {
     const sessionId = body ? body.sessionId : searchParams.get('sessionId') ?? undefined;
     const session = typeof sessionId === 'string' ? store.getSessionRow(sessionId) : null;
     if ((sessionId !== undefined || body) && !session) throw notFound();
+    if (route === 'POST /v1/turn/silent' && session) {
+      const note = body?.note;
+      if (note !== undefined && (typeof note !== 'string' || note.includes('\0'))) throw invalid('备注必须是文本。');
+      const decision = coordinator.declareSilent(session.id, note);
+      if (!decision.ok) reply(res, 409, { ok: false, code: 'cannot_silence', error: decision.error });
+      else {
+        reply(res, 200, { ok: true });
+        setTimeout(decision.abort, 50).unref();
+      }
+      return;
+    }
     const dto = session ? store.toSessionDto(session, { linkedChannels: [] }) : undefined;
     const settings = tts.getVoiceSettings(dto?.voiceOverride);
     if (route === 'GET /v1/status') {

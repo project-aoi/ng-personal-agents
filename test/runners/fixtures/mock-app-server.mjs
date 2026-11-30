@@ -74,6 +74,7 @@ let steerTexts = [];
 let steerResolve = null;
 let interruptRequested = false;
 let hangInterrupt = false;
+let lateInterruptError = false;
 let pendingServerResponses = new Map();
 let serverReqSeq = 1000;
 
@@ -137,6 +138,21 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === 'thread/revert') {
+    if (params?.threadId !== currentThreadId || activeTurnId) {
+      send({ id, error: { code: -32602, message: 'Cannot revert an active or unloaded thread' } });
+    } else if (params.beforeTurnId === 'unsupported') {
+      send({ id, error: { code: -32600, message: 'unknown variant thread/revert' } });
+    } else if (params.beforeTurnId === 'method-not-found') {
+      send({ id, error: { code: -32601, message: 'Method not found' } });
+    } else if (params.beforeTurnId === 'temporarily-busy') {
+      send({ id, error: { code: -32600, message: 'thread writer lock is busy' } });
+    } else {
+      send({ id, result: { thread: { id: currentThreadId } } });
+    }
+    return;
+  }
+
   if (method === 'turn/steer') {
     // TraeX MUST NOT receive Codex-only `clientUserMessageId`
     if (mode === 'traex' && params && 'clientUserMessageId' in params) {
@@ -175,6 +191,18 @@ rl.on('line', (line) => {
       // Simulate wedged app-server that never replies to turn/interrupt!
       return;
     }
+    if (lateInterruptError) {
+      const tid = activeTurnId;
+      const threadId = currentThreadId;
+      activeTurnId = null;
+      startedTurnId = null;
+      send({ method: 'turn/completed', params: { threadId, turn: { id: tid, status: 'completed' } } });
+      setTimeout(() => {
+        record({ kind: 'late_interrupt_rejection' });
+        send({ id, error: { code: -32600, message: 'expected active turn id but the turn has ended' } });
+      }, 100);
+      return;
+    }
     if (delayTurnStartedMode && (!startedTurnId || params?.turnId !== startedTurnId)) {
       send({
         id,
@@ -209,6 +237,7 @@ rl.on('line', (line) => {
     activeTurnId = tid;
     startedTurnId = null;
     delayTurnStartedMode = promptText.includes('[DELAY_TURN_STARTED]');
+    lateInterruptError = promptText.includes('[LATE_INTERRUPT_ERROR]');
     steerTexts = [];
     interruptRequested = false;
     hangInterrupt = false;
@@ -243,6 +272,19 @@ async function runMockTurn(threadId, turnId, params) {
 
   startedTurnId = turnId;
   send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+
+  if (prompt.includes('[COMMENTARY_ONLY]')) {
+    send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'draft', delta: 'Checking now' } });
+    send({ method: 'item/completed', params: { threadId, turnId, item: {
+      id: 'draft', type: 'agentMessage', phase: 'commentary', text: 'Checking now',
+    } } });
+    send({ method: 'item/completed', params: { threadId, turnId, item: {
+      id: 'final', type: 'agentMessage', phase: 'final_answer', text: '',
+    } } });
+    activeTurnId = null;
+    send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+    return;
+  }
 
   if (prompt.includes('[EARLY_COMPLETE_OPEN_TOOL]')) {
     send({
@@ -300,7 +342,7 @@ async function runMockTurn(threadId, turnId, params) {
     return;
   }
 
-  if (prompt.includes('[WAIT_INTERRUPT]')) {
+  if (prompt.includes('[WAIT_INTERRUPT]') || prompt.includes('[LATE_INTERRUPT_ERROR]')) {
     send({
       method: 'item/started',
       params: {

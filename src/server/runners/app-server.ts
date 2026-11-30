@@ -10,6 +10,7 @@ import type {
   TurnUsage,
 } from '../../shared/protocol.js';
 import type {
+  PendingRollback,
   RunnerHandle,
   RunnerHandleFingerprint,
   TurnInput,
@@ -395,6 +396,8 @@ export class AppServerHandle implements RunnerHandle {
   private threadId: string | null = null;
   private activeTurnId: string | null = null;
   private inFlightTurnSetup = false;
+  private recordIsolatedTurn?: (turnId: string) => void;
+  private closingProcess?: Promise<void>;
   private turnStartedId: string | null = null;
   private turnStartedWaiters: Array<(turnId: string | null) => void> = [];
   private abortPromise: Promise<void> | null = null;
@@ -490,6 +493,7 @@ export class AppServerHandle implements RunnerHandle {
   }
 
   private async closeProcess(): Promise<void> {
+    if (this.closingProcess) return this.closingProcess;
     this.clearIdleTimer();
     this.clearAbortEscalation();
     const proc = this.child;
@@ -510,10 +514,12 @@ export class AppServerHandle implements RunnerHandle {
     this.notifications.close();
 
     if (proc && !isProcessExited(proc)) {
-      await terminateProcessTree(proc, {
+      this.closingProcess = terminateProcessTree(proc, {
         firstSignal: 'SIGTERM',
         sigkillAfterMs: 3_000,
       });
+      try { await this.closingProcess; }
+      finally { this.closingProcess = undefined; }
     }
   }
 
@@ -683,7 +689,7 @@ export class AppServerHandle implements RunnerHandle {
         const err = new Error(
           message.error.message || `JSON-RPC error ${message.error.code ?? ''}`,
         );
-        pending.reject(err);
+        pending.reject(Object.assign(err, { code: message.error.code }));
       } else {
         pending.resolve(message.result);
       }
@@ -696,7 +702,14 @@ export class AppServerHandle implements RunnerHandle {
         const turnObj = isObject(p.turn) ? p.turn : undefined;
         const startedTid = asString(turnObj?.id) ?? asString(p.turnId);
         const notifThreadId = asString(p.threadId);
-        if (startedTid && (!notifThreadId || !this.threadId || notifThreadId === this.threadId)) {
+        if (startedTid && (this.inFlightTurnSetup || this.activeTurnId) &&
+            (!notifThreadId || !this.threadId || notifThreadId === this.threadId)) {
+          try { this.recordIsolatedTurn?.(startedTid); }
+          catch (error) {
+            console.error('[ngpa] Could not persist Codex rollback record:', error);
+            void this.closeProcess();
+            return;
+          }
           this.turnStartedId = startedTid;
           this.resolveTurnStartedWaiters(startedTid);
         }
@@ -856,12 +869,13 @@ export class AppServerHandle implements RunnerHandle {
       return;
     }
 
+    const isSameTurn = () => this.activeTurnId === turnId || this.turnStartedId === turnId;
     const timeoutMs = this.preset.interruptTimeoutMs ?? 5_000;
     // Schedule hard escalation in case app-server never delivers terminal turn/completed.
     this.clearAbortEscalation();
     this.abortEscalationTimer = setTimeout(() => {
       this.abortEscalationTimer = null;
-      if (this.activeTurnId === turnId || this.turnStartedId === turnId) {
+      if (isSameTurn()) {
         void this.closeProcess();
       }
     }, timeoutMs);
@@ -870,9 +884,12 @@ export class AppServerHandle implements RunnerHandle {
     try {
       await this.request('turn/interrupt', { threadId, turnId }, timeoutMs);
     } catch (err) {
+      // A natural completion can beat the interrupt reply. Never close a now-idle server.
+      if (!isSameTurn()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/expected active turn id/i.test(msg) && this.child && !isProcessExited(this.child)) {
         await new Promise((r) => setTimeout(r, 60));
+        if (!isSameTurn()) return;
         const retryThreadId = this.threadId;
         const retryTurnId = this.turnStartedId ?? this.activeTurnId;
         if (this.initialized && retryThreadId && retryTurnId) {
@@ -888,8 +905,8 @@ export class AppServerHandle implements RunnerHandle {
           }
         }
       }
-      // Escalate immediately if turn/interrupt itself failed or timed out.
-      await this.closeProcess();
+      // The retry may also race a terminal notification.
+      if (isSameTurn()) await this.closeProcess();
     }
   }
 
@@ -907,6 +924,40 @@ export class AppServerHandle implements RunnerHandle {
       this._fingerprint.modelProvider === input.modelProvider &&
       this._fingerprint.backendVariant === (input.backendVariant as BackendVariant | undefined)
     );
+  }
+
+  async rollbackIsolatedTurn(pending: PendingRollback, input: Pick<TurnInput, 'env'>): Promise<void> {
+    if (this.preset.runnerId !== 'codex' || pending.runner !== 'codex') throw new Error('Invalid Codex recovery record');
+    if (this.abortPromise) await this.abortPromise;
+    const { threadId, beforeTurnId, cwd } = pending;
+    this.clearIdleTimer();
+    try {
+      await this.ensureServer(cwd, input.env);
+      if (this.threadId !== threadId) {
+        try {
+          await this.request('thread/resume', { threadId, cwd, excludeTurns: true }, 30_000);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (classifyAppServerError(message).code !== 'session_resume_failed') throw error;
+          console.warn('[ngpa] Codex rollback skipped because the thread no longer exists:', message);
+          return;
+        }
+        this.threadId = threadId;
+        this.lastSystemPromptHash = null;
+      }
+      try {
+        await this.request('thread/revert', { threadId, beforeTurnId }, 30_000);
+      } catch (error) {
+        const { code, message } = error as Error & { code?: number };
+        // A crash after a successful revert can leave the metadata behind.
+        if (code === -32600 && message === `turn not found: ${beforeTurnId}`) return;
+        if (code !== -32601 &&
+            !(code === -32600 && /unknown variant|not supported|does not support|only supports|unsupported|unknown method|method not found/i.test(message))) throw error;
+        console.warn('[ngpa] Codex app-server does not support thread/revert:', message);
+      }
+    } finally {
+      if (this.isAlive()) this.scheduleIdleReaper();
+    }
   }
 
   async *runTurn(
@@ -942,6 +993,9 @@ export class AppServerHandle implements RunnerHandle {
     signal.addEventListener('abort', onSignalAbort, { once: true });
 
     let finalText = '';
+    const isolatedCodex = input.isolated && this.preset.runnerId === 'codex';
+    const replyItems = new Map<string, string>();
+    const commentaryItems = new Set<string>();
     let turnUsage: TurnUsage | undefined;
     let fatalError: TurnResult['error'] | undefined;
     const openToolIds = new Set<string>();
@@ -966,7 +1020,6 @@ export class AppServerHandle implements RunnerHandle {
       const resumeTarget = input.providerSessionId;
       const systemPromptChanged =
         input.systemPrompt !== undefined &&
-        this.lastSystemPromptHash !== null &&
         this.lastSystemPromptHash !== nextPromptHash;
 
       if (!resumeTarget || resumeTarget !== this.threadId || systemPromptChanged) {
@@ -1043,6 +1096,12 @@ export class AppServerHandle implements RunnerHandle {
       this.notifications.drain();
       this.turnStartedId = null;
 
+      if (isolatedCodex && input.providerSessionId && input.setPendingRollback) {
+        this.recordIsolatedTurn = (beforeTurnId) => {
+          input.setPendingRollback!({ runner: 'codex', threadId: activeThreadId, beforeTurnId, cwd: input.cwd });
+          this.recordIsolatedTurn = undefined;
+        };
+      }
       const startResult = await this.request(
         'turn/start',
         {
@@ -1062,6 +1121,7 @@ export class AppServerHandle implements RunnerHandle {
       if (!turnId) {
         throw new Error(`${this.preset.label} app-server did not return a turn id`);
       }
+      this.recordIsolatedTurn?.(turnId);
       this.activeTurnId = turnId;
       this.inFlightTurnSetup = false;
 
@@ -1084,6 +1144,10 @@ export class AppServerHandle implements RunnerHandle {
           const delta = typeof params.delta === 'string' ? params.delta : '';
           if (!delta) continue;
           const itemId = asString(params.itemId) ?? asString(params.item_id) ?? 'default';
+          if (isolatedCodex) {
+            if (!commentaryItems.has(itemId)) replyItems.set(itemId, (replyItems.get(itemId) ?? '') + delta);
+            continue;
+          }
           streamedTextItemIds.add(itemId);
           let chunk = delta;
           if (
@@ -1131,6 +1195,9 @@ export class AppServerHandle implements RunnerHandle {
           if (notifTurnId && notifTurnId !== turnId) continue;
           const item = isObject(params.item) ? params.item : undefined;
           if (!item) continue;
+          if (isolatedCodex && item.type === 'agentMessage' && item.phase === 'commentary') {
+            commentaryItems.add(asString(item.id) ?? 'default');
+          }
           const event = mapToolStartFromItem(item);
           if (event) {
             if (event.type === 'tool_start') {
@@ -1150,6 +1217,11 @@ export class AppServerHandle implements RunnerHandle {
           const itemId = asString(item.id) ?? 'unknown';
           if (item.type === 'agentMessage') {
             const text = asString(item.text) ?? '';
+            if (isolatedCodex) {
+              if (item.phase === 'commentary' || commentaryItems.has(itemId)) replyItems.delete(itemId);
+              else replyItems.set(itemId, text);
+              continue;
+            }
             if (text && !streamedTextItemIds.has(itemId)) {
               const sep =
                 finalText.length > 0 && !finalText.endsWith('\n\n') && !text.startsWith('\n')
@@ -1273,7 +1345,7 @@ export class AppServerHandle implements RunnerHandle {
         });
       }
       return {
-        finalText: finalText.trim(),
+        finalText: (isolatedCodex ? [...replyItems.values()].filter(Boolean).join('\n\n') : finalText).trim(),
         providerSessionId: this.threadId ?? activeThreadId,
         usage: finalUsage,
         aborted: wasAborted,
@@ -1288,7 +1360,7 @@ export class AppServerHandle implements RunnerHandle {
       const wasAborted = this.aborted || signal.aborted;
       if (wasAborted) {
         return {
-          finalText: finalText.trim(),
+          finalText: (isolatedCodex ? [...replyItems.values()].filter(Boolean).join('\n\n') : finalText).trim(),
           providerSessionId: this.threadId ?? input.providerSessionId,
           usage: turnUsage,
           aborted: true,
@@ -1303,13 +1375,14 @@ export class AppServerHandle implements RunnerHandle {
       };
       yield { type: 'error', ...fatalError };
       return {
-        finalText: finalText.trim(),
+        finalText: (isolatedCodex ? [...replyItems.values()].filter(Boolean).join('\n\n') : finalText).trim(),
         providerSessionId: this.threadId ?? input.providerSessionId,
         usage: turnUsage,
         aborted: false,
         error: fatalError,
       };
     } finally {
+      this.recordIsolatedTurn = undefined;
       signal.removeEventListener('abort', onSignalAbort);
       this.clearAbortEscalation();
       if (this.activeTurnId) {
@@ -1319,6 +1392,8 @@ export class AppServerHandle implements RunnerHandle {
       this.inFlightTurnSetup = false;
       this.turnStartedId = null;
       this.resolveTurnStartedWaiters(null);
+      // Publish that the turn is finished before waiting on a late interrupt reply.
+      if (this.abortPromise) await this.abortPromise;
       if (this.isAlive()) {
         this.scheduleIdleReaper();
       }

@@ -17,7 +17,7 @@ import type {
 import type { AgentsMdManager } from '../agents-md/manager.js';
 import { AgentsMdManager as DefaultAgentsMdManager } from '../agents-md/manager.js';
 import type { DaemonConfig } from '../config.js';
-import type { AppStore, MessageRow, SessionRow } from '../db/store.js';
+import type { AppStore, CronOutcome, CronRunRow, MessageRow, SessionRow } from '../db/store.js';
 import { mapMessageRow } from '../db/store.js';
 import type { EventBus } from '../events/bus.js';
 import type {
@@ -43,8 +43,17 @@ import {
   buildMidSessionSchedulingNotice,
   buildStaticSchedulingPromptHint,
   computeNextRunAt,
+  formatCronActivity,
   formatDefaultCronJobName,
 } from './cron.js';
+
+interface ScheduledTurn {
+  jobId: string;
+  jobName: string;
+  triggeredAt: number;
+  allowSilent: boolean;
+  recurring: boolean;
+}
 
 export interface SubmitMessageInput {
   sessionId: string;
@@ -56,6 +65,7 @@ export interface SubmitMessageInput {
   attachments?: AttachmentMeta[];
   replyTarget?: OutboundTarget;
   notifyBindingKey?: string;
+  cron?: ScheduledTurn;
   preferVoiceReply?: boolean;
   mode?: 'auto' | 'steer' | 'queue';
 }
@@ -101,11 +111,17 @@ interface ActiveTurnState {
   agentsMdHash?: string;
   systemHintHash?: string;
   disposeHandleAfterTurn: boolean;
+  forgetNativeContext?: boolean;
   skipDrainAfterTurn: boolean;
   userMessages: MessageRow[];
   steeredPrompts: SteeredPromptEntry[];
   observer: TurnObserver | null;
   voiceSentCount: number;
+  cron?: ScheduledTurn;
+  silentDecision?: { source: 'cli'; note?: string; declaredAt: number };
+  runnerRunning: boolean;
+  isolatedProviderId?: string;
+  deferredUserPersisted: boolean;
   preferVoiceReply: boolean;
   lastVoiceMessageId?: string;
   donePromise: Promise<void>;
@@ -260,6 +276,7 @@ export interface TurnCoordinatorDeps {
 }
 
 export class TurnCoordinator {
+  private readonly deferredCron = new Map<string, Array<{ row: MessageRow; cron: ScheduledTurn; afterSeq: number }>>();
   private readonly activeTurns = new Map<string, ActiveTurnState>();
   private readonly warmHandles = new Map<string, RunnerHandle>();
   private readonly sessionGenerations = new Map<string, number>();
@@ -283,7 +300,32 @@ export class TurnCoordinator {
   }
 
   getActiveTurnId(sessionId: string): string | undefined {
-    return this.activeTurns.get(sessionId)?.turnId;
+    const active = this.activeTurns.get(sessionId);
+    return active?.cron?.allowSilent ? undefined : active?.turnId;
+  }
+
+  declareSilent(sessionId: string, note?: string):
+    { ok: true; abort: () => void } | { ok: false; error: string } {
+    const active = this.activeTurns.get(sessionId);
+    if (!active?.runnerRunning || active.finishing || active.abortController.signal.aborted || this.shuttingDown) {
+      return { ok: false, error: '会话没有正在执行的轮次。' };
+    }
+    if (active.sourceChannel !== 'cron' || !active.cron?.allowSilent) {
+      return { ok: false, error: '只有允许静默的定时唤醒可以执行 ngpa silent。' };
+    }
+    // Candidate text is buffered by both WebUI and IM, so only voice can have
+    // made an irreversible delivery before the turn is sealed.
+    if (active.voiceSentCount || active.deferredUserPersisted) {
+      return { ok: false, error: '本轮已向用户发送内容，无法标记为静默。' };
+    }
+    if (active.silentDecision) return { ok: false, error: '本轮已标记为静默。' };
+    active.silentDecision = { source: 'cli', note: note?.trim().slice(0, 200) || undefined, declaredAt: Date.now() };
+    return {
+      ok: true,
+      abort: () => {
+        if (this.activeTurns.get(sessionId) === active && !active.finishing) active.abortController.abort();
+      },
+    };
   }
 
   getActiveTurnDeliveryContext(sessionId: string): ActiveTurnDeliveryContext | undefined {
@@ -292,7 +334,7 @@ export class TurnCoordinator {
     return {
       turnId: active.turnId,
       signal: active.abortController.signal,
-      acceptingVoice: !active.finishing && !active.abortController.signal.aborted && !this.shuttingDown,
+      acceptingVoice: !active.silentDecision && !active.finishing && !active.abortController.signal.aborted && !this.shuttingDown,
       voiceSentCount: active.voiceSentCount,
       sourceChannel: active.sourceChannel,
       replyTarget: active.replyTarget,
@@ -308,10 +350,21 @@ export class TurnCoordinator {
   }
 
   publishVoiceMessage(sessionId: string, attachment: AttachmentMeta, caption: string | undefined, turn?: ActiveTurnDeliveryContext): MessageDto {
-    const message = mapMessageRow(this.deps.store.insertMessage({
-      sessionId, turnId: turn?.turnId, role: 'assistant', status: 'done',
-      sourceChannel: turn?.sourceChannel ?? 'web', content: caption ?? '', attachments: [attachment],
-    }));
+    const active = turn ? this.activeTurns.get(sessionId) : undefined;
+    const commitUser = active?.turnId === turn?.turnId && active?.cron?.allowSilent && !active.deferredUserPersisted;
+    let user: MessageRow | undefined;
+    const message = this.deps.store.withTransaction(() => {
+      if (commitUser && active) user = this.persistDeferredUser(active, 'running');
+      return mapMessageRow(this.deps.store.insertMessage({
+        sessionId, turnId: turn?.turnId, role: 'assistant', status: 'done',
+        sourceChannel: turn?.sourceChannel ?? 'web', content: caption ?? '', attachments: [attachment],
+      }));
+    });
+    if (user && active) {
+      active.userMessages = [user];
+      active.deferredUserPersisted = true;
+      this.deps.bus.publish({ type: 'message_created', sessionId, message: mapMessageRow(user) });
+    }
     if (turn) this.recordVoiceSent(sessionId, message.id, turn.turnId);
     if (!caption) this.deps.store.recordTurnCompletionMeta(sessionId, { lastMessagePreview: '🎙 语音消息' });
     this.deps.bus.publish({ type: 'message_created', sessionId, message });
@@ -367,7 +420,7 @@ export class TurnCoordinator {
 
   getActiveTurnSnapshot(sessionId: string): ActiveTurnSnapshot | null {
     const active = this.activeTurns.get(sessionId);
-    if (!active) return null;
+    if (!active || active.cron?.allowSilent) return null;
     // Flush any coalesced delta chunks so snapshot.eventSeq aligns exactly with snapshot text.
     this.deps.bus.flushSessionDeltas(sessionId);
     return {
@@ -430,6 +483,26 @@ export class TurnCoordinator {
       throw new Error(`Session not found: ${input.sessionId}`);
     }
 
+    const cron = input.sourceChannel === 'cron' ? input.cron : undefined;
+    if (cron?.allowSilent) {
+      const row: MessageRow = {
+        id: 'msg_' + crypto.randomUUID(), seq: 0, session_id: session.id, turn_id: null,
+        role: 'user', status: 'queued', source_channel: 'cron', source_chat_id: input.notifyBindingKey ?? null,
+        source_message_id: cron.jobId, sender_name: input.senderName ?? null, reply_target_json: null,
+        content: input.content, attachments_json: JSON.stringify(input.attachments ?? []),
+        trace_json: null, transcript_flushed: 0, created_at: cron.triggeredAt,
+      };
+      if (this.activeTurns.has(session.id)) {
+        const queue = this.deferredCron.get(session.id) ?? [];
+        const afterSeq = this.deps.store.listQueuedMessages(session.id).at(-1)?.seq ?? 0;
+        queue.push({ row, cron, afterSeq });
+        this.deferredCron.set(session.id, queue);
+        return { action: 'queued', message: mapMessageRow(row) };
+      }
+      this.startTurnForMessages(session, [row], { cron });
+      return { action: 'started', message: mapMessageRow({ ...row, status: 'running' }) };
+    }
+
     const replyTarget: StoredReplyTarget | undefined = input.replyTarget && {
       ...input.replyTarget, ...(input.preferVoiceReply ? { preferVoiceReply: true } : {}),
     };
@@ -443,7 +516,8 @@ export class TurnCoordinator {
         input.sourceChannel === 'cron'
           ? (input.sourceChatId ?? input.notifyBindingKey)
           : input.sourceChatId,
-      sourceMessageId: input.sourceMessageId,
+      sourceMessageId: cron?.jobId ?? input.sourceMessageId,
+      createdAt: cron?.triggeredAt,
       senderName: input.senderName,
       replyTarget,
       content: input.content,
@@ -461,6 +535,7 @@ export class TurnCoordinator {
     if (!active) {
       this.startTurnForMessages(session, [row], {
         notifyBindingKey: input.notifyBindingKey,
+        cron,
       });
       const updated = this.deps.store.getMessageById(row.id) ?? row;
       return { action: 'started', message: mapMessageRow(updated) };
@@ -475,6 +550,7 @@ export class TurnCoordinator {
     const mode = input.mode ?? 'auto';
     const runner = this.deps.runnerRegistry.get(active.runner);
     const canAttemptSteer =
+      !cron && !active.cron?.allowSilent &&
       mode !== 'queue' &&
       incomingTargetKey === active.targetKey &&
       runner.capabilities.midTurnSteer &&
@@ -547,26 +623,22 @@ export class TurnCoordinator {
       (prev.model_provider !== next.model_provider ||
         prev.backend_variant !== next.backend_variant);
 
-    if (cwdChanged) {
-      this.deps.store.clearAllRunnerSessions(next.id, false);
-    } else if (traexConfigChanged) {
-      this.deps.store.setRunnerSession(next.id, 'traex', null);
-    }
-
     const needsHandleDispose =
       cwdChanged ||
       runnerChanged ||
       prev.model_provider !== next.model_provider ||
       prev.backend_variant !== next.backend_variant;
+    const active = this.activeTurns.get(next.id);
+    if (needsHandleDispose && active) active.disposeHandleAfterTurn = true;
 
-    if (needsHandleDispose) {
-      const active = this.activeTurns.get(next.id);
-      if (active) {
-        active.disposeHandleAfterTurn = true;
-      } else {
-        await this.disposeWarmHandle(next.id);
-      }
+    if (cwdChanged) {
+      this.deps.store.clearAllRunnerSessions(next.id, false);
+      await this.discardPendingRollback(next.id);
+    } else if (traexConfigChanged) {
+      this.deps.store.setRunnerSession(next.id, 'traex', null);
     }
+
+    if (needsHandleDispose && !active) await this.disposeWarmHandle(next.id);
   }
 
   async interruptSession(
@@ -582,7 +654,7 @@ export class TurnCoordinator {
         active.skipDrainAfterTurn = true;
       }
       const cancelledRows = this.deps.store.cancelQueuedMessages(sessionId);
-      cancelledQueuedCount = cancelledRows.length;
+      cancelledQueuedCount = cancelledRows.length + this.cancelDeferredCron(sessionId);
       for (const row of cancelledRows) {
         this.deps.bus.publish({
           type: 'message_updated',
@@ -603,7 +675,7 @@ export class TurnCoordinator {
     }
 
     active.status = 'Interrupting…';
-    this.deps.bus.publish({
+    if (!active.cron?.allowSilent) this.deps.bus.publish({
       type: 'turn_status',
       sessionId,
       turnId: active.turnId,
@@ -656,6 +728,7 @@ export class TurnCoordinator {
     this.suppressDrainSessions.add(sessionId);
     try {
       await this.abortAndDisposeSession(sessionId);
+      await this.discardPendingRollback(sessionId);
       const updated = this.deps.store.clearAllRunnerSessions(sessionId, true);
       if (!updated) return null;
       this.deps.transcripts.appendContextResetDivider(sessionId);
@@ -676,6 +749,7 @@ export class TurnCoordinator {
     opts?: { forDelete?: boolean },
   ): Promise<void> {
     this.suppressDrainSessions.add(sessionId);
+    this.cancelDeferredCron(sessionId);
     if (opts?.forDelete) {
       this.deletingSessions.add(sessionId);
     }
@@ -692,9 +766,8 @@ export class TurnCoordinator {
       await this.deps.tts?.abortSession(sessionId);
       await this.disposeWarmHandle(sessionId);
     } finally {
-      if (!opts?.forDelete) {
-        this.suppressDrainSessions.delete(sessionId);
-      }
+      if (opts?.forDelete) await this.discardPendingRollback(sessionId);
+      else this.suppressDrainSessions.delete(sessionId);
     }
   }
 
@@ -705,6 +778,7 @@ export class TurnCoordinator {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    for (const sessionId of this.deferredCron.keys()) this.cancelDeferredCron(sessionId);
 
     const activeList = [...this.activeTurns.values()];
     await Promise.allSettled(
@@ -750,7 +824,7 @@ export class TurnCoordinator {
   private startTurnForMessages(
     session: SessionRow,
     userRows: MessageRow[],
-    opts?: { notifyBindingKey?: string },
+    opts?: { notifyBindingKey?: string; cron?: ScheduledTurn },
   ): void {
     const primaryMsg = userRows[0]!;
     let replyTarget: OutboundTarget | undefined;
@@ -767,7 +841,7 @@ export class TurnCoordinator {
     const turnId = `turn_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const generation = this.nextGeneration(session.id);
 
-    for (const u of userRows) {
+    for (const u of opts?.cron?.allowSilent ? [] : userRows) {
       this.deps.store.updateMessage(u.id, { turnId, status: 'running' });
       const updated = this.deps.store.getMessageById(u.id);
       if (updated) {
@@ -816,6 +890,9 @@ export class TurnCoordinator {
       steeredPrompts: [],
       observer: null,
       voiceSentCount: 0,
+      cron: opts?.cron,
+      runnerRunning: false,
+      deferredUserPersisted: false,
       preferVoiceReply: userRows.some((row) => parseStoredReplyTarget(row.reply_target_json)?.preferVoiceReply === true),
       donePromise,
       resolveDone,
@@ -839,7 +916,7 @@ export class TurnCoordinator {
       eventSeq: this.deps.bus.getLatestSeq(),
     };
 
-    this.deps.bus.publish({
+    if (!active.cron?.allowSilent) this.deps.bus.publish({
       type: 'turn_started',
       sessionId: session.id,
       turn: initialSnapshot,
@@ -966,15 +1043,120 @@ export class TurnCoordinator {
     return created;
   }
 
+  private persistDeferredUser(active: ActiveTurnState, status: MessageRow['status']): MessageRow {
+    const user = active.userMessages[0]!;
+    return this.deps.store.insertMessage({
+      id: user.id, sessionId: active.sessionId, turnId: active.turnId, role: 'user', status,
+      sourceChannel: 'cron', sourceChatId: user.source_chat_id ?? undefined,
+      sourceMessageId: user.source_message_id ?? undefined, senderName: user.sender_name ?? undefined,
+      content: user.content, attachments: parseStoredAttachments(user.attachments_json), createdAt: user.created_at,
+    });
+  }
+
+  private cancelDeferredCron(sessionId: string): number {
+    const queued = this.deferredCron.get(sessionId);
+    if (!queued) return 0;
+    this.deps.store.withTransaction(() => {
+      for (const { cron } of queued) this.recordCronRun({ sessionId, cron }, 'interrupted');
+    });
+    this.deferredCron.delete(sessionId);
+    return queued.length;
+  }
+
+  private recordCronRun(
+    turn: Pick<ActiveTurnState, 'sessionId' | 'cron'> &
+      Partial<Pick<ActiveTurnState, 'startedAt' | 'tools' | 'silentDecision'>>,
+    outcome: CronOutcome, error?: string, signalSource?: CronRunRow['signal_source'],
+  ): void {
+    const cron = turn.cron;
+    if (!cron || !this.deps.store.getSessionRow(turn.sessionId)) return;
+    const finishedAt = Date.now();
+    this.deps.store.insertCronRun({
+      job_id: cron.jobId, job_name: cron.jobName, session_id: turn.sessionId, triggered_at: cron.triggeredAt,
+      finished_at: finishedAt, outcome, signal_source: signalSource ?? null,
+      summary: (error ?? turn.silentDecision?.note)?.slice(0, 200) ?? null,
+      tool_count: turn.tools?.length ?? 0, duration_ms: Math.max(0, finishedAt - (turn.startedAt ?? finishedAt)),
+      injected_at: outcome === 'replied' ? finishedAt : null,
+    });
+    this.deps.store.updateCronJobRunResult(cron.jobId, cron.triggeredAt, outcome, outcome === 'error' ? error : undefined);
+  }
+
+  private async discardPendingRollback(sessionId: string): Promise<void> {
+    // Explicit context resets disown the native history, even if a retiring turn
+    // has not yet finished or an old snapshot cannot be removed.
+    const active = this.activeTurns.get(sessionId);
+    if (active) active.forgetNativeContext = true;
+    const pending = this.deps.store.getPendingRollback(sessionId);
+    this.deps.store.setPendingRollback(sessionId, null);
+    if (!pending) return;
+    const warm = this.warmHandles.get(sessionId);
+    try {
+      const handle = warm?.fingerprint.runner === pending.runner
+        ? warm : this.deps.runnerRegistry.get(pending.runner).createHandle(sessionId);
+      try { handle.cleanupRollback?.(pending); }
+      finally { if (handle !== warm) await handle.dispose(); }
+    } catch (error) {
+      console.warn('[ngpa] Could not clean up the abandoned rollback:', error);
+    }
+  }
+
+  private async recoverPendingRollback(session: SessionRow, env: Record<string, string>): Promise<void> {
+    const pending = this.deps.store.getPendingRollback(session.id);
+    if (!pending) return;
+    const warm = this.warmHandles.get(session.id);
+    const handle = warm?.fingerprint.runner === pending.runner
+      ? warm : this.deps.runnerRegistry.get(pending.runner).createHandle(session.id);
+    try {
+      if (!handle.rollbackIsolatedTurn) throw new Error(`Missing rollback support for ${pending.runner}`);
+      await handle.rollbackIsolatedTurn(pending, { env });
+      this.deps.store.setPendingRollback(session.id, null);
+      handle.cleanupRollback?.(pending);
+    } finally {
+      if (handle !== warm) await handle.dispose();
+    }
+  }
+
   private async executeTurn(active: ActiveTurnState): Promise<void> {
     let slotAcquired = false;
     let pendingAutoVoice: { session: SessionRow; message: MessageDto } | undefined;
+    const isolated = active.cron?.allowSilent === true;
+    let deliver = !isolated;
+    let isolationResolved = false;
+    let isolatedInput: TurnInput | undefined;
     let finalText = '';
     let finalStatus: 'done' | 'interrupted' | 'error' = 'done';
     let finalError: string | undefined;
     let sessionCwd = '';
     let preTurnGlobalAgentsHash: string | null = null;
     const sessionAttachmentsDir = this.getSessionAttachmentsDir(active.sessionId);
+
+    const settleQuietCron = async (outcome: 'noop' | 'error' | 'interrupted') => {
+      if (isolatedInput) {
+        try {
+          const pending = this.deps.store.getPendingRollback(active.sessionId);
+          if (pending) {
+            if (!active.handle?.rollbackIsolatedTurn) throw new Error(`Missing rollback support for ${pending.runner}`);
+            await active.handle.rollbackIsolatedTurn(pending, isolatedInput);
+            this.deps.store.setPendingRollback(active.sessionId, null);
+            active.handle.cleanupRollback?.(pending);
+          }
+          active.handle?.discardIsolatedTurn?.(isolatedInput, active.isolatedProviderId);
+        } catch (error) {
+          outcome = 'error';
+          finalError = `Cron rollback failed: ${error instanceof Error ? error.message : String(error)}`;
+          console.error('[ngpa]', finalError);
+        }
+      }
+      this.deps.store.withTransaction(() => {
+        this.recordCronRun(active, outcome, finalError,
+          outcome === 'noop' ? (active.silentDecision?.source ?? 'empty_fallback') : undefined);
+      });
+      finalText = '';
+      finalStatus = outcome === 'interrupted' ? 'interrupted' : outcome === 'error' ? 'error' : 'done';
+      deliver = outcome === 'error' && (!active.cron?.recurring ||
+        this.deps.store.countConsecutiveCronErrors(active.cron.jobId) >= 2);
+      isolationResolved = true;
+    };
 
     const publishAgentsMdIfChanged = (): void => {
       if (preTurnGlobalAgentsHash === null) return;
@@ -1009,6 +1191,30 @@ export class TurnCoordinator {
       active.model = session.model ?? undefined;
       active.modelProvider = session.model_provider ?? undefined;
       active.effort = session.effort ?? undefined;
+
+      // Attach IM TurnObserver (for IM-originated turns, cron notifications, or mirrored bindings).
+      const imGateway = this.deps.getIMGateway();
+      if (imGateway) {
+        active.observer = imGateway.createTurnObserver({
+          sessionId: session.id,
+          sourceChannel: active.sourceChannel,
+          buffered: isolated,
+          replyTarget: active.replyTarget,
+          notifyBindingKey: active.notifyBindingKey,
+        });
+      }
+      active.status = 'Thinking…';
+
+      const turnNotifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
+      const turnEnv: Record<string, string> = {
+        NGPA_DATA_DIR: this.deps.config.dataDir,
+        NGPA_SESSION_ID: session.id,
+        NGPA_CLI_PATH: this.deps.config.cliPath,
+        ...(turnNotifyBindingKey ? { NGPA_NOTIFY_BINDING_KEY: turnNotifyBindingKey } : {}),
+      };
+
+      await this.recoverPendingRollback(session, turnEnv);
+      active.abortController.signal.throwIfAborted();
 
       // Optional runner model/provider normalization hook (e.g., TraeX legacy openai->trae remap).
       let runnerSessions = this.deps.store.getRunnerSessions(session.id);
@@ -1073,18 +1279,7 @@ export class TurnCoordinator {
         bridgePrefix = this.deps.transcripts.buildCrossRunnerBridgePrefix(absTranscriptPath);
       }
 
-      // Attach IM TurnObserver (for IM-originated turns, cron notifications, or mirrored bindings).
-      const imGateway = this.deps.getIMGateway();
-      if (imGateway) {
-        active.observer = imGateway.createTurnObserver({
-          sessionId: session.id,
-          sourceChannel: active.sourceChannel,
-          replyTarget: active.replyTarget,
-          notifyBindingKey: active.notifyBindingKey,
-        });
-      }
-      active.status = 'Thinking…';
-      active.observer?.onStart(this.buildProgressSnapshot(active));
+      if (!isolated) active.observer?.onStart(this.buildProgressSnapshot(active));
 
       const addDirs = [
         this.deps.config.transcriptsDir,
@@ -1138,14 +1333,8 @@ export class TurnCoordinator {
       const voiceUpdatePrefix = voiceEnabled && runnerEntry?.sessionId && runnerEntry.systemHintHash !== voiceHash
         ? buildMidSessionVoiceNotice(this.deps.config.cliPath) : '';
 
-      const turnNotifyBindingKey = this.resolveTurnNotifyBindingKey(session.id, active);
-      const turnEnv: Record<string, string> = {
-        NGPA_DATA_DIR: this.deps.config.dataDir,
-        NGPA_SESSION_ID: session.id,
-        NGPA_CLI_PATH: this.deps.config.cliPath,
-        ...(turnNotifyBindingKey ? { NGPA_NOTIFY_BINDING_KEY: turnNotifyBindingKey } : {}),
-      };
-
+      const pendingRuns = this.deps.store.listPendingCronRuns(session.id);
+      const cronActivity = formatCronActivity(pendingRuns);
       let providerSessionId = runnerEntry?.sessionId;
       let turnResult: TurnResult | null = null;
 
@@ -1167,6 +1356,7 @@ export class TurnCoordinator {
             }
           }
         }
+        if (cronActivity) promptParts.push(cronActivity);
         const effectiveAttachments: AttachmentMeta[] = [...combinedAttachments];
         if (attempt > 0) {
           for (const sp of active.steeredPrompts) {
@@ -1176,6 +1366,13 @@ export class TurnCoordinator {
 
         const turnInput: TurnInput = {
           prompt: promptParts.join('\n\n'),
+          ...(isolated ? {
+            isolated: true,
+            setPendingRollback: (pending) => {
+              if (active.forgetNativeContext) handle.cleanupRollback?.(pending);
+              else this.deps.store.setPendingRollback(active.sessionId, pending);
+            },
+          } : {}),
           systemPrompt: combinedSystemPrompt,
           providerSessionId,
           cwd: session.cwd,
@@ -1188,10 +1385,24 @@ export class TurnCoordinator {
           backendVariant: session.backend_variant ?? undefined,
         };
 
-        turnResult = await this.consumeRunnerTurn(active, handle, turnInput);
+        if (isolated) isolatedInput = turnInput;
+        active.runnerRunning = true;
+        try {
+          turnResult = await this.consumeRunnerTurn(active, handle, turnInput);
+        } catch (error) {
+          if (!isolated) throw error;
+          turnResult = {
+            finalText: active.partialText, providerSessionId: active.isolatedProviderId,
+            aborted: active.abortController.signal.aborted,
+            error: { code: 'process_error', recoverable: false, message: error instanceof Error ? error.message : String(error) },
+          };
+        } finally {
+          active.runnerRunning = false;
+        }
+        if (isolated) active.isolatedProviderId = turnResult.providerSessionId ?? active.isolatedProviderId;
 
         const isRecoverableResetError =
-          attempt === 0 &&
+          !isolated && attempt === 0 &&
           !turnResult.aborted &&
           !active.abortController.signal.aborted &&
           turnResult.error?.recoverable === true &&
@@ -1223,23 +1434,26 @@ export class TurnCoordinator {
 
       active.finishing = true;
 
+      if (turnResult) finalText = isolated ? turnResult.finalText : turnResult.finalText || active.partialText;
       if (!turnResult) {
         finalStatus = 'error';
         finalError = 'Runner exited without result';
       } else if (turnResult.aborted || active.abortController.signal.aborted) {
         finalStatus = 'interrupted';
-        finalText = turnResult.finalText || active.partialText;
       } else if (turnResult.error) {
         finalStatus = 'error';
         finalError = turnResult.error.message;
-        finalText = turnResult.finalText || active.partialText;
-      } else {
-        finalStatus = 'done';
-        finalText = turnResult.finalText || active.partialText;
       }
 
       if (turnResult?.usage) {
         active.usage = turnResult.usage;
+      }
+
+      if (isolated && active.silentDecision) {
+        finalError = undefined;
+        await settleQuietCron('noop');
+        publishAgentsMdIfChanged();
+        return;
       }
 
       // Persist assistant reply & update user message statuses ONLY if session still exists.
@@ -1265,6 +1479,14 @@ export class TurnCoordinator {
               .join('、');
             finalText = `已为你通过常驻守护进程保存定时提醒：${summary}。到点会自动唤醒会话并推送消息。`;
           }
+        }
+
+        // Local attachments are delivered from Markdown links in finalText. A
+        // valid image-only reply therefore also has non-whitespace finalText.
+        if (isolated && !finalText.trim() && active.voiceSentCount === 0) {
+          await settleQuietCron(finalStatus === 'done' ? 'noop' : finalStatus);
+          publishAgentsMdIfChanged();
+          return;
         }
 
         const userFinalStatus = finalStatus === 'interrupted' ? 'interrupted' : 'done';
@@ -1293,48 +1515,70 @@ export class TurnCoordinator {
           error: finalError,
         };
 
-        const assistantRow = this.finalizeAssistant(active, finalText, finalStatus, trace);
+        const pending = isolated ? this.deps.store.getPendingRollback(active.sessionId) : null;
+        let committedUser: MessageRow | undefined;
+        const assistantRow = this.deps.store.withTransaction(() => {
+          if (isolated && !active.deferredUserPersisted) committedUser = this.persistDeferredUser(active, userFinalStatus);
+          const assistantRow = this.finalizeAssistant(active, finalText, finalStatus, trace);
+
+          if (!active.forgetNativeContext) {
+            // Save native provider session + latest message seq + agentsMdHash for cross-runner bridge & rule sync.
+            // Handle silent runner session resets (e.g. AGY `sessionReset: true`) & resume failures cleanly.
+            if (turnResult?.sessionReset) {
+              if (
+                turnResult.providerSessionId &&
+                turnResult.providerSessionId !== providerSessionId &&
+                turnResult.error?.code !== 'session_resume_failed'
+              ) {
+                this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+                  sessionId: turnResult.providerSessionId,
+                  lastMsgSeq: stillExists.context_reset_seq,
+                  agentsMdHash: active.agentsMdHash,
+                  systemHintHash: active.systemHintHash,
+                });
+              } else {
+                this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
+              }
+            } else if (turnResult?.error?.code === 'session_resume_failed') {
+              this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
+            } else {
+              const resultingProviderId =
+                turnResult?.providerSessionId ?? providerSessionId;
+              if (resultingProviderId) {
+                this.deps.store.setRunnerSession(active.sessionId, active.runner, {
+                  sessionId: resultingProviderId,
+                  lastMsgSeq: Math.max(assistantRow.seq, committedUser?.seq ?? 0, ...active.userMessages.map((msg) => msg.seq)),
+                  agentsMdHash: active.agentsMdHash,
+                  systemHintHash: active.systemHintHash,
+                });
+              }
+            }
+          }
+
+          this.deps.store.recordTurnCompletionMeta(active.sessionId, {
+            incrementTurn: true,
+            lastMessagePreview: finalText.trim() || finalError || (active.voiceSentCount ? assistantRow.content || '🎙 语音消息' : undefined),
+          });
+
+          if (isolated || finalStatus === 'done') {
+            this.deps.store.markCronRunsInjected(pendingRuns.map((run) => run.id), Date.now());
+          }
+          this.recordCronRun(active, isolated || finalStatus === 'done' ? 'replied' : finalStatus, finalError);
+          if (pending) this.deps.store.setPendingRollback(active.sessionId, null);
+          return assistantRow;
+        });
+        isolationResolved = true;
+        deliver = true;
+        if (pending) active.handle?.cleanupRollback?.(pending);
+        if (committedUser) {
+          active.deferredUserPersisted = true;
+          this.deps.bus.publish({ type: 'message_created', sessionId: active.sessionId, message: mapMessageRow(committedUser) });
+        }
         const assistantDto = mapMessageRow(assistantRow);
 
-        // Save native provider session + latest message seq + agentsMdHash for cross-runner bridge & rule sync.
-        // Handle silent runner session resets (e.g. AGY `sessionReset: true`) & resume failures cleanly.
-        if (turnResult?.sessionReset) {
-          if (
-            turnResult.providerSessionId &&
-            turnResult.providerSessionId !== providerSessionId &&
-            turnResult.error?.code !== 'session_resume_failed'
-          ) {
-            this.deps.store.setRunnerSession(active.sessionId, active.runner, {
-              sessionId: turnResult.providerSessionId,
-              lastMsgSeq: stillExists.context_reset_seq,
-              agentsMdHash: active.agentsMdHash,
-              systemHintHash: active.systemHintHash,
-            });
-          } else {
-            this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
-          }
-        } else if (turnResult?.error?.code === 'session_resume_failed') {
-          this.deps.store.setRunnerSession(active.sessionId, active.runner, null);
-        } else {
-          const resultingProviderId =
-            turnResult?.providerSessionId ?? providerSessionId;
-          if (resultingProviderId) {
-            this.deps.store.setRunnerSession(active.sessionId, active.runner, {
-              sessionId: resultingProviderId,
-              lastMsgSeq: Math.max(assistantRow.seq, ...active.userMessages.map((msg) => msg.seq)),
-              agentsMdHash: active.agentsMdHash,
-              systemHintHash: active.systemHintHash,
-            });
-          }
-        }
-
-        this.deps.store.recordTurnCompletionMeta(active.sessionId, {
-          incrementTurn: true,
-          lastMessagePreview: finalText.trim() || finalError || (active.voiceSentCount ? assistantDto.content || '🎙 语音消息' : undefined),
-        });
-
         // Append newly finalized turns (user + steered + assistant) to Markdown transcript.
-        this.deps.transcripts.flushSessionMessages(active.sessionId);
+        try { this.deps.transcripts.flushSessionMessages(active.sessionId); }
+        catch (error) { console.warn('[ngpa] Could not archive completed turn:', error); }
 
         // Broadcast SSE `agents_md_updated` if the agent edited global AGENTS.md during this turn.
         publishAgentsMdIfChanged();
@@ -1365,7 +1609,13 @@ export class TurnCoordinator {
       finalStatus = isAbort ? 'interrupted' : 'error';
       finalError = isAbort ? undefined : errMsg;
       finalText = active.partialText;
-
+      if (isolated && !isolationResolved && !active.deferredUserPersisted) {
+        await settleQuietCron(active.silentDecision ? 'noop' : finalStatus);
+        return;
+      }
+      if (!isolationResolved) this.deps.store.withTransaction(() => {
+        this.recordCronRun(active, isAbort ? 'interrupted' : 'error', finalError);
+      });
       const stillExists = this.deps.store.getSessionRow(active.sessionId);
       if (stillExists) {
         for (const u of active.userMessages) {
@@ -1413,7 +1663,7 @@ export class TurnCoordinator {
       }
     } finally {
       active.finishing = true;
-      if (active.observer) {
+      if (deliver && active.observer) {
         try {
           await active.observer.onComplete({
             finalText,
@@ -1474,10 +1724,12 @@ export class TurnCoordinator {
   }
 
   private handleStreamEvent(active: ActiveTurnState, event: StreamEvent): void {
+    const buffered = active.cron?.allowSilent === true;
     switch (event.type) {
       case 'init': {
         if (event.model) active.model = event.model;
-        if (event.providerSessionId) {
+        if (buffered) active.isolatedProviderId = event.providerSessionId ?? active.isolatedProviderId;
+        if (event.providerSessionId && !buffered && !active.forgetNativeContext) {
           const existing = this.deps.store.getRunnerSessions(active.sessionId)[active.runner];
           const sessionRow = this.deps.store.getSessionRow(active.sessionId);
           const resetLastSeq =
@@ -1497,10 +1749,10 @@ export class TurnCoordinator {
         if (!event.text) break;
         active.partialText += event.text;
         active.status = 'Writing…';
-        this.deps.bus.publishDelta(active.sessionId, active.turnId, {
+        if (!buffered) this.deps.bus.publishDelta(active.sessionId, active.turnId, {
           textDelta: event.text,
         });
-        active.observer?.onText(active.partialText);
+        if (!buffered) active.observer?.onText(active.partialText);
         break;
       }
       case 'thinking_delta': {
@@ -1512,10 +1764,10 @@ export class TurnCoordinator {
           );
         }
         active.status = 'Thinking…';
-        this.deps.bus.publishDelta(active.sessionId, active.turnId, {
+        if (!buffered) this.deps.bus.publishDelta(active.sessionId, active.turnId, {
           thinkingDelta: event.text,
         });
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'tool_start': {
@@ -1531,13 +1783,13 @@ export class TurnCoordinator {
           active.tools.push(step);
         }
         active.status = `Running ${event.toolName}…`;
-        this.deps.bus.publish({
+        if (!buffered) this.deps.bus.publish({
           type: 'turn_tool',
           sessionId: active.sessionId,
           turnId: active.turnId,
           step: { ...step },
         });
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'tool_progress': {
@@ -1548,14 +1800,14 @@ export class TurnCoordinator {
           } else {
             existing.outputSummary = event.summary;
           }
-          this.deps.bus.publish({
+          if (!buffered) this.deps.bus.publish({
             type: 'turn_tool',
             sessionId: active.sessionId,
             turnId: active.turnId,
             step: { ...existing },
           });
         }
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'tool_end': {
@@ -1570,39 +1822,39 @@ export class TurnCoordinator {
           if (event.isError !== undefined) {
             existing.isError = event.isError;
           }
-          this.deps.bus.publish({
+          if (!buffered) this.deps.bus.publish({
             type: 'turn_tool',
             sessionId: active.sessionId,
             turnId: active.turnId,
             step: { ...existing },
           });
         }
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'usage': {
         const { type: _t, ...usage } = event;
         active.usage = usage;
-        this.deps.bus.publish({
+        if (!buffered) this.deps.bus.publish({
           type: 'turn_status',
           sessionId: active.sessionId,
           turnId: active.turnId,
           status: active.status,
           usage: { ...usage },
         });
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'status': {
         active.status = event.message;
-        this.deps.bus.publish({
+        if (!buffered) this.deps.bus.publish({
           type: 'turn_status',
           sessionId: active.sessionId,
           turnId: active.turnId,
           status: event.message,
           usage: active.usage ? { ...active.usage } : undefined,
         });
-        active.observer?.onProgress(this.buildProgressSnapshot(active));
+        if (!buffered) active.observer?.onProgress(this.buildProgressSnapshot(active));
         break;
       }
       case 'todo_update':
@@ -1619,6 +1871,14 @@ export class TurnCoordinator {
     if (!session) return;
 
     const queued = this.deps.store.listQueuedMessages(sessionId);
+    const deferred = this.deferredCron.get(sessionId);
+    const nextCron = deferred?.[0];
+    if (nextCron && (!queued[0] || queued[0].seq > nextCron.afterSeq)) {
+      deferred!.shift();
+      if (!deferred!.length) this.deferredCron.delete(sessionId);
+      this.startTurnForMessages(session, [nextCron.row], { cron: nextCron.cron });
+      return;
+    }
     if (queued.length === 0) return;
 
     // Coalesce contiguous queued messages that share the exact same reply target (including cron notifyBindingKey).
@@ -1635,6 +1895,8 @@ export class TurnCoordinator {
       const candidate = queued[i]!;
       const candidateNotifyKey =
         candidate.source_channel === 'cron' ? (candidate.source_chat_id ?? undefined) : undefined;
+      if ((nextCron && candidate.seq > nextCron.afterSeq) ||
+          (first.source_channel === 'cron' && (first.source_message_id || candidate.source_message_id))) break;
       const candidateKey = computeReplyTargetKey(
         candidate.source_channel,
         parseStoredReplyTarget(candidate.reply_target_json),
@@ -1644,6 +1906,10 @@ export class TurnCoordinator {
       batch.push(candidate);
     }
 
-    this.startTurnForMessages(session, batch, { notifyBindingKey: firstNotifyKey });
+    const cron = first.source_channel === 'cron' && first.source_message_id ? {
+      jobId: first.source_message_id, jobName: first.sender_name?.replace(/^cron:/, '') ?? 'Scheduled',
+      triggeredAt: first.created_at, allowSilent: false, recurring: false,
+    } : undefined;
+    this.startTurnForMessages(session, batch, { notifyBindingKey: firstNotifyKey, cron });
   }
 }

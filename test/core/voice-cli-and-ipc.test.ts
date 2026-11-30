@@ -42,7 +42,7 @@ function toneWav(): Buffer {
   return wav;
 }
 
-type OnRun = (input: TurnInput, runner: RunnerId) => Promise<TurnResult>;
+type OnRun = (input: TurnInput, runner: RunnerId, signal: AbortSignal) => Promise<TurnResult>;
 
 async function setup(opts: { dataDir?: string; configured?: boolean; onRun?: OnRun; start?: boolean } = {}) {
   const dataDir = opts.dataDir ?? temp();
@@ -60,11 +60,11 @@ async function setup(opts: { dataDir?: string; configured?: boolean; onRun?: OnR
         createHandle() {
           return {
             fingerprint: { runner, cwd },
-            async *runTurn(input) {
+            async *runTurn(input, signal) {
               inputs.push({ input, runner });
               yield { type: 'init', providerSessionId: runner + '-fixture-thread' };
               yield { type: 'thinking_delta', text: 'Prepared voice response.' };
-              return onRun ? await onRun(input, runner) : { finalText: '普通回复', aborted: false, providerSessionId: runner + '-fixture-thread' };
+              return onRun ? await onRun(input, runner, signal) : { finalText: '普通回复', aborted: false, providerSessionId: runner + '-fixture-thread' };
             },
             async abort() {}, async dispose() {},
           };
@@ -138,6 +138,60 @@ describe('ngpa voice daemon proxy and CLI', () => {
       .toMatchObject({ command: 'voice', overrides: { dataDir: '/one' }, subArgs: ['generate', '--text', '--data-dir', '--out', 'voice.mp3'] });
     expect(parseCliArgs(['tts', 'voices', '--data-dir=/two', '--lang', 'zh-CN']))
       .toMatchObject({ command: 'voice', overrides: { dataDir: '/two' }, subArgs: ['voices', '--lang', 'zh-CN'] });
+  });
+
+  it('rejects silent outside a candidate or after voice, and acknowledges the real CLI before early abort', async () => {
+    let handled = false;
+    let release: () => void = () => {};
+    let abortedAt = 0;
+    const { daemon, session, dataDir, messages, events } = await setup({
+      configured: false,
+      async onRun(input, _runner, signal) {
+        handled = true;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+          signal.addEventListener('abort', () => { abortedAt = Date.now(); resolve(); }, { once: true });
+        });
+        return { finalText: input.isolated ? 'candidate text' : 'normal', aborted: signal.aborted };
+      },
+    });
+    const waitFor = async (test: () => boolean) => {
+      for (let i = 0; i < 200 && !test(); i++) await new Promise((r) => setTimeout(r, 10));
+      expect(test()).toBe(true);
+    };
+    const endpoint = { socketPath: voiceIpcPaths(dataDir).socket };
+    const silent = () => request(endpoint, '/v1/turn/silent', { sessionId: session.id });
+    expect((await silent()).status).toBe(409);
+    await daemon.coordinator.submitMessage({ sessionId: session.id, sourceChannel: 'web', content: 'hello' });
+    await waitFor(() => handled);
+    expect(await silent()).toMatchObject({ status: 409, data: { error: expect.stringContaining('允许静默') } });
+    release();
+    await waitFor(() => daemon.coordinator.getActiveTurnCount() === 0);
+
+    const job = daemon.store.createCronJob({
+      name: 'check', sessionId: session.id, scheduleType: 'cron', scheduleExpr: '* * * * *', prompt: 'check',
+    });
+    handled = false;
+    await daemon.cron.runNow(job.id);
+    await waitFor(() => handled);
+    daemon.coordinator.recordVoiceSent(session.id, 'fixture-voice', daemon.coordinator.getActiveTurnDeliveryContext(session.id)!.turnId);
+    expect(await silent()).toMatchObject({ status: 409, data: { error: expect.stringContaining('已向用户发送') } });
+    release();
+    await waitFor(() => daemon.coordinator.getActiveTurnCount() === 0);
+    const count = messages().length;
+    events.length = 0;
+
+    handled = false;
+    await daemon.cron.runNow(job.id);
+    await waitFor(() => handled);
+    const cli = await fromShell(dataDir, session.id, ['noop', '--json', '-n', 'x'.repeat(220)]);
+    expect(cli).toMatchObject({ exit: 0, result: { ok: true } });
+    await waitFor(() => abortedAt > 0 && daemon.coordinator.getActiveTurnCount() === 0);
+    expect(messages()).toHaveLength(count);
+    expect(events.map((e) => e.event.type)).not.toContain('turn_started');
+    expect(daemon.store.listPendingCronRuns(session.id)).toMatchObject([
+      { outcome: 'noop', signal_source: 'cli', summary: 'x'.repeat(200) },
+    ]);
   });
 
   it('rejects an open implicit stdin with no first byte without timing out an explicit stdin stream', async () => {

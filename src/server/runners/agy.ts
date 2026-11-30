@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import type {
@@ -14,6 +15,7 @@ import type {
 import type {
   AgentRunner,
   BridgedScheduleRequest,
+  PendingRollback,
   RunnerHandle,
   RunnerHandleFingerprint,
   RunnerRuntimeOptions,
@@ -363,9 +365,20 @@ interface SingleAttemptOutcome {
   errorText?: string;
 }
 
+function agyConversationPaths(id: string) {
+  if (!SAFE_CONVERSATION_ID_RE.test(id)) throw new Error('Invalid Antigravity conversation ID');
+  const home = path.join(process.env.HOME || os.homedir(), '.gemini', 'antigravity-cli');
+  return { database: path.join(home, 'conversations', id + '.db'), brain: path.join(home, 'brain', id) };
+}
+
+type AgySnapshot = Extract<PendingRollback, { runner: 'agy' }>;
+
 class AgySessionHandle implements RunnerHandle {
+  private snapshot?: AgySnapshot;
+  private hintBeforeIsolation = false;
   private _fingerprint: RunnerHandleFingerprint;
   private readonly command: string;
+  private readonly snapshotRoot: string;
   private readonly printTimeout: string;
   private readonly stallTimeoutMs: number;
   private readonly scheduleDetachGraceMs: number;
@@ -385,6 +398,7 @@ class AgySessionHandle implements RunnerHandle {
   constructor(
     opts: {
       command: string;
+      snapshotRoot: string;
       printTimeout: string;
       stallTimeoutMs: number;
       scheduleDetachGraceMs: number;
@@ -393,6 +407,7 @@ class AgySessionHandle implements RunnerHandle {
     onDispose: (handle: RunnerHandle) => void,
   ) {
     this.command = opts.command;
+    this.snapshotRoot = opts.snapshotRoot;
     this.printTimeout = opts.printTimeout;
     this.stallTimeoutMs = opts.stallTimeoutMs;
     this.scheduleDetachGraceMs = opts.scheduleDetachGraceMs;
@@ -471,6 +486,83 @@ class AgySessionHandle implements RunnerHandle {
     } finally {
       this.onDispose(this);
     }
+  }
+
+  private snapshotConversation(input: TurnInput): AgySnapshot | undefined {
+    if (!input.isolated || !input.setPendingRollback || !input.providerSessionId ||
+        !SAFE_CONVERSATION_ID_RE.test(input.providerSessionId)) return;
+    const { database, brain } = agyConversationPaths(input.providerSessionId);
+    const source = fs.lstatSync(database, { throwIfNoEntry: false });
+    if (!source?.isFile()) return;
+    fs.mkdirSync(this.snapshotRoot, { recursive: true, mode: 0o700 });
+    const snapshotDir = fs.mkdtempSync(path.join(this.snapshotRoot, 'turn-'));
+    const snapshot: AgySnapshot = { runner: 'agy', conversationId: input.providerSessionId, snapshotDir };
+    try {
+      const backup = path.join(snapshotDir, 'conversation.db');
+      const db = new DatabaseSync(database, { readOnly: true, timeout: 5_000 });
+      try { db.prepare('VACUUM INTO ?').run(backup); }
+      finally { db.close(); }
+      fs.chmodSync(backup, source.mode & 0o777);
+      if (fs.lstatSync(brain, { throwIfNoEntry: false })?.isDirectory()) {
+        fs.cpSync(brain, path.join(snapshotDir, 'brain'), { recursive: true });
+      }
+      input.setPendingRollback(snapshot);
+      return snapshot;
+    } catch (error) {
+      this.cleanupRollback(snapshot);
+      throw error;
+    }
+  }
+
+  private snapshotPath(pending: PendingRollback): string {
+    if (pending.runner !== 'agy' || path.dirname(pending.snapshotDir) !== this.snapshotRoot ||
+        !path.basename(pending.snapshotDir).startsWith('turn-')) throw new Error('Invalid Antigravity recovery record');
+    return pending.snapshotDir;
+  }
+
+  async rollbackIsolatedTurn(pending: PendingRollback): Promise<void> {
+    const snapshotDir = this.snapshotPath(pending);
+    if (pending.runner !== 'agy') throw new Error('Invalid Antigravity recovery record');
+    if (pending.writerPid) {
+      try {
+        process.kill(pending.writerPid, 0);
+        throw new Error('Antigravity writer is still running; snapshot recovery deferred');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    }
+    const { database, brain } = agyConversationPaths(pending.conversationId);
+    // Stage each replacement on the destination filesystem; retain the original
+    // snapshot until SQLite has durably cleared the pending rollback record.
+    const replace = (source: string, target: string, directory = false) => {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const stage = fs.mkdtempSync(path.join(path.dirname(target), '.ngpa-restore-'));
+      const replacement = path.join(stage, 'replacement');
+      try {
+        const exists = !directory || fs.lstatSync(source, { throwIfNoEntry: false })?.isDirectory();
+        if (exists) fs.cpSync(source, replacement, { recursive: directory });
+        if (directory) {
+          if (fs.lstatSync(target, { throwIfNoEntry: false })) fs.renameSync(target, path.join(stage, 'previous'));
+        } else {
+          fs.rmSync(target + '-wal', { force: true });
+          fs.rmSync(target + '-shm', { force: true });
+        }
+        if (exists) fs.renameSync(replacement, target);
+      } finally {
+        fs.rmSync(stage, { recursive: true, force: true });
+      }
+    };
+    replace(path.join(snapshotDir, 'conversation.db'), database);
+    replace(path.join(snapshotDir, 'brain'), brain, true);
+  }
+
+  cleanupRollback(pending: PendingRollback): void {
+    try { fs.rmSync(this.snapshotPath(pending), { recursive: true, force: true }); }
+    catch (error) { console.warn('[ngpa] Could not delete Antigravity snapshot:', error); }
+  }
+
+  discardIsolatedTurn(): void {
+    this.needsHintOnNextTurn = this.hintBeforeIsolation;
   }
 
   private async *runSingleAttempt(
@@ -849,6 +941,15 @@ class AgySessionHandle implements RunnerHandle {
       queue.close();
     });
 
+    if (this.snapshot && proc.pid) {
+      this.snapshot = { ...this.snapshot, writerPid: proc.pid };
+      try { input.setPendingRollback!(this.snapshot); }
+      catch (error) {
+        await terminateProcessTree(proc);
+        throw error;
+      }
+    }
+
     if (useStdinStreamJson) {
       const payload = `${JSON.stringify({
         event: 'user',
@@ -1008,9 +1109,11 @@ class AgySessionHandle implements RunnerHandle {
     let cumulativeUsage: TurnUsage | undefined;
     let latestOutcome: SingleAttemptOutcome | undefined;
 
+    this.hintBeforeIsolation = this.needsHintOnNextTurn;
     this.activeTurnRunning = true;
 
     try {
+      this.snapshot = this.snapshotConversation(input);
       const maxSteerRounds = 16;
 
       for (let steerRound = 0; steerRound <= maxSteerRounds; steerRound++) {
@@ -1212,6 +1315,7 @@ class AgySessionHandle implements RunnerHandle {
           : {}),
       };
     } finally {
+      this.snapshot = undefined;
       this.activeTurnRunning = false;
       this.steeredAbort = false;
       this.pendingSteers = [];
@@ -1227,6 +1331,7 @@ export class AgyCliRunner implements AgentRunner {
   readonly capabilities: RunnerCapabilities = AGY_CAPABILITIES;
 
   private readonly command: string;
+  private readonly runtimeDir: string;
   private readonly printTimeout: string;
   private readonly stallTimeoutMs: number;
   private readonly scheduleDetachGraceMs: number;
@@ -1244,6 +1349,7 @@ export class AgyCliRunner implements AgentRunner {
       brainDir?: string;
     },
   ) {
+    this.runtimeDir = options.runtimeDir;
     this.command =
       options.commandOverrides?.agy?.trim() ||
       process.env.AGY_COMMAND?.trim() ||
@@ -1348,10 +1454,11 @@ export class AgyCliRunner implements AgentRunner {
     return this.modelCatalog.get(opts);
   }
 
-  createHandle(_sessionId: string): RunnerHandle {
+  createHandle(sessionId: string): RunnerHandle {
     const handle = new AgySessionHandle(
       {
         command: this.command,
+        snapshotRoot: path.resolve(this.runtimeDir, 'agy-snapshots', sessionId),
         printTimeout: this.printTimeout,
         stallTimeoutMs: this.stallTimeoutMs,
         scheduleDetachGraceMs: this.scheduleDetachGraceMs,
